@@ -50,3 +50,11 @@ for index, name in enumerate(('OS', 'SystemOS', 'App')):
     (directory / 'trusted-key.bin').write_bytes(key)
     record['trusted_key_sha256'] = digest.hex()
     evidence.write_text(json.dumps(record, indent=2) + '\n')
+
+# Size optimization for board radio drivers from UniXNU-sheng 8fc234c9.
+for name, old, new in (('scripts/build-ath12k-wifi.py', "'-mkernel', '-O2', '-g0'", "'-mkernel', '-Os', '-g0'"), ('scripts/build-qca-bluetooth.py', "cc += ['-Wno-sign-compare']", "cc += ['-Wno-sign-compare', '-Os']")):
+    script = device / name
+    source = script.read_text()
+    if source.count(old) != 1:
+        raise SystemExit(f'{name}: upstream size optimization context differs')
+    script.write_text(source.replace(old, new))

@@ -117,3 +117,9 @@ jobs:
           name: build-logs
           path: UniXNU/out/sheng/*/*/logs/*.log
           retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: unsealed-kernel-diagnostics
+          path: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/kernel/
+          retention-days: 3
