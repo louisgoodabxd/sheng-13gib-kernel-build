@@ -50,3 +50,11 @@ for index, name in enumerate(('OS', 'SystemOS', 'App')):
     (directory / 'trusted-key.bin').write_bytes(key)
     record['trusted_key_sha256'] = digest.hex()
     evidence.write_text(json.dumps(record, indent=2) + '\n')
+
+profile_patches = core / 'profiles/os/macos-27.3-26C5035r/patches'
+va_patch = Path(__file__).with_name('sheng-macos-13gib-va-budget.patch')
+va_target = profile_patches / 'xnu-12377' / va_patch.name
+va_target.write_bytes(va_patch.read_bytes())
+series = profile_patches / 'xnu/series'
+with series.open('a') as entries:
+    entries.write(f'\n../xnu-12377/{va_patch.name}\n')

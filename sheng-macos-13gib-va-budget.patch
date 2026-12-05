@@ -1,0 +1,33 @@
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -861,6 +861,16 @@
+ 	if (compressor_pool_max_size > max_mem) {
+ 		compressor_pool_max_size = max_mem;
+ 	}
++#if defined(__arm64__) && !defined(ARM_LARGE_MEMORY) && XNU_TARGET_OS_OSX
++	/*
++	 * The Sheng macOS profile shares the small kernel map with the
++	 * physmap, zones and I/O. Bound compressor VA independently of RAM;
++	 * freezer slots are accounted for separately below.
++	 */
++	if (compressor_pool_max_size > (8ULL << 30)) {
++		compressor_pool_max_size = (8ULL << 30);
++	}
++#endif
+ 
+ 	if (vm_compression_limit == 0) {
+ 		compressor_pool_size = max_mem;
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -3043,7 +3043,10 @@
+ 			sp_i.kc_size, /* known_last */ false);
+ 	}
+ 	assert((total_claims & PAGE_MASK) == 0);
+-
++	if (total_claims >= free_size) {
++		panic("kmem fixed claims %u MiB exceed VA hole %u MiB",
++		    (unsigned)(total_claims >> 20), (unsigned)(free_size >> 20));
++	}
+ 
+ 	free_size -= total_claims;
+ 
