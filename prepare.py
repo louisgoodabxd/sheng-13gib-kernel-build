@@ -68,3 +68,16 @@ for old, new, count in board_edits:
         raise SystemExit(f'{board_builder}: upstream size optimization context differs')
     source = source.replace(old, new)
 board_builder.write_text(source)
+
+# Keep the slot within the original kernel collection using the initialization code.
+import re
+kernel_builder = core / 'scripts/build-xnu-4k-baseline.sh'
+init_objects = ('bsd_init.o', 'IOKitBSDInit.cpo', 'pe_init.o', 'startup.o')
+source = kernel_builder.read_text()
+for name in init_objects:
+    target = re.compile(r'(?m)^(?P<line>EXTRA_MAKE_ARGS\+=\("' + re.escape(name) +
+                        r'_CFLAGS_ADD=[^"\n]*)"\)$')
+    source, count = target.subn(lambda match: match['line'] + ' -Oz")', source)
+    if count != 1:
+        raise SystemExit(f'Missing unique compiler option for {name}')
+kernel_builder.write_text(source)

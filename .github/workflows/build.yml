@@ -121,5 +121,8 @@ jobs:
         if: failure()
         with:
           name: unsealed-kernel-diagnostics
-          path: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/kernel/
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/kernel/
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf
+            UniXNU/out/ipsw/26C5035r/kernelcache.decompressed
           retention-days: 3
