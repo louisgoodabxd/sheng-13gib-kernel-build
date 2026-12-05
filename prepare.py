@@ -58,3 +58,13 @@ for name, old, new in (('scripts/build-ath12k-wifi.py', "'-mkernel', '-O2', '-g0
     if source.count(old) != 1:
         raise SystemExit(f'{name}: upstream size optimization context differs')
     script.write_text(source.replace(old, new))
+
+# Remaining applicable board size optimizations from UniXNU-sheng 8fc234c9.
+board_builder = device / 'scripts/build-gop-legacy-display-27.py'
+board_edits = (("    compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)", "    compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra + ('-Os',))", 2), ("usb_flags = ('-I', str(USB_OUT), '-I', str(USB), '-I', str(KITS))", "usb_flags = ('-I', str(USB_OUT), '-I', str(USB), '-I', str(KITS), '-Os')", 1), ("compile_cpp(KITS / 'SoftwareAesProbe.cpp', AES_OUT / 'SoftwareAesProbe.o', ())", "compile_cpp(KITS / 'SoftwareAesProbe.cpp', AES_OUT / 'SoftwareAesProbe.o', ('-Os',))", 1))
+source = board_builder.read_text()
+for old, new, count in board_edits:
+    if source.count(old) != count:
+        raise SystemExit(f'{board_builder}: upstream size optimization context differs')
+    source = source.replace(old, new)
+board_builder.write_text(source)
