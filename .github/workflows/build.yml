@@ -78,7 +78,9 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
       - name: Install page-table and verified root inputs
-        run: python3 build/prepare.py
+        run: |
+          python3 build/prepare.py
+          python3 build/move-diagnostic-formats.py
       - name: Compile and prelink XNU
         working-directory: UniXNU
         run: |

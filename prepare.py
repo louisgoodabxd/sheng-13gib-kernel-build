@@ -50,34 +50,3 @@ for index, name in enumerate(('OS', 'SystemOS', 'App')):
     (directory / 'trusted-key.bin').write_bytes(key)
     record['trusted_key_sha256'] = digest.hex()
     evidence.write_text(json.dumps(record, indent=2) + '\n')
-
-# Size optimization for board radio drivers from UniXNU-sheng 8fc234c9.
-for name, old, new in (('scripts/build-ath12k-wifi.py', "'-mkernel', '-O2', '-g0'", "'-mkernel', '-Os', '-g0'"), ('scripts/build-qca-bluetooth.py', "cc += ['-Wno-sign-compare']", "cc += ['-Wno-sign-compare', '-Os']")):
-    script = device / name
-    source = script.read_text()
-    if source.count(old) != 1:
-        raise SystemExit(f'{name}: upstream size optimization context differs')
-    script.write_text(source.replace(old, new))
-
-# Remaining applicable board size optimizations from UniXNU-sheng 8fc234c9.
-board_builder = device / 'scripts/build-gop-legacy-display-27.py'
-board_edits = (("    compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)", "    compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra + ('-Os',))", 2), ("usb_flags = ('-I', str(USB_OUT), '-I', str(USB), '-I', str(KITS))", "usb_flags = ('-I', str(USB_OUT), '-I', str(USB), '-I', str(KITS), '-Os')", 1), ("compile_cpp(KITS / 'SoftwareAesProbe.cpp', AES_OUT / 'SoftwareAesProbe.o', ())", "compile_cpp(KITS / 'SoftwareAesProbe.cpp', AES_OUT / 'SoftwareAesProbe.o', ('-Os',))", 1))
-source = board_builder.read_text()
-for old, new, count in board_edits:
-    if source.count(old) != count:
-        raise SystemExit(f'{board_builder}: upstream size optimization context differs')
-    source = source.replace(old, new)
-board_builder.write_text(source)
-
-# Keep the slot within the original kernel collection using the initialization code.
-import re
-kernel_builder = core / 'scripts/build-xnu-4k-baseline.sh'
-init_objects = ('bsd_init.o', 'IOKitBSDInit.cpo', 'pe_init.o', 'startup.o')
-source = kernel_builder.read_text()
-for name in init_objects:
-    target = re.compile(r'(?m)^(?P<line>EXTRA_MAKE_ARGS\+=\("' + re.escape(name) +
-                        r'_CFLAGS_ADD=[^"\n]*)"\)$')
-    source, count = target.subn(lambda match: match['line'] + ' -Oz")', source)
-    if count != 1:
-        raise SystemExit(f'Missing unique compiler option for {name}')
-kernel_builder.write_text(source)
