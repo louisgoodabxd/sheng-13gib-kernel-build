@@ -96,7 +96,9 @@ jobs:
           python3 build/prepare.py
           python3 build/move-diagnostic-formats.py
       - name: Apply the USB host role-switch fix
-        run: git -C device/drivers/QcomDwc3 apply "$PWD/build/sheng-usb-role-switch.patch"
+        run: |
+          git -C device/drivers/QcomDwc3 apply "$PWD/build/sheng-usb-role-switch.patch"
+          git -C device/drivers/QcomDwc3 apply "$PWD/build/sheng-usb-xhci-trace.patch"
       - name: Compile and prelink XNU
         working-directory: UniXNU
         run: |

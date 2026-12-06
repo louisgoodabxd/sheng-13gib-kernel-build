@@ -1,0 +1,127 @@
+--- a/QcomDwc3.cpp
++++ b/QcomDwc3.cpp
+@@ -757,16 +757,100 @@
+     native_usb_stats[52] = count;
+     OSSafeReleaseNULL(devices); OSSafeReleaseNULL(match);
+ }
++// The role worker owns host start and teardown. Trace only its active host epoch.
++constexpr uint32_t kXhciAperture = 0x1000;
++constexpr unsigned kTraceInterrupters = 3, kTraceSamples = 24;
++constexpr uint32_t kTracePortState = 0x00003fff;
++static const char kXhciTraceStart[] __attribute__((section("__DATA_CONST,__const"))) =
++    "qcom-dwc3: xHCI trace rev=%x guctl=%x usb2phy=%x hcc=%x dcbaa=%08x:%08x interrupters=%u\n";
++static const char kXhciTracePort[] __attribute__((section("__DATA_CONST,__const"))) =
++    "qcom-dwc3: xHCI trace usbcmd=%x usbsts=%x usb2=%x/%x usb3=%x/%x irq=%u\n";
++static const char kXhciTraceRing[] __attribute__((section("__DATA_CONST,__const"))) =
++    "qcom-dwc3: xHCI trace interrupter=%u iman=%x erstsz=%x erstba=%08x:%08x erdp=%08x:%08x\n";
++
++struct XhciTrace {
++    uint32_t usb2 = 0, pmsc2 = 0, usb3 = 0, pmsc3 = 0, command = 0, status = 0;
++    uint32_t iman[kTraceInterrupters] = {}, erdpLow[kTraceInterrupters] = {}, erdpHigh[kTraceInterrupters] = {};
++    uint64_t nextRingReport = 0;
++    unsigned portReports = 0;
++    bool started = false;
++};
++
++void sampleXhciTrace(XhciTrace &trace) {
++    if (!gHost) return;
++    const volatile uint32_t *cap = gXhciRegs.va;
++    const uint32_t capLength = cap[0] & 0xffu;
++    const uint32_t hcs = cap[1];
++    if (capLength < 0x20 || (capLength & 3u) || capLength > kXhciAperture - 0x418 || (hcs >> 24) < 2) return;
++    const volatile uint32_t *op = cap + capLength / 4;
++    const uint32_t command = op[0], status = op[1];
++    if (command == UINT32_MAX || status == UINT32_MAX || (command & (1u << 1)) || (status & (1u << 11))) return;
++
++    const uint32_t usb2 = op[0x400 / 4], pmsc2 = op[0x404 / 4];
++    const uint32_t usb3 = op[0x410 / 4], pmsc3 = op[0x414 / 4];
++    const uint32_t trackedStatus = status & 0x1805u;
++    const bool first = !trace.started;
++    trace.started = true;
++    const bool portsChanged = first || command != trace.command || trackedStatus != trace.status ||
++        (usb2 & kTracePortState) != trace.usb2 || pmsc2 != trace.pmsc2 ||
++        (usb3 & kTracePortState) != trace.usb3 || pmsc3 != trace.pmsc3;
++    trace.command = command;
++    trace.status = trackedStatus;
++    trace.usb2 = usb2 & kTracePortState;
++    trace.pmsc2 = pmsc2;
++    trace.usb3 = usb3 & kTracePortState;
++    trace.pmsc3 = pmsc3;
++
++    unsigned count = (hcs >> 8) & 0x7ffu;
++    if (count > kTraceInterrupters) count = kTraceInterrupters;
++    const uint32_t runtime = cap[0x18 / 4] & ~0x1fu;
++    if (runtime < capLength + 0x418 || runtime > kXhciAperture - 0x20u * (count + 1)) count = 0;
++    if (first) {
++        IOLog(kXhciTraceStart, gGlobals.va[0x1a0 / 4], gGlobals.va[0x12c / 4],
++              gGlobals.va[0x200 / 4], cap[0x10 / 4], op[0x34 / 4], op[0x30 / 4], count);
++    }
++    if (portsChanged && trace.portReports < kTraceSamples) {
++        IOLog(kXhciTracePort, command, status, usb2, pmsc2, usb3, pmsc3, native_usb_stats[11]);
++        ++trace.portReports;
++    }
++    if (!first && mach_absolute_time() < trace.nextRingReport) return;
++    clock_interval_to_deadline(500, kMillisecondScale, &trace.nextRingReport);
++    for (unsigned index = 0; index < count; ++index) {
++        const volatile uint32_t *ir = cap + (runtime + 0x20u * (index + 1)) / 4;
++        const uint32_t iman = ir[0], size = ir[2] & 0xffffu;
++        if (!(iman & 2u) || !size) continue;
++        const uint32_t erdpLow = ir[6], erdpHigh = ir[7];
++        if (!first && trace.iman[index] == iman && trace.erdpLow[index] == erdpLow && trace.erdpHigh[index] == erdpHigh) continue;
++        trace.iman[index] = iman;
++        trace.erdpLow[index] = erdpLow;
++        trace.erdpHigh[index] = erdpHigh;
++        IOLog(kXhciTraceRing, index, iman, size, ir[5], ir[4], erdpHigh, erdpLow);
++    }
++}
++
+ void roleThread(void *, wait_result_t) {
++    unsigned traceEnabled = 0;
++    PE_parse_boot_argn("usb-xhci-trace", &traceEnabled, sizeof traceEnabled);
++    XhciTrace trace;
++    uint64_t traceEnd = 0, nextStats = 0;
+     for (;;) {
+         IOLockLock(gRoleLock);
+         while (gRoleWanted == gRoleApplied) {
+             if (gRoleApplied != kRoleHost) IOLockSleep(gRoleLock, &gRoleWanted, THREAD_UNINT);
+             else {
++                const bool tracing = traceEnabled && mach_absolute_time() < traceEnd;
+                 uint64_t deadline;
+-                clock_interval_to_deadline(1, kSecondScale, &deadline);
++                if (tracing) clock_interval_to_deadline(5, kMillisecondScale, &deadline);
++                else clock_interval_to_deadline(1, kSecondScale, &deadline);
+                 IOLockSleepDeadline(gRoleLock, &gRoleWanted, deadline, THREAD_UNINT);
+-                hostStats();
++                if (gRoleWanted != gRoleApplied) continue;
++                IOLockUnlock(gRoleLock);
++                if (tracing) sampleXhciTrace(trace);
++                if (!tracing || mach_absolute_time() >= nextStats) {
++                    hostStats();
++                    clock_interval_to_deadline(1, kSecondScale, &nextStats);
++                }
++                IOLockLock(gRoleLock);
+             }
+         }
+         const int role = gRoleWanted;
+@@ -776,6 +860,12 @@
+         gRoleApplied = kRoleNone;
+         enterRole(role);
+         gRoleApplied = role;
++        if (traceEnabled && role == kRoleHost) {
++            trace = {};
++            clock_interval_to_deadline(8, kSecondScale, &traceEnd);
++            clock_interval_to_deadline(1, kSecondScale, &nextStats);
++            sampleXhciTrace(trace);
++        }
+         native_usb_stats[44] = (uint32_t)role | (uint32_t)gRoleWanted << 8 | (uint32_t)gCoreRole << 16;
+         native_usb_stats[45] = native_usb_stats[45] + 1;
+         native_usb_stats[35] = ((native_usb_stats[35] & 0xffffu) + 1) | (uint32_t)(role == kRoleDevice) << 16;
+@@ -879,7 +969,7 @@
+         unsigned forced = 0;
+         PE_parse_boot_argn("usb-host", &forced, sizeof forced);
+         gRoleLock = IOLockAlloc();
+-        if (!gRoleLock || !mapRegion(gGlobals, kAppleWindow, 0x1000) || !mapRegion(gXhciRegs, kCore, 0x1000) ||
++        if (!gRoleLock || !mapRegion(gGlobals, kAppleWindow, 0x1000) || !mapRegion(gXhciRegs, kCore, kXhciAperture) ||
+             kernel_thread_start(roleThread, nullptr, &thread) != KERN_SUCCESS) {stage(-17); break;}
+         thread_deallocate(thread);
+         if (forced && kernel_thread_start(forceHostThread, reinterpret_cast<void *>((uintptr_t)forced), &thread) == KERN_SUCCESS) thread_deallocate(thread);

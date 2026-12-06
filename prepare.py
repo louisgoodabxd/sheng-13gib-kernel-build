@@ -58,3 +58,8 @@ va_target.write_bytes(va_patch.read_bytes())
 series = profile_patches / 'xnu/series'
 with series.open('a') as entries:
     entries.write(f'\n../xnu-12377/{va_patch.name}\n')
+
+idle_patch = Path(__file__).with_name('sheng-13gib-idle-compressor-opt-in.patch')
+(profile_patches / 'xnu-12377' / idle_patch.name).write_bytes(idle_patch.read_bytes())
+with series.open('a') as entries:
+    entries.write(f'../xnu-12377/{idle_patch.name}\n')
