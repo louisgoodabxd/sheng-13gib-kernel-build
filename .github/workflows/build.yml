@@ -1,4 +1,4 @@
-name: Sheng Wi-Fi and USB XNU
+name: Sheng 13 GiB GPU optimization
 on: [workflow_dispatch]
 permissions:
   contents: read
@@ -35,6 +35,18 @@ jobs:
           ref: 137740473de6ce9026484f69eb3c5d1703cf77ee
           path: UniXNU
           submodules: recursive
+      - name: Select the Adreno740 cache and import optimizations
+        run: |
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          path = Path('UniXNU/components.toml')
+          text = path.read_text()
+          old = 'revision = "18384cb4f5ed73538c05c16ee5e66b8015f39028"'
+          new = 'revision = "503076c0de684463074027e87188b530fc02849d"'
+          if text.count(old) != 1:
+              raise SystemExit('Unexpected baseline Adreno740 revision')
+          path.write_text(text.replace(old, new))
+          PYTHON
       - name: Make room for the complete panic renderer
         run: |
           python3 - <<'PYTHON'
@@ -143,6 +155,12 @@ jobs:
           target="$PWD/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree"
           ARM_SMMU_4K_DIR="$target/kits/ArmSmmu4K" bash device/drivers/QcomIris/tools/check.sh
           python3 device/scripts/check-video-platform.py --tree "$target"
+      - name: Verify Adreno740 VM, cache maintenance and submission
+        run: |
+          target="$PWD/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree"
+          revision="$(git -C "$target/drivers/Adreno740" rev-parse HEAD)"
+          test "$revision" = 503076c0de684463074027e87188b530fc02849d
+          python3 build/check-adreno-host.py "$target"
       - name: Verify and seal the boot kernel
         env:
           UNIXNU_XNU_ARCH: arm64e
@@ -174,6 +192,18 @@ jobs:
           codesign --verify --strict "$lab/video-probe"
           cp device/scripts/compare-video-probe.py "$lab/"
           (cd "$lab" && shasum -a 256 video-probe compare-video-probe.py > SHA256SUMS.txt)
+      - name: Compile the Metal correctness probe
+        run: |
+          lab=artifacts/gpu-verification
+          mkdir "$lab"
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          xcrun clang -target arm64e-apple-macos27.0 -isysroot "$sdk" \
+            -O2 -Wall -Wextra -Werror -fobjc-arc \
+            -framework Foundation -framework Metal -framework IOSurface \
+            device/scripts/macos-lab/gpu-correctness-probe.m -Wl,-segalign,0x4000 -o "$lab/gpu-correctness-probe"
+          codesign --force --sign - --timestamp=none --pagesize 4096 "$lab/gpu-correctness-probe"
+          codesign --verify --strict "$lab/gpu-correctness-probe"
+          (cd "$lab" && shasum -a 256 gpu-correctness-probe > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
           name: sheng-13gib-kernel
