@@ -1,0 +1,448 @@
+diff --git a/src/nw_cfg80211_control.c b/src/nw_cfg80211_control.c
+index 29c44db..68bd4bd 100644
+--- a/src/nw_cfg80211_control.c
++++ b/src/nw_cfg80211_control.c
+@@ -89,7 +89,8 @@ static int scan(struct cfg80211_registered_device *rdev, const struct nw_control
+     struct ieee80211_supported_band *supported = wiphy->bands[band];
+     if (!supported) continue;
+     request->req.rates[band] = (1U << supported->n_bitrates) - 1;
+-    if (freq_bytes) continue;
++    // A broad 2.4/5/6 GHz scan can exceed the userspace scan deadline.
++    if (freq_bytes || band == NL80211_BAND_6GHZ) continue;
+     for (unsigned i = 0; i < supported->n_channels; i++)
+       if (!(supported->channels[i].flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ)))
+         request->req.channels[request->req.n_channels++] = &supported->channels[i];
+diff --git a/tests/cfg80211_control_test.c b/tests/cfg80211_control_test.c
+index 82749a5..3727380 100644
+--- a/tests/cfg80211_control_test.c
++++ b/tests/cfg80211_control_test.c
+@@ -95,7 +95,7 @@ void cfg80211_put_bss(struct wiphy *wiphy, struct cfg80211_bss *value) {
+   assert(wiphy == &rdev->wiphy && value == &bss[0].pub && bss_refs); bss_refs--;
+ }
+ int cfg80211_scan(struct cfg80211_registered_device *device) {
+-  locked(); assert(device == rdev && rdev->scan_req && rdev->scan_req->req.n_channels == 1);
++  locked(); assert(device == rdev && rdev->scan_req && rdev->scan_req->req.n_channels);
+   assert(rdev->scan_req->req.n_ssids == 1 && rdev->scan_req->req.ssids[0].ssid_len == 3); return 0;
+ }
+ static int add_key(struct wiphy *wiphy, struct net_device *dev, int link, u8 index, bool pairwise,
+@@ -270,10 +270,25 @@ int main(void) {
+   begin(NW_CONTROL_GET_BSS); nw_control_put_u32(&request, NW_CONTROL_ATTR_BSS_INDEX, 1); assert(exchange() == NW_CONTROL_OK);
+   struct nw_control_view view; size_t length; assert(!nw_control_decode(last_reply, reply_length, &view));
+   const u8 *ies = nw_control_get(&view, NW_CONTROL_ATTR_IE, &length); assert(ies && length == 5 && ies[2] == 'a');
++  struct ieee80211_channel low = { .band = NL80211_BAND_2GHZ, .center_freq = 2412 };
++  struct ieee80211_channel six = { .band = NL80211_BAND_6GHZ, .center_freq = 5955 };
++  struct ieee80211_supported_band low_band = { .channels = &low, .n_channels = 1, .n_bitrates = 8 };
++  struct ieee80211_supported_band six_band = { .channels = &six, .n_channels = 1, .n_bitrates = 8 };
++  rdev->wiphy.bands[NL80211_BAND_2GHZ] = &low_band;
++  rdev->wiphy.bands[NL80211_BAND_6GHZ] = &six_band;
++  channel.flags = IEEE80211_CHAN_RADAR | IEEE80211_CHAN_NO_IR;
+   begin(NW_CONTROL_SCAN); u8 ssids[33] = {3,'a','b','c'}; nw_control_put(&request, NW_CONTROL_ATTR_SCAN_SSIDS, ssids, sizeof(ssids));
+   assert(exchange() == NW_CONTROL_OK); assert(rdev->scan_req);
++  assert(rdev->scan_req->req.n_channels == 2 && rdev->scan_req->req.channels[0] == &low && rdev->scan_req->req.channels[1] == &channel);
++  assert(rdev->scan_req->req.channels[1]->flags & IEEE80211_CHAN_NO_IR);
+   struct sk_buff *done = nl80211_build_scan_msg(rdev, &wdev, false); assert(done); nl80211_send_scan_msg(rdev, done);
+   kfree(rdev->scan_req); rdev->scan_req = NULL; dev_put(dev);
++  begin(NW_CONTROL_SCAN);
++  nw_control_put(&request, NW_CONTROL_ATTR_SCAN_SSIDS, ssids, sizeof(ssids));
++  nw_control_put_u32(&request, NW_CONTROL_ATTR_SCAN_FREQUENCIES, 5955);
++  assert(exchange() == NW_CONTROL_OK && rdev->scan_req->req.n_channels == 1 && rdev->scan_req->req.channels[0] == &six);
++  done = nl80211_build_scan_msg(rdev, &wdev, false); assert(done); nl80211_send_scan_msg(rdev, done);
++  kfree(rdev->scan_req); rdev->scan_req = NULL; dev_put(dev);
+   u64 previous = generation; assert(!nw_cfg80211_begin_attempt() && generation > previous && opens == 2 && stops == 1);
+   begin(NW_CONTROL_SET_PORT); nw_control_reply_state(&request, previous, 0);
+   nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 1); assert(exchange() == NW_CONTROL_STALE && ports == 1);
+diff --git a/tests/reg_range_test.c b/tests/reg_range_test.c
+new file mode 100644
+index 0000000..059f2a4
+--- /dev/null
++++ b/tests/reg_range_test.c
+@@ -0,0 +1,151 @@
++/* Host test for ath12k-reg-ranges-per-radio.patch: verifies that on a single-pdev
++ * tri-band radio (WCN7850: single_pdev_only=true, supports_6ghz=true), switching
++ * from world regdom (00) to a domain without 6 GHz rules (CN) preserves the 5 GHz
++ * frequency range (including ch 149 / 5745 MHz) and uses enum nl80211_band indices
++ * into pdev->cap.band[]. */
++#include <assert.h>
++#include <limits.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#include "lx_pci.h"
++#include "core.h"
++
++static void update_freq_range(struct ath12k *ar, u32 freq_low, u32 freq_high) {
++  if (!(freq_low && freq_high))
++    return;
++  if (ar->freq_range.start_freq || ar->freq_range.end_freq) {
++    ar->freq_range.start_freq = min(ar->freq_range.start_freq, MHZ_TO_KHZ(freq_low));
++    ar->freq_range.end_freq = max(ar->freq_range.end_freq, MHZ_TO_KHZ(freq_high));
++  } else {
++    ar->freq_range.start_freq = MHZ_TO_KHZ(freq_low);
++    ar->freq_range.end_freq = MHZ_TO_KHZ(freq_high);
++  }
++}
++
++static bool channel_in_range(const struct ath12k *ar, u32 center_freq_mhz) {
++  return center_freq_mhz >= KHZ_TO_MHZ(ar->freq_range.start_freq) &&
++         center_freq_mhz <= KHZ_TO_MHZ(ar->freq_range.end_freq);
++}
++
++/* Replicates the patched ath12k_regd_update() frequency-range calculation directly
++ * against the patched struct ath12k_base layout in out/ath12k-src/core.h. */
++static void compute_patched_range(struct ath12k *ar) {
++  struct ath12k_base *ab = ar->ab;
++  struct ath12k_wmi_hal_reg_capabilities_ext_arg *reg_cap = &ab->hal_reg_cap[ar->pdev_idx];
++  u32 supported_bands = ar->pdev->cap.supported_bands;
++  u32 phy_id, freq_low, freq_high;
++
++  ar->freq_range.start_freq = 0;
++  ar->freq_range.end_freq = 0;
++
++  if (supported_bands & WMI_HOST_WLAN_2GHZ_CAP) {
++    const struct ath12k_reg_freq *reg_2g = &ab->reg_freq_2ghz[ar->pdev_idx];
++    if (ab->hw_params->single_pdev_only) {
++      phy_id = ar->pdev->cap.band[NL80211_BAND_2GHZ].phy_id;
++      reg_cap = &ab->hal_reg_cap[phy_id];
++    }
++    if (reg_2g->start_freq < reg_2g->end_freq) {
++      freq_low = max(reg_cap->low_2ghz_chan, reg_2g->start_freq);
++      freq_high = min(reg_cap->high_2ghz_chan, reg_2g->end_freq);
++      if (freq_low < freq_high)
++        update_freq_range(ar, freq_low, freq_high);
++    }
++  }
++
++  if (supported_bands & WMI_HOST_WLAN_5GHZ_CAP) {
++    const struct ath12k_reg_freq *reg_5g = &ab->reg_freq_5ghz[ar->pdev_idx];
++    if (ab->hw_params->single_pdev_only) {
++      phy_id = ar->pdev->cap.band[NL80211_BAND_5GHZ].phy_id;
++      reg_cap = &ab->hal_reg_cap[phy_id];
++    }
++    if (reg_5g->start_freq < reg_5g->end_freq) {
++      freq_low = max(reg_cap->low_5ghz_chan, reg_5g->start_freq);
++      freq_high = min(reg_cap->high_5ghz_chan, reg_5g->end_freq);
++      if (freq_low < freq_high)
++        update_freq_range(ar, freq_low, freq_high);
++    }
++  }
++
++  if (supported_bands & WMI_HOST_WLAN_5GHZ_CAP && ar->supports_6ghz) {
++    const struct ath12k_reg_freq *reg_6g = &ab->reg_freq_6ghz[ar->pdev_idx];
++    if (ab->hw_params->single_pdev_only) {
++      phy_id = ar->pdev->cap.band[NL80211_BAND_6GHZ].phy_id;
++      reg_cap = &ab->hal_reg_cap[phy_id];
++    }
++    if (reg_6g->start_freq < reg_6g->end_freq) {
++      freq_low = max(reg_cap->low_5ghz_chan, reg_6g->start_freq);
++      freq_high = min(reg_cap->high_5ghz_chan, reg_6g->end_freq);
++      if (freq_low < freq_high)
++        update_freq_range(ar, freq_low, freq_high);
++    }
++  }
++}
++
++int main(void) {
++  static struct ath12k_base ab;
++  static struct ath12k_hw_params hw_params;
++  static struct ath12k_pdev pdev;
++  static struct ath12k ar;
++
++  memset(&ab, 0, sizeof(ab));
++  memset(&hw_params, 0, sizeof(hw_params));
++  memset(&pdev, 0, sizeof(pdev));
++  memset(&ar, 0, sizeof(ar));
++
++  /* Verify per-radio storage size in patched core.h */
++  assert(sizeof(ab.reg_freq_2ghz) / sizeof(ab.reg_freq_2ghz[0]) == MAX_RADIOS);
++  assert(sizeof(ab.reg_freq_5ghz) / sizeof(ab.reg_freq_5ghz[0]) == MAX_RADIOS);
++  assert(sizeof(ab.reg_freq_6ghz) / sizeof(ab.reg_freq_6ghz[0]) == MAX_RADIOS);
++
++  hw_params.single_pdev_only = true;
++  ab.hw_params = &hw_params;
++
++  /* WCN7850 single-pdev: 2.4 GHz on phy 0, 5 GHz & 6 GHz on phy 1 */
++  pdev.cap.supported_bands = WMI_HOST_WLAN_2GHZ_CAP | WMI_HOST_WLAN_5GHZ_CAP;
++  pdev.cap.band[NL80211_BAND_2GHZ].phy_id = 0;
++  pdev.cap.band[NL80211_BAND_5GHZ].phy_id = 1;
++  pdev.cap.band[NL80211_BAND_6GHZ].phy_id = 1;
++
++  ab.hal_reg_cap[0].low_2ghz_chan = 2402;
++  ab.hal_reg_cap[0].high_2ghz_chan = 2482;
++  ab.hal_reg_cap[1].low_5ghz_chan = 5150;
++  ab.hal_reg_cap[1].high_5ghz_chan = 7125;
++
++  ar.ab = &ab;
++  ar.pdev = &pdev;
++  ar.pdev_idx = 0;
++  ar.supports_6ghz = true;
++
++  /* Case 1: World regdom "00" (2.4 + 5 + 6 GHz) */
++  ab.reg_freq_2ghz[0].start_freq = 2402; ab.reg_freq_2ghz[0].end_freq = 2482;
++  ab.reg_freq_5ghz[0].start_freq = 5170; ab.reg_freq_5ghz[0].end_freq = 5835;
++  ab.reg_freq_6ghz[0].start_freq = 5945; ab.reg_freq_6ghz[0].end_freq = 7125;
++  compute_patched_range(&ar);
++  assert(KHZ_TO_MHZ(ar.freq_range.start_freq) == 2402);
++  assert(KHZ_TO_MHZ(ar.freq_range.end_freq) == 7125);
++  assert(channel_in_range(&ar, 2412));
++  assert(channel_in_range(&ar, 5180));
++  assert(channel_in_range(&ar, 5745));
++  assert(channel_in_range(&ar, 5955));
++
++  /* Case 2: Switch to CN (2.4 + 5 GHz, NO 6 GHz rules -> reg_freq_6ghz empty) */
++  ab.reg_freq_2ghz[0].start_freq = 2402; ab.reg_freq_2ghz[0].end_freq = 2482;
++  ab.reg_freq_5ghz[0].start_freq = 5170; ab.reg_freq_5ghz[0].end_freq = 5835;
++  ab.reg_freq_6ghz[0].start_freq = INT_MAX; ab.reg_freq_6ghz[0].end_freq = 0;
++  /* Ensure another radio's entries do not interfere with pdev_idx 0 */
++  ab.reg_freq_5ghz[1].start_freq = INT_MAX; ab.reg_freq_5ghz[1].end_freq = 0;
++  compute_patched_range(&ar);
++  assert(KHZ_TO_MHZ(ar.freq_range.start_freq) == 2402);
++  assert(KHZ_TO_MHZ(ar.freq_range.end_freq) == 5835);
++  assert(channel_in_range(&ar, 2437));
++  assert(channel_in_range(&ar, 5180));  /* ch 36 */
++  assert(channel_in_range(&ar, 5745));  /* ch 149 */
++  assert(channel_in_range(&ar, 5825));  /* ch 165 */
++  assert(!channel_in_range(&ar, 5955)); /* 6 GHz excluded in CN */
++
++  printf("PASS: WCN7850 single-pdev per-radio reg range preserves 5 GHz (ch 36/149) in CN and 6 GHz in 00\n");
++  return 0;
++}
+diff --git a/tools/apply-ath12k-patches.py b/tools/apply-ath12k-patches.py
+index e5bacd9..75e1db3 100644
+--- a/tools/apply-ath12k-patches.py
++++ b/tools/apply-ath12k-patches.py
+@@ -10,7 +10,8 @@ tree = root / "out/ath12k-src"
+ subprocess.run(["python3", str(root / "tools/fetch-sources.py"), "--check"], check=True)
+ records = []
+ patches = [("ath12k-vht-rx-mcs.patch", ["dp_rx.c"]),
+-           ("ath12k-encrypted-eapol.patch", ["dp_tx.c", "dp_tx.h", "wifi7/dp_tx.c"])]
++           ("ath12k-encrypted-eapol.patch", ["dp_tx.c", "dp_tx.h", "wifi7/dp_tx.c"]),
++           ("ath12k-reg-ranges-per-radio.patch", ["core.h", "mac.c", "reg.c"])]
+ for name, targets in patches:
+     patch = root / "tools/patches" / name
+     inputs = {}
+diff --git a/tools/patches/ath12k-reg-ranges-per-radio.patch b/tools/patches/ath12k-reg-ranges-per-radio.patch
+new file mode 100644
+index 0000000..88cb254
+--- /dev/null
++++ b/tools/patches/ath12k-reg-ranges-per-radio.patch
+@@ -0,0 +1,177 @@
++From: Sheng UniXNU Contributors
++Subject: [PATCH] wifi: ath12k: keep per-radio regulatory frequency ranges and preserve 5 GHz on 6 GHz-capable single-pdev radios
++
++--- a/core.h
+++++ b/core.h
++@@ -1126,9 +1126,9 @@
++ 	/* Denote whether MLO is possible within the device */
++ 	bool single_chip_mlo_support;
++ 
++-	struct ath12k_reg_freq reg_freq_2ghz;
++-	struct ath12k_reg_freq reg_freq_5ghz;
++-	struct ath12k_reg_freq reg_freq_6ghz;
+++	struct ath12k_reg_freq reg_freq_2ghz[MAX_RADIOS];
+++	struct ath12k_reg_freq reg_freq_5ghz[MAX_RADIOS];
+++	struct ath12k_reg_freq reg_freq_6ghz[MAX_RADIOS];
++ 	const struct ath12k_mem_profile_based_param *profile_param;
++ 	enum ath12k_qmi_mem_mode target_mem_mode;
++ 
++--- a/mac.c
+++++ b/mac.c
++@@ -13929,9 +13929,9 @@
++ 		}
++ 
++ 		freq_low = max(reg_cap->low_2ghz_chan,
++-			       ab->reg_freq_2ghz.start_freq);
+++			       ab->reg_freq_2ghz[ar->pdev_idx].start_freq);
++ 		freq_high = min(reg_cap->high_2ghz_chan,
++-				ab->reg_freq_2ghz.end_freq);
+++				ab->reg_freq_2ghz[ar->pdev_idx].end_freq);
++ 
++ 		ath12k_mac_update_ch_list(ar, band,
++ 					  reg_cap->low_2ghz_chan,
++@@ -13974,9 +13974,9 @@
++ 			band->bitrates = ath12k_a_rates;
++ 
++ 			freq_low = max(reg_cap->low_5ghz_chan,
++-				       ab->reg_freq_6ghz.start_freq);
+++				       ab->reg_freq_6ghz[ar->pdev_idx].start_freq);
++ 			freq_high = min(reg_cap->high_5ghz_chan,
++-					ab->reg_freq_6ghz.end_freq);
+++					ab->reg_freq_6ghz[ar->pdev_idx].end_freq);
++ 
++ 			ath12k_mac_update_ch_list(ar, band,
++ 						  reg_cap->low_5ghz_chan,
++@@ -14029,9 +14029,9 @@
++ 			}
++ 
++ 			freq_low = max(reg_cap->low_5ghz_chan,
++-				       ab->reg_freq_5ghz.start_freq);
+++				       ab->reg_freq_5ghz[ar->pdev_idx].start_freq);
++ 			freq_high = min(reg_cap->high_5ghz_chan,
++-					ab->reg_freq_5ghz.end_freq);
+++					ab->reg_freq_5ghz[ar->pdev_idx].end_freq);
++ 
++ 			ath12k_mac_update_ch_list(ar, band,
++ 						  reg_cap->low_5ghz_chan,
++--- a/reg.c
+++++ b/reg.c
++@@ -299,34 +299,51 @@
++ 	ar->freq_range.end_freq = 0;
++ 
++ 	if (supported_bands & WMI_HOST_WLAN_2GHZ_CAP) {
+++		const struct ath12k_reg_freq *reg_2g = &ab->reg_freq_2ghz[ar->pdev_idx];
+++
++ 		if (ab->hw_params->single_pdev_only) {
++-			phy_id = ar->pdev->cap.band[WMI_HOST_WLAN_2GHZ_CAP].phy_id;
+++			phy_id = ar->pdev->cap.band[NL80211_BAND_2GHZ].phy_id;
++ 			reg_cap = &ab->hal_reg_cap[phy_id];
++ 		}
++ 
++-		freq_low = max(reg_cap->low_2ghz_chan, ab->reg_freq_2ghz.start_freq);
++-		freq_high = min(reg_cap->high_2ghz_chan, ab->reg_freq_2ghz.end_freq);
++-
++-		ath12k_mac_update_freq_range(ar, freq_low, freq_high);
+++		if (reg_2g->start_freq < reg_2g->end_freq) {
+++			freq_low = max(reg_cap->low_2ghz_chan, reg_2g->start_freq);
+++			freq_high = min(reg_cap->high_2ghz_chan, reg_2g->end_freq);
+++			if (freq_low < freq_high)
+++				ath12k_mac_update_freq_range(ar, freq_low, freq_high);
+++		}
++ 	}
++ 
++-	if (supported_bands & WMI_HOST_WLAN_5GHZ_CAP && !ar->supports_6ghz) {
+++	if (supported_bands & WMI_HOST_WLAN_5GHZ_CAP) {
+++		const struct ath12k_reg_freq *reg_5g = &ab->reg_freq_5ghz[ar->pdev_idx];
+++
++ 		if (ab->hw_params->single_pdev_only) {
++-			phy_id = ar->pdev->cap.band[WMI_HOST_WLAN_5GHZ_CAP].phy_id;
+++			phy_id = ar->pdev->cap.band[NL80211_BAND_5GHZ].phy_id;
++ 			reg_cap = &ab->hal_reg_cap[phy_id];
++ 		}
++ 
++-		freq_low = max(reg_cap->low_5ghz_chan, ab->reg_freq_5ghz.start_freq);
++-		freq_high = min(reg_cap->high_5ghz_chan, ab->reg_freq_5ghz.end_freq);
++-
++-		ath12k_mac_update_freq_range(ar, freq_low, freq_high);
+++		if (reg_5g->start_freq < reg_5g->end_freq) {
+++			freq_low = max(reg_cap->low_5ghz_chan, reg_5g->start_freq);
+++			freq_high = min(reg_cap->high_5ghz_chan, reg_5g->end_freq);
+++			if (freq_low < freq_high)
+++				ath12k_mac_update_freq_range(ar, freq_low, freq_high);
+++		}
++ 	}
++ 
++ 	if (supported_bands & WMI_HOST_WLAN_5GHZ_CAP && ar->supports_6ghz) {
++-		freq_low = max(reg_cap->low_5ghz_chan, ab->reg_freq_6ghz.start_freq);
++-		freq_high = min(reg_cap->high_5ghz_chan, ab->reg_freq_6ghz.end_freq);
+++		const struct ath12k_reg_freq *reg_6g = &ab->reg_freq_6ghz[ar->pdev_idx];
++ 
++-		ath12k_mac_update_freq_range(ar, freq_low, freq_high);
+++		if (ab->hw_params->single_pdev_only) {
+++			phy_id = ar->pdev->cap.band[NL80211_BAND_6GHZ].phy_id;
+++			reg_cap = &ab->hal_reg_cap[phy_id];
+++		}
+++
+++		if (reg_6g->start_freq < reg_6g->end_freq) {
+++			freq_low = max(reg_cap->low_5ghz_chan, reg_6g->start_freq);
+++			freq_high = min(reg_cap->high_5ghz_chan, reg_6g->end_freq);
+++			if (freq_low < freq_high)
+++				ath12k_mac_update_freq_range(ar, freq_low, freq_high);
+++		}
++ 	}
++ 
++ 	/* If one of the radios within ah has already updated the regd for
++@@ -711,12 +728,16 @@
++ 
++ 	/* Reset start and end frequency for each band
++ 	 */
++-	ab->reg_freq_5ghz.start_freq = INT_MAX;
++-	ab->reg_freq_5ghz.end_freq = 0;
++-	ab->reg_freq_2ghz.start_freq = INT_MAX;
++-	ab->reg_freq_2ghz.end_freq = 0;
++-	ab->reg_freq_6ghz.start_freq = INT_MAX;
++-	ab->reg_freq_6ghz.end_freq = 0;
+++	if (reg_info->phy_id < MAX_RADIOS) {
+++		u32 phy_idx = reg_info->phy_id;
+++
+++		ab->reg_freq_5ghz[phy_idx].start_freq = INT_MAX;
+++		ab->reg_freq_5ghz[phy_idx].end_freq = 0;
+++		ab->reg_freq_2ghz[phy_idx].start_freq = INT_MAX;
+++		ab->reg_freq_2ghz[phy_idx].end_freq = 0;
+++		ab->reg_freq_6ghz[phy_idx].start_freq = INT_MAX;
+++		ab->reg_freq_6ghz[phy_idx].end_freq = 0;
+++	}
++ 
++ 	/* Update reg_rules[] below. Firmware is expected to
++ 	 * send these rules in order(2G rules first and then 5G)
++@@ -728,7 +749,8 @@
++ 			max_bw = min_t(u16, reg_rule->max_bw,
++ 				       reg_info->max_bw_2g);
++ 			flags = ath12k_get_bw_reg_flags(reg_info->max_bw_2g);
++-			ath12k_reg_update_freq_range(&ab->reg_freq_2ghz, reg_rule);
+++			if (reg_info->phy_id < MAX_RADIOS)
+++				ath12k_reg_update_freq_range(&ab->reg_freq_2ghz[reg_info->phy_id], reg_rule);
++ 		} else if (reg_info->num_5g_reg_rules &&
++ 			   (j < reg_info->num_5g_reg_rules)) {
++ 			reg_rule = reg_info->reg_rules_5g_ptr + j++;
++@@ -743,7 +765,8 @@
++ 			 */
++ 			flags = NL80211_RRF_AUTO_BW |
++ 				ath12k_get_bw_reg_flags(reg_info->max_bw_5g);
++-			ath12k_reg_update_freq_range(&ab->reg_freq_5ghz, reg_rule);
+++			if (reg_info->phy_id < MAX_RADIOS)
+++				ath12k_reg_update_freq_range(&ab->reg_freq_5ghz[reg_info->phy_id], reg_rule);
++ 		} else if (reg_info->is_ext_reg_event && reg_6ghz_number &&
++ 			   (k < reg_6ghz_number)) {
++ 			reg_rule = reg_rule_6ghz + k++;
++@@ -752,7 +775,8 @@
++ 				ath12k_get_bw_reg_flags(max_bw_6ghz);
++ 			if (reg_rule->psd_flag)
++ 				flags |= NL80211_RRF_PSD;
++-			ath12k_reg_update_freq_range(&ab->reg_freq_6ghz, reg_rule);
+++			if (reg_info->phy_id < MAX_RADIOS)
+++				ath12k_reg_update_freq_range(&ab->reg_freq_6ghz[reg_info->phy_id], reg_rule);
++ 		} else {
++ 			break;
++ 		}
+diff --git a/tools/test-reg-range.py b/tools/test-reg-range.py
+new file mode 100644
+index 0000000..f8d8281
+--- /dev/null
++++ b/tools/test-reg-range.py
+@@ -0,0 +1,35 @@
++#!/usr/bin/env python3
++"""Host ASan/UBSan test for ath12k-reg-ranges-per-radio.patch."""
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++root = Path(__file__).resolve().parents[1]
++subprocess.run(["bash", str(root / "tools/prepare.sh")], check=True)
++
++with tempfile.TemporaryDirectory() as tmp:
++    exe = Path(tmp) / "reg-range-test"
++    cmd = [
++        "cc", "-std=gnu11", "-O1", "-g", "-fsanitize=address,undefined",
++        "-Wno-incompatible-pointer-types", "-w",
++        "-include", "lx_pci.h",
++        "-I", str(root / "shim/include"),
++        "-I", str(root / "include"),
++        "-I", str(root / "out/pinned"),
++        "-I", str(root / "src"),
++        "-I", str(root / "out"),
++        "-I", str(root / "out/ath12k-src"),
++        "-I", str(root / "out/ath12k-src/wifi7"),
++        str(root / "tests/reg_range_test.c"),
++        "-o", str(exe),
++    ]
++    r = subprocess.run(cmd, capture_output=True, text=True)
++    if r.returncode != 0:
++        sys.stderr.write(r.stderr)
++        raise SystemExit("FAIL: reg_range_test build")
++    run = subprocess.run([str(exe)], capture_output=True, text=True)
++    sys.stderr.write(run.stderr)
++    if run.returncode != 0:
++        raise SystemExit("FAIL: reg_range_test run")
++    print(run.stdout.strip())

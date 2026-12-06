@@ -1,0 +1,563 @@
+diff --git a/package/ShengEthernet.cpp b/package/ShengEthernet.cpp
+index b59e033..ec7d28e 100644
+--- a/package/ShengEthernet.cpp
++++ b/package/ShengEthernet.cpp
+@@ -234,7 +234,7 @@ public:
+     }
+     IOReturn enable(IONetworkInterface *) override {
+         enabled = true;
+-        link(!gWifiOutput || gWifiLink);
++        link(gWifiOutput && gWifiLink);
+         return kIOReturnSuccess;
+     }
+     IOReturn disable(IONetworkInterface *) override {
+diff --git a/package/WifiNet.cpp b/package/WifiNet.cpp
+index 7a5d6db..ab0d7ad 100644
+--- a/package/WifiNet.cpp
++++ b/package/WifiNet.cpp
+@@ -89,7 +89,7 @@ enum {
+ // for the scan-done event.
+ enum { kScanTypeCached = 3 };
+ // events
+-enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };
++enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10, kEvRssiChanged = 13 };
+ // results of an association, as the framework numbers them
+ enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
+ 
+@@ -130,6 +130,7 @@ static_assert(sizeof(assoc_request) == 592 && __builtin_offsetof(assoc_request,
+ static_assert(sizeof(assoc_request27) == 656 && __builtin_offsetof(assoc_request27, network) == 0x10, "24A446 association layout");
+ static_assert(sizeof(channels_list) == 4824, "channel list layout");
+ static_assert(sizeof(link_event) == 32, "link event layout");
++static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "scan frequency limit");
+ 
+ ifnet_t gIf;
+ uint8_t gMac[6];
+@@ -181,7 +182,7 @@ void post_event(uint32_t code, const void *payload, size_t length) {
+ }
+ // link state for the network configuration: the interface's flags and the stack's own link events
+ void post_link(bool up) {
+-  gLinkUpMs = up ? continuous_ms() : 0;
++  __atomic_store_n(&gLinkUpMs, up ? continuous_ms() : 0, __ATOMIC_RELEASE);
+ #if SHENG_WIFI_ETHERNET
+   sheng_ethernet_wifi_link(up);   // the family posts the link events and sets the interface's flags
+ #else
+@@ -279,11 +280,25 @@ void on_link_update(const nw_wifi_status *status) {
+   if (!gPower || gLinkSuppressed || status->state != NW_STA_UP || status->signal_dbm >= 0) return;
+   link_event event{}; event.rssi = status->signal_dbm;
+   event.noise = static_cast<uint16_t>(-95); event.snr = status->signal_dbm > -95 ? status->signal_dbm + 95 : 0;
+-  post_event(kEvLinkChanged, &event, sizeof event);
++  post_event(kEvRssiChanged, &event, sizeof event);
+ }
+ // What the address configuration exchanges, as it crosses the interface: DHCP messages (type, transaction, offered address) and ARP, the first
+ // ones of each direction, and per-kind counts for the traffic line.
+ struct Kinds { uint32_t arp, ip4, dhcp, ip6, other; } gKindsIn, gKindsOut;
++
++// RFC 3442 routes are a prefix width, the significant prefix octets, and a four-byte next hop.
++bool dhcp_classless_default(const uint8_t *data, size_t len) {
++  bool found = false;
++  while (len) {
++    const unsigned width = *data++; len--;
++    const unsigned entry = (width + 7) / 8 + 4;
++    if (width > 32 || entry > len) return false;
++    found |= width == 0;
++    data += entry; len -= entry;
++  }
++  return found;
++}
++
+ void note_frame(const uint8_t *e, size_t n, bool out) {
+   Kinds &k = out ? gKindsOut : gKindsIn; const unsigned type = n >= 14 ? (e[12] << 8 | e[13]) : 0; const char *dir = out ? "out" : "in";
+   if (type == 0x0806) {
+@@ -293,29 +308,45 @@ void note_frame(const uint8_t *e, size_t n, bool out) {
+   if (type == 0x86dd) { k.ip6++; return; }
+   if (type != 0x0800 || n < 34) { k.other++; return; }
+   k.ip4++; const uint8_t *ip = e + 14; const unsigned ihl = (ip[0] & 15) * 4;
+-  if (ip[9] != 17 || n < 14 + ihl + 8) return;
++  if (ip[0] >> 4 != 4 || ihl < 20 || ip[9] != 17 || (ip[6] & 0x3f) || ip[7] || n < 14 + ihl + 8) return;
+   const uint8_t *udp = ip + ihl; const unsigned sp = udp[0] << 8 | udp[1], dp = udp[2] << 8 | udp[3];
+-  if (!((sp == 67 || sp == 68) && (dp == 67 || dp == 68))) return;
+-  k.dhcp++; const uint8_t *b = udp + 8; const size_t bl = n - (b - e); unsigned msg = 0;
+-  for (size_t o = 240; bl >= 240 && o + 2 <= bl && b[o] != 255; o += b[o] ? 2 + b[o + 1] : 1) if (b[o] == 53 && o + 2 < bl) { msg = b[o + 2]; break; }
+-  static unsigned shown[2]; if (shown[out]++ < 24 && bl >= 240)
+-    log(6, "wifi-net: dhcp %s type %u xid %02x%02x%02x%02x flags %02x%02x to %02x:%02x:%02x:%02x:%02x:%02x yiaddr %u.%u.%u.%u", dir, msg, b[4], b[5], b[6], b[7], b[10], b[11],
+-        e[0], e[1], e[2], e[3], e[4], e[5], b[16], b[17], b[18], b[19]);
+-  // An offer or acknowledgement: the network settings the server hands out (mask, router, name servers, lease), to tell a server that
+-  // gives no IPv4 name server from a client that drops one.
+-  if (out || (msg != 2 && msg != 5)) return;
+-  char opts[124]; int at = 0;   // fits the 160-byte log line
+-  for (size_t o = 240; o + 2 <= bl && b[o] != 255 && at >= 0 && at < static_cast<int>(sizeof opts) - 24; o += b[o] ? 2 + b[o + 1] : 1) {
+-    if (!b[o]) continue;
+-    const unsigned code = b[o], len = b[o + 1]; const uint8_t *v = b + o + 2;
+-    if (o + 2 + len > bl) break;
+-    if ((code == 1 || code == 3 || code == 6 || code == 54) && len >= 4)
++  if (sp != (out ? 68u : 67u) || dp != (out ? 67u : 68u)) return;
++  k.dhcp++;
++  const unsigned ipLength = ip[2] << 8 | ip[3], udpLength = udp[4] << 8 | udp[5];
++  if (udpLength < 8 + 240 || ipLength > n - 14 || ipLength < ihl + udpLength) return;
++  const uint8_t *b = udp + 8;
++  if (b[0] != (out ? 1 : 2) || memcmp(b + 236, "\x63\x82\x53\x63", 4) != 0) return;
++  static unsigned shown[2]; if (shown[out] >= 24) return;
++  const size_t bl = udpLength - 8;
++  unsigned msg = 0;
++  bool router = false, classless = false, classlessDefault = false;
++  char opts[92] = {}; int at = 0;
++  for (size_t o = 240; o < bl;) {
++    const unsigned code = b[o++];
++    if (code == 255) break;
++    if (!code) continue;
++    if (o == bl) return;
++    const unsigned len = b[o++];
++    if (len > bl - o) return;
++    const uint8_t *v = b + o;
++    o += len;
++    if (code == 53 && len == 1) msg = v[0];
++    if (code == 3 && len >= 4 && len % 4 == 0) router = true;
++    if (code == 121) { classless = true; classlessDefault |= dhcp_classless_default(v, len); }
++    if (out || at >= static_cast<int>(sizeof opts) - 24) continue;
++    if ((code == 1 || code == 3 || code == 6 || code == 54) && len >= 4) {
+       for (unsigned i = 0; i + 4 <= len && at < static_cast<int>(sizeof opts) - 24; i += 4)
+         at += snprintf(opts + at, sizeof opts - at, " %u=%u.%u.%u.%u", code, v[i], v[i + 1], v[i + 2], v[i + 3]);
+-    else if (code == 51 && len == 4) at += snprintf(opts + at, sizeof opts - at, " 51=%u", v[0] << 24 | v[1] << 16 | v[2] << 8 | v[3]);
++    } else if (code == 51 && len == 4) at += snprintf(opts + at, sizeof opts - at, " 51=%u", static_cast<uint32_t>(v[0]) << 24 | v[1] << 16 | v[2] << 8 | v[3]);
+     else at += snprintf(opts + at, sizeof opts - at, " %u", code);
+   }
+-  log(6, "wifi-net: dhcp %s type %u options%s", dir, msg, opts);
++  shown[out]++;
++  const uint64_t upAt = __atomic_load_n(&gLinkUpMs, __ATOMIC_ACQUIRE), now = continuous_ms();
++  const uint64_t age = upAt && now >= upAt ? now - upAt : 0;
++  log(6, "wifi-net: dhcp %s type %u xid %02x%02x%02x%02x yiaddr %u.%u.%u.%u link %u age-ms %llu", dir, msg, b[4], b[5], b[6], b[7],
++      b[16], b[17], b[18], b[19], upAt != 0, static_cast<unsigned long long>(age));
++  if (!out && (msg == 2 || msg == 5))
++    log(6, "wifi-net: dhcp %s type %u router3 %u classless121 %u default121 %u options%s", dir, msg, router, classless, classlessDefault, opts);
+ }
+ // Receive measurements (log-wifi=1; nothing is read or counted without it).
+ inline uint64_t rx_now() { return gRxProfile ? mach_absolute_time() : 0; }
+@@ -386,6 +417,11 @@ void flush_rx() {
+     gRxHead = gRxTail = nullptr; gRxPendingPackets = gRxPendingBytes = 0;
+     struct ifnet_stat_increment_param inc{}; inc.packets_in = count; inc.bytes_in = bytes;
+     const uint64_t began = rx_now();
++#if SHENG_WIFI_ETHERNET
++    for (mbuf_t p = packets; p; p = mbuf_nextpkt(p)) {
++      if (void *header = mbuf_pkthdr_header(p)) bpf_tap_in(gIf, DLT_EN10MB, p, header, 14);
++    }
++#endif
+     const errno_t error = ifnet_input(gIf, packets, &inc);
+     gRxTime.input += rx_now() - began;
+     gRxBatches++; if (count > gRxLargestBatch) gRxLargestBatch = count;
+@@ -617,15 +653,18 @@ int apple80211(bool set, apple80211req &rq) {
+       // a settled link the scan goes on the air unless its channels were just there (WifiScanPolicy.h). Otherwise the daemon gets the
+       // held results.
+       const uint64_t now = continuous_ms();
+-      if (st.state != NW_STA_UP) gLinkUpMs = 0; else if (!gLinkUpMs) gLinkUpMs = now;
++      const uint64_t upAt = __atomic_load_n(&gLinkUpMs, __ATOMIC_ACQUIRE);
++      const uint64_t linkAge = upAt && now >= upAt ? now - upAt : 0;
+       const sheng_wifi_link link = st.state == NW_STA_UP ? ShengWifiLinkUp : st.state >= NW_STA_AUTH ? ShengWifiLinkJoining : ShengWifiLinkNone;
+-      if (!sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
+-        if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
++      if (!sheng_wifi_scan_on_air(&gAir, link, linkAge, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
++        if (!gCachedScan) return ENOMEM;
++        unsigned idle = 0;
++        if (!__atomic_compare_exchange_n(&gScanning, &idle, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
+         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
+-        gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
++        gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
+       // (a request that meets a scan under way is merged into it by the module, and its own channels may not be visited)
+-      const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
+-      gScanning = 1; gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
++      const bool merged = __atomic_exchange_n(&gScanning, 1u, __ATOMIC_ACQ_REL) != 0;
++      gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
+       int result = nw_wifi_scan_frequencies(ssid && ssidLength && ssidLength <= 32 ? ssid : nullptr, ssid && ssidLength <= 32 ? ssidLength : 0,
+                                             frequencies ? mhz : nullptr, frequencies);
+       if (result) { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); return ENETDOWN; }
+@@ -694,8 +733,9 @@ int apple80211(bool set, apple80211req &rq) {
+   case kAssociateResult: return answer_value(rq, static_cast<uint32_t>(gAssocResult));
+   case kSupportedChannels: case kHwSupportedChannels: {
+     out.chans.version = 1; unsigned n = 0;
+-    static const uint16_t known[] = { 2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825 };
+-    for (uint16_t f : known) { fill_channel(*reinterpret_cast<channel *>(&out.chans.list[n]), f); out.chans.list[n].flags |= 0x80; n++; }
++    for (uint16_t f : sheng_wifi_channel_frequencies) {
++      fill_channel(out.chans.list[n], f); out.chans.list[n].flags |= sheng_wifi_channel_scan_flag(f); n++;
++    }
+     out.chans.count = n; return copy_out(rq, &out.chans, sizeof out.chans); }
+   case kScanResult: {
+     // A held network that has not been heard for a minute is passed over (WifiScanPolicy.h).
+@@ -1015,6 +1055,7 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
+ #endif
+   memcpy(gMac, mac, 6);
+   gGrp = lck_grp_alloc_init("wifi-net", LCK_GRP_ATTR_NULL); gLock = lck_mtx_alloc_init(gGrp, LCK_ATTR_NULL);
++  gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
+   { uint32_t diagnostics = 0; PE_parse_boot_argn("log-wifi", &diagnostics, sizeof diagnostics); gRxProfile = diagnostics != 0; }
+ #if SHENG_WIFI_ETHERNET
+   (void)if_event_stub;
+@@ -1037,6 +1078,7 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
+   if (!attached) { log(3, "wifi-net: no Ethernet controller (ethernet=1) to carry the module's frames"); return; }
+   gIf = sheng_ethernet_ifnet();
+   nw_wifi_set_events(&gEvents);
++  post_event(kEvPowerChanged, nullptr, 0);
+   { uint32_t aj = 0; PE_parse_boot_argn("wifi-aj", &aj, sizeof aj);
+     thread_t t = nullptr; if (aj && kernel_thread_start(autoJoin, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
+     t = nullptr; if (kernel_thread_start(trafficLog, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t); }
+diff --git a/package/WifiScan.h b/package/WifiScan.h
+index 2460cc0..cbd72ba 100644
+--- a/package/WifiScan.h
++++ b/package/WifiScan.h
+@@ -85,10 +85,27 @@ static inline void sheng_wifi_scan_multiple_target(const struct sheng_wifi_scan_
+ #define SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT 0x210u
+ #define SHENG_WIFI_SCAN_MULTIPLE_CHANNELS 0x214u
+ #define SHENG_WIFI_SCAN_CHANNEL_ENTRY 12u
+-#define SHENG_WIFI_SCAN_CHANNELS_READ 64u   // entries read; a longer list is every band anyway
++#define SHENG_WIFI_SCAN_CHANNELS_READ 64u   // a longer list falls back to a broad scan
+ #define SHENG_WIFI_SCAN_FREQUENCIES 32u     // Ath12kWifi NW_WIFI_SCAN_FREQUENCIES_MAX
+ #define SHENG_WIFI_CHANNEL_2GHZ 0x8u
+ #define SHENG_WIFI_CHANNEL_5GHZ 0x10u
++#define SHENG_WIFI_CHANNEL_ACTIVE 0x80u
++#define SHENG_WIFI_CHANNEL_DFS 0x100u
++
++// Hardware channel candidates. cfg80211 and the firmware apply the actual country and scan restrictions.
++static const uint16_t sheng_wifi_channel_frequencies[] = {
++    2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
++    5180, 5200, 5220, 5240,
++    5260, 5280, 5300, 5320,
++    5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5720,
++    5745, 5765, 5785, 5805, 5825,
++};
++
++static inline uint32_t sheng_wifi_channel_scan_flag(uint32_t mhz)
++{
++    if ((mhz >= 5260 && mhz <= 5320) || (mhz >= 5500 && mhz <= 5720)) return SHENG_WIFI_CHANNEL_DFS;
++    return SHENG_WIFI_CHANNEL_ACTIVE;
++}
+ 
+ // MHz of a channel this driver reports (2.4 and 5 GHz), 0 for another band.
+ static inline uint32_t sheng_wifi_channel_mhz(uint32_t channel, uint32_t flags)
+@@ -98,7 +115,7 @@ static inline uint32_t sheng_wifi_channel_mhz(uint32_t channel, uint32_t flags)
+     return 0;
+ }
+ 
+-// The distinct frequencies asked for, in order, into mhz; 0 for every band: no list, none this driver reports, more entries than
++// The distinct frequencies asked for, in order, into mhz; 0 for a broad scan: no list, none this driver reports, more entries than
+ // SHENG_WIFI_SCAN_CHANNELS_READ or distinct frequencies than SHENG_WIFI_SCAN_FREQUENCIES, or a list past the size copied.
+ static inline uint32_t sheng_wifi_scan_frequencies(const uint8_t *req, size_t size, uint32_t count_at, uint32_t list_at,
+                                                    uint32_t mhz[SHENG_WIFI_SCAN_FREQUENCIES])
+diff --git a/package/WifiScanPolicy.h b/package/WifiScanPolicy.h
+index a371b4a..acae192 100644
+--- a/package/WifiScanPolicy.h
++++ b/package/WifiScanPolicy.h
+@@ -5,7 +5,7 @@
+ //   of networks shows what a scan hands it, of any age, so a held network not heard for SHENG_WIFI_HELD_MS is not handed out: one
+ //   whose access point went out of range leaves the list. The joined network reads an age of 0 while its link is up.
+ // - While a join is under way, and for SHENG_WIFI_LINK_SETTLE_MS after the link came up, a scan is answered from the held networks:
+-//   off the channel the access point's handshake frames and the DHCP answers are missed.
++//   off the channel the access point's handshake frames and the DHCP answers can be missed, even when the scan cache is empty.
+ // - On a settled link a scan goes on the air; the firmware returns to the access point's channel between the channels it visits.
+ //   The system asks for the channels in batches and several of its clients ask in turn, about every 7 s in all, so a request whose
+ //   channels were all on the air within SHENG_WIFI_RESCAN_MS is answered from the held networks.
+@@ -63,8 +63,9 @@ static inline bool sheng_wifi_air_recent(uint64_t at_ms, uint64_t now_ms)
+ static inline bool sheng_wifi_scan_on_air(const struct sheng_wifi_air *air, enum sheng_wifi_link link, uint64_t link_ms, bool held,
+                                           const uint32_t *mhz, size_t count, uint64_t now_ms)
+ {
+-    if (link == ShengWifiLinkNone || !held) return true;
++    if (link == ShengWifiLinkNone) return true;
+     if (link == ShengWifiLinkJoining || link_ms < SHENG_WIFI_LINK_SETTLE_MS) return false;
++    if (!held) return true;
+     if (sheng_wifi_air_recent(air->every_ms, now_ms)) return false;
+     if (!count) return true;
+     for (size_t i = 0; i < count; ++i) {
+diff --git a/package/tests/wifi_scan_host.c b/package/tests/wifi_scan_host.c
+index e72cc24..89cdadb 100644
+--- a/package/tests/wifi_scan_host.c
++++ b/package/tests/wifi_scan_host.c
+@@ -150,6 +150,19 @@ static void single_scan_channels_become_frequencies(void)
+     CHECK(mhz[0] == 2412 && mhz[1] == 2472 && mhz[2] == 2484);
+ }
+ 
++static void radar_channels_are_advertised_for_passive_scanning(void)
++{
++    static const uint16_t tested[] = {5180, 5260, 5320, 5500, 5720, 5745, 5825};
++    for (unsigned i = 0; i < sizeof(tested) / sizeof(tested[0]); ++i) {
++        const uint16_t mhz = tested[i];
++        unsigned found = 0;
++        for (unsigned j = 0; j < sizeof(sheng_wifi_channel_frequencies) / sizeof(sheng_wifi_channel_frequencies[0]); ++j)
++            found += sheng_wifi_channel_frequencies[j] == mhz;
++        CHECK(found == 1);
++        CHECK(sheng_wifi_channel_scan_flag(mhz) == (i >= 1 && i <= 4 ? SHENG_WIFI_CHANNEL_DFS : SHENG_WIFI_CHANNEL_ACTIVE));
++    }
++}
++
+ // Repeated channels once; a band this driver does not report (6 GHz) left out; none left, or a list that does not fit, is every band.
+ static void channel_lists_are_cleaned(void)
+ {
+@@ -187,6 +200,7 @@ int main(void)
+     malformed_requests_are_refused();
+     named_scan_channels_become_frequencies();
+     single_scan_channels_become_frequencies();
++    radar_channels_are_advertised_for_passive_scanning();
+     channel_lists_are_cleaned();
+     printf("checks %u\n", checks);
+     return 0;
+diff --git a/package/tests/wifi_scan_policy_host.c b/package/tests/wifi_scan_policy_host.c
+index d3678ee..785364a 100644
+--- a/package/tests/wifi_scan_policy_host.c
++++ b/package/tests/wifi_scan_policy_host.c
+@@ -40,9 +40,10 @@ static void a_join_under_way_and_a_new_link_keep_the_channel(void)
+     CHECK(!sheng_wifi_scan_on_air(&air, ShengWifiLinkUp, 0, true, low, COUNT(low), now));
+     CHECK(!sheng_wifi_scan_on_air(&air, ShengWifiLinkUp, SHENG_WIFI_LINK_SETTLE_MS - 1, true, low, COUNT(low), now));
+     CHECK(sheng_wifi_scan_on_air(&air, ShengWifiLinkUp, SHENG_WIFI_LINK_SETTLE_MS, true, low, COUNT(low), now));
+-    // Nothing is held to answer with: the scan runs, as it did.
+-    CHECK(sheng_wifi_scan_on_air(&air, ShengWifiLinkJoining, 0, false, low, COUNT(low), now));
+-    CHECK(sheng_wifi_scan_on_air(&air, ShengWifiLinkUp, 0, false, NULL, 0, now));
++    // With an empty cache, the join and initial address configuration still keep the channel.
++    CHECK(!sheng_wifi_scan_on_air(&air, ShengWifiLinkJoining, 0, false, low, COUNT(low), now));
++    CHECK(!sheng_wifi_scan_on_air(&air, ShengWifiLinkUp, SHENG_WIFI_LINK_SETTLE_MS - 1, false, NULL, 0, now));
++    CHECK(sheng_wifi_scan_on_air(&air, ShengWifiLinkUp, SHENG_WIFI_LINK_SETTLE_MS, false, NULL, 0, now));
+ }
+ 
+ static void on_a_settled_link_channels_just_on_the_air_are_not_scanned_again(void)
+diff --git a/porting.toml b/porting.toml
+index 92c1e22..a50f14e 100644
+--- a/porting.toml
++++ b/porting.toml
+@@ -816,6 +816,11 @@ completion = ["Scanning, association, address configuration and sustained bidire
+ limits = ["Current-image device checks pending: cancellation/timeout completion, runtime signal display, Data firmware startup, throughput, jitter and heat."]
+ next_action = ["Complete the pending device checks and tune packet processing, scheduling and power from the measured results."]
+ 
++[[area.evidence]]
++kind = "source"
++reference = "package/WifiNet.cpp"
++result = "The macOS Ethernet carrier follows Wi-Fi authorization. Scans keep the association channel through the initial 15 seconds of the link, even with an empty cache. DHCP Offer and ACK logs report whether the router option or a classless default route is present. The 5 GHz backport retains WCN7850 regulatory rules and the installed supplicant's 32-frequency limit. Gateway installation and channel discovery require device verification."
++
+ [[area.evidence]]
+ kind = "host"
+ reference = "scripts/build-wifi-userspace.py"
+diff --git a/scripts/check-wifi-association.py b/scripts/check-wifi-association.py
+index 79c95bf..49e7ff0 100644
+--- a/scripts/check-wifi-association.py
++++ b/scripts/check-wifi-association.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Exercise WifiNet's production association decoder with fixed wire fixtures."""
++"""Exercise WifiNet's association, link notifications and DHCP diagnostics."""
+ from pathlib import Path
+ import hashlib
+ import json
+@@ -24,6 +24,7 @@ events = section('// events\n', 'using channel')
+ link_type = 'struct link_event {' + section('struct link_event {', 'static_assert(sizeof(scan_result)')
+ notifications = 'void post_event(' + section('void post_event(', '// ---- what the module tells us ----')
+ callbacks = 'void on_connect_done(' + section('void on_connect_done(', '// What the address configuration exchanges')
++dhcp = 'struct Kinds {' + section('struct Kinds {', '// Receive measurements')
+ power = 'int power(apple80211req &rq) {' + section('case kPower: {', 'case kScanReq:')
+ power_get = 'int power_get(apple80211req &rq) { nw_wifi_status st; visible_status(st); uint32_t w[6]{}; w[0]' + section('case kPower: w[0]', 'case kState:') + '}\n'
+ scan = 'int scan(apple80211req &rq, uint32_t type = kScanReq) { struct Out { uint8_t raw[5120]; } out{}; nw_wifi_status st; visible_status(st);' + section('case kScanReq: case kScanReqMultiple: {', 'case kAssociate:')
+@@ -31,10 +32,12 @@ auth = 'int auth(apple80211req &rq) { uint32_t w[4]{}; w[0]' + section('case kAu
+ 
+ prefix = r'''
+ #include <cassert>
++#include <cstdarg>
+ #include <cstdint>
+ #include <cstring>
+ #include <cerrno>
+ #include <cstdio>
++#include <string>
+ #include <vector>
+ #include "nw_abi.h"
+ #include "WifiScan.h"
+@@ -45,7 +48,8 @@ struct apple80211req { uint32_t req_len; user_addr_t req_data; uint32_t req_kern
+ static bool copy_fault, gUserJoin, gKeyed, gKeepJoin, had_bssid, had_key;
+ static sheng_wifi_air gAir;
+ static uint64_t gLinkUpMs;
+-static uint64_t continuous_ms() { return 100000; }
++static uint64_t now_ms = 100000;
++static uint64_t continuous_ms() { return now_ms; }
+ static constexpr uint32_t kScanReq = 10, kScanTypeCached = 3;
+ static bool gPower = true, gLinkSuppressed, gAssocModern, gJoinPending;
+ static int gAssocResult, calls, connect_error;
+@@ -60,10 +64,8 @@ static void nw_wifi_power_mock(int enabled) { power_calls++; last_power = enable
+ static void sheng_wifi_wake() {}
+ static unsigned gScanning, gScanCursor, gResultsShown, scan_calls;
+ static int scan_error;
+-static void *gCachedScan;
++static void *gCachedScan = reinterpret_cast<void *>(1);
+ static constexpr int kMillisecondScale = 1;
+-static void cached_scan_done(void *, void *) {}
+-static void *thread_call_allocate(void (*)(void *, void *), void *) { return reinterpret_cast<void *>(1); }
+ static void clock_interval_to_deadline(unsigned, int, uint64_t *value) { *value = 1; }
+ static void thread_call_enter_delayed(void *, uint64_t) {}
+ static int nw_wifi_bss_count_mock() { return 0; }
+@@ -107,7 +109,14 @@ static int sheng_kev_post(kev_msg *msg) {
+ static uint8_t seen_ssid[32], seen_bssid[6];
+ static char seen_key[64];
+ static size_t seen_ssid_length, seen_key_length;
+-static void log(int, const char *, ...) {}
++static bool capture_log;
++static std::vector<std::string> logged;
++static void log(int, const char *format, ...) {
++    if (!capture_log) return;
++    char message[160]; va_list args; va_start(args, format);
++    vsnprintf(message, sizeof message, format, args); va_end(args);
++    logged.emplace_back(message);
++}
+ static int copyin(user_addr_t src, void *dst, size_t size) {
+     if (copy_fault) return EFAULT;
+     memcpy(dst, reinterpret_cast<const void *>(src), size); return 0;
+@@ -128,6 +137,51 @@ static int nw_wifi_connect_mock(const uint8_t *ssid, size_t length, const uint8_
+ #define nw_wifi_connect nw_wifi_connect_mock
+ '''
+ fixtures = r'''
++static void set_length(std::vector<uint8_t> &frame, size_t offset, size_t length) {
++    frame[offset] = length >> 8; frame[offset + 1] = length & 0xff;
++}
++static std::vector<uint8_t> dhcp_ack(std::initializer_list<uint8_t> options) {
++    std::vector<uint8_t> frame(14 + 20 + 8 + 240);
++    frame[12] = 8; frame[14] = 0x45; frame[23] = 17;
++    frame[35] = 67; frame[37] = 68; frame[42] = 2;
++    memcpy(frame.data() + 42 + 236, "\x63\x82\x53\x63", 4);
++    frame.insert(frame.end(), options);
++    set_length(frame, 16, frame.size() - 14); set_length(frame, 38, frame.size() - 34);
++    return frame;
++}
++static void check_dhcp() {
++    capture_log = true;
++    gLinkUpMs = now_ms - 1450;
++    auto frame = dhcp_ack({0, 53, 1, 5, 3, 4, 10, 0, 0, 1, 51, 4, 128, 0, 0, 1, 255});
++    note_frame(frame.data(), frame.size(), false);
++    assert(logged.size() == 2 && logged[0].find("age-ms 1450") != std::string::npos);
++    assert(logged[1].find("router3 1 classless121 0 default121 0") != std::string::npos);
++    assert(logged[1].find("3=10.0.0.1") != std::string::npos && logged[1].find("51=2147483649") != std::string::npos);
++    logged.clear();
++    frame = dhcp_ack({53, 1, 5, 121, 13, 24, 192, 0, 2, 10, 0, 0, 1, 0, 10, 0, 0, 1, 255});
++    note_frame(frame.data(), frame.size(), false);
++    assert(logged.size() == 2 && logged[1].find("router3 0 classless121 1 default121 1") != std::string::npos);
++    logged.clear();
++    frame = dhcp_ack({53, 1, 5, 121, 8, 24, 192, 0, 2, 10, 0, 0, 1, 255});
++    note_frame(frame.data(), frame.size(), false);
++    assert(logged.size() == 2 && logged[1].find("router3 0 classless121 1 default121 0") != std::string::npos);
++    logged.clear();
++    frame = dhcp_ack({53, 1, 5, 255});
++    note_frame(frame.data(), frame.size(), false);
++    assert(logged.size() == 2 && logged[1].find("router3 0 classless121 0 default121 0") != std::string::npos);
++    logged.clear();
++    frame = dhcp_ack({53, 1, 5, 3, 4, 10, 0});
++    note_frame(frame.data(), frame.size(), false); // truncated option
++    assert(logged.empty());
++    frame = dhcp_ack({53, 1, 5, 3, 4, 10, 0, 0, 1, 255});
++    note_frame(frame.data(), frame.size() - 1, false); // UDP length extends past the frame
++    assert(logged.empty());
++    frame[20] = 0x20; note_frame(frame.data(), frame.size(), false); // fragment
++    assert(logged.empty());
++    const uint8_t bad_route[] = {0, 10, 0, 0, 1, 33, 0, 0, 0, 0};
++    assert(!dhcp_classless_default(bad_route, sizeof bad_route));
++    capture_log = false;
++}
+ static uint8_t wire[656];
+ static void put32(unsigned offset, uint32_t value) { memcpy(wire + offset, &value, 4); }
+ static apple80211req fixture(unsigned length, unsigned key_length, unsigned cipher) {
+@@ -238,6 +292,10 @@ int main() {
+     visible_status(visible); assert(visible.state == NW_STA_IDLE);
+     assert(associate(rq) == 0 && calls == queued + 1 && !gLinkSuppressed); // drain, then rejoin
+     physical.state = NW_STA_UP; on_connect_done(NW_RES_OK);
++    sent.clear(); now_ms += 500; physical.signal_dbm = -60;
++    on_link_update(&physical);
++    assert(sent.size() == 1 && sent[0].code == kEvRssiChanged && sent[0].data.size() == 48);
++    assert((if_flags & IFF_RUNNING) && gLinkUpMs == now_ms - 500);
+     sent.clear(); disconnect_user(); assert(!(if_flags & IFF_RUNNING) && sent.size() == 4);
+     gLinkSuppressed = false; sent.clear(); on_link_lost(16);
+     assert(sent.size() == 4 && sent[1].data[32] == 1 && gAssocResult == 2);
+@@ -253,8 +311,16 @@ int main() {
+     physical.state = NW_STA_IDLE; assert(power_get(rr) == 0 && radio[2] == 1);
+     uint8_t scan_wire[128]{}; apple80211req sr = {sizeof scan_wire, reinterpret_cast<user_addr_t>(scan_wire)};
+     scan_error = -1; assert(scan(sr) == ENETDOWN && scan_calls == 1 && !gScanning);
+-    scan_error = 0; assert(scan(sr) == 0 && scan_calls == 2 && gScanning);
++    gScanCursor = 3;
++    scan_error = 0; assert(scan(sr) == 0 && scan_calls == 2 && gScanning && !gScanCursor && !gResultsShown);
+     gPower = false; assert(scan(sr) == ENETDOWN && scan_calls == 2);
++    gPower = true; physical.state = NW_STA_AUTH; gScanning = 0;
++    assert(scan(sr) == 0 && scan_calls == 2 && gScanning && gResultsShown == 24); // no off-channel scan with an empty cache
++    physical.state = NW_STA_UP; post_link(true); gScanning = 0;
++    now_ms += SHENG_WIFI_LINK_SETTLE_MS - 1;
++    assert(scan(sr) == 0 && scan_calls == 2 && gScanning);
++    gScanning = 0; now_ms++;
++    assert(scan(sr) == 0 && scan_calls == 3 && gScanning);
+     gPower = true; gLinkSuppressed = false; gAssocModern = true; physical.state = NW_STA_IDLE;
+     sent.clear(); on_connect_done(NW_RES_OK);
+     assert(sent.empty()); // A callback cannot manufacture authorization from an idle snapshot.
+@@ -263,10 +329,11 @@ int main() {
+     assert(sent[1].code == 9 && sent[1].data.size() == 556);
+     memcpy(&actual, sent[1].data.data() + 16 + 0x214, 4);
+     memcpy(&valid, sent[1].data.data() + 16 + 0x218, 4); assert(actual == 21 && valid == 1);
+-    puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection and power-off/leave");
++    check_dhcp();
++    puts("PASS: association, link events, protected initial scans and DHCP router diagnostics");
+ }
+ '''
+-unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + decoder + notifications + callbacks + power + power_get + scan + auth + join + fixtures
++unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + decoder + notifications + callbacks + dhcp + power + power_get + scan + auth + join + fixtures
+ (out / 'test.cpp').write_text(unit)
+ subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
+                 '-fsanitize=address,undefined', '-I', str(root / 'drivers/Ath12kWifi/include'), '-I', str(root / 'package'),
+diff --git a/scripts/check-wifi-rx.py b/scripts/check-wifi-rx.py
+index bda8425..4899a1d 100644
+--- a/scripts/check-wifi-rx.py
++++ b/scripts/check-wifi-rx.py
+@@ -26,7 +26,9 @@ struct Mbuf {
+ };
+ using mbuf_t = Mbuf *; using errno_t = int;
+ using nw_packet_reader = int (*)(void *, size_t, void *, size_t);
++#define SHENG_WIFI_ETHERNET 1
+ static int gIf = 1;
++static int sheng_ethernet_ifnet() { return gIf; }
+ static uint32_t gRxFrames, gRxErrors; static int gRxLastError;
+ static uint32_t gRxNoBuffer, gRxChains, gRxLongest;
+ static mbuf_t gRxHead, gRxTail;
+@@ -39,10 +41,10 @@ static struct { uint64_t alloc, copy, input; } gRxTime;
+ static uint64_t ticks;
+ static uint64_t rx_now() { return gRxProfile ? ++ticks : 0; }
+ static unsigned noted, noted_bytes, ordered;
+-static unsigned live, input_calls, reported_packets, reported_bytes;
++static unsigned live, input_calls, reported_packets, reported_bytes, tapped;
+ static bool fail_allocation; static int input_error;
+ static std::vector<std::vector<uint8_t>> delivered;
+-enum { MBUF_DONTWAIT = 1 };
++enum { MBUF_DONTWAIT = 1, DLT_EN10MB = 1 };
+ struct ifnet_stat_increment_param { uint32_t packets_in{}, bytes_in{}; };
+ static void note_frame(const uint8_t *, size_t n, bool) { noted++; noted_bytes += n; }
+ static void note_order(const uint8_t *, size_t) { ordered++; }
+@@ -74,13 +76,20 @@ static void mbuf_setlen(mbuf_t m, size_t n) { assert(m->offset + n <= m->data.si
+ static void mbuf_pkthdr_setlen(mbuf_t m, size_t n) { m->packet_length = n; }
+ static void mbuf_pkthdr_setrcvif(mbuf_t, int) {}
+ static void mbuf_pkthdr_setheader(mbuf_t m, void *p) { m->header = p; }
++static void *mbuf_pkthdr_header(mbuf_t m) { return m->header; }
+ static void mbuf_setnextpkt(mbuf_t m, mbuf_t next) { m->nextpkt = next; }
+ static void mbuf_adj(mbuf_t m, size_t n) {
+   m->packet_length -= n;
+   for (; m && n; m = m->next) { size_t take = n < m->length ? n : m->length; m->offset += take; m->length -= take; n -= take; }
+   assert(!n);
+ }
++static void bpf_tap_in(int ifp, unsigned dlt, mbuf_t m, const void *header, size_t length) {
++  assert(ifp == gIf && dlt == DLT_EN10MB && header == m->header && length == 14);
++  assert(static_cast<const uint8_t *>(header) + length == mbuf_data(m));
++  tapped++;
++}
+ static int ifnet_input(int, mbuf_t m, const ifnet_stat_increment_param *stats) {
++  assert(tapped == reported_packets + stats->packets_in);
+   input_calls++; reported_packets += stats->packets_in; reported_bytes += stats->bytes_in;
+   unsigned packets = 0, bytes = 0;
+   while (m) {
+@@ -106,7 +115,8 @@ int main() {
+   auto a = frame(1500, 0x5a), b = frame(14, 0x99), c = frame(4096, 0x27);
+   for (unsigned i = 0; i < 32; i++) on_rx(a.data(), a.size());
+   assert(!input_calls && gRxPendingPackets == 32 && gRxBulkAllocations == 2); flush_rx();
+-  assert(input_calls == 1 && reported_packets == 32 && gRxFrames == 32 && !live && !gRxSpare && !gRxSpareParked);
++  assert(input_calls == 1 && reported_packets == 32 && reported_bytes == 32 * 1500 && gRxFrames == 32);
++  assert(!live && !gRxSpare && !gRxSpareParked);
+   assert(noted == 32 && noted_bytes == 32 * 1500 && ordered == 32 && gRxBatchSizes[5] == 1);
+   assert(gRxTime.alloc == 32 && gRxTime.copy == 32 && gRxTime.input == 1);
+   for (const auto &packet : delivered) assert(packet == a);
+@@ -115,7 +125,7 @@ int main() {
+   assert(input_calls == 2 && gRxLargestBatch == 64 && gRxBatchSizes[6] == 1 && !live); flush_rx(); assert(input_calls == 2);
+   for (const auto &packet : delivered) assert(packet == b);
+   delivered.clear(); const unsigned before = noted_bytes; on_rx(c.data(), c.size()); flush_rx();
+-  assert(delivered.size() == 1 && delivered[0] == c && gRxLongest == c.size() && !live && gRxBatchSizes[0] == 1);
++  assert(delivered.size() == 1 && delivered[0] == c && gRxLongest == c.size() && gRxChains == 1 && !live && gRxBatchSizes[0] == 1);
+   assert(noted_bytes - before == 2046);   // a chained frame is classified by what its first buffer holds
+   fail_allocation = true; on_rx(a.data(), a.size()); fail_allocation = false;
+   assert(gRxNoBuffer == 1 && !gRxHead && !live);

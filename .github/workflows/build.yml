@@ -57,6 +57,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
+      - name: Apply and test the Wi-Fi backports
+        run: |
+          git -C device apply "$PWD/build/sheng-wifi-gateway.patch"
+          git -C device/drivers/Ath12kWifi apply --whitespace=nowarn "$PWD/build/sheng-ath12k-5ghz.patch"
+          for test in association control rx scan-host scan-policy-host scan-result-host; do
+            python3 "device/scripts/check-wifi-$test.py"
+          done
       - name: Install build tools
         run: |
           brew install dtc llvm lld llvm@22 lld@22 cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup unifdef openssl@3 zstd
@@ -105,6 +112,11 @@ jobs:
           python3 ../device/scripts/extract-files.py --device ../device
           python3 ../device/drivers/Ath12kWifi/tools/fetch-sources.py
           ./unixnu build kernel --os macos-27
+      - name: Verify regulatory range and cfg80211 scan fixtures
+        working-directory: device/drivers/Ath12kWifi
+        run: |
+          python3 tools/test-reg-range.py
+          python3 tools/test-cfg80211-control.py
       - name: Verify and seal the boot kernel
         env:
           UNIXNU_XNU_ARCH: arm64e
