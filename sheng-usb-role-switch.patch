@@ -49,7 +49,19 @@
  }
  // qmp_combo_typec_switch_set and ps5169: the lanes follow the plug. The GPIO means something once a cable is in.
  void followOrientation() {
-@@ -737,8 +745,19 @@
+@@ -726,6 +734,11 @@ void enterRole(int role) {
+     setCoreRole(role);
+     if (role == kRoleHost) {
+         vbusOverride(false);
++        // The Sheng Android driver enables GUCTL.HSTINAUTORETRY in host mode.
++        // Program it after the core reset and before xHCI starts.
++        volatile uint32_t &guctl = gGlobals.va[0x12c / 4];
++        guctl |= 1u << 14;
++        barrier();
+         enterHost();
+     } else {
+         QcomDwc3Nub::route(gDeviceNub);
+@@ -737,8 +750,19 @@
  }
  void hostStats() {
      if (gCoreRole != kRoleHost) return;

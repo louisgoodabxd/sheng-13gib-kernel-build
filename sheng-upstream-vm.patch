@@ -1,0 +1,97 @@
+diff --git a/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/host-vm-stats-count-ratelimit.patch b/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/host-vm-stats-count-ratelimit.patch
+new file mode 100644
+index 0000000..4689419
+--- /dev/null
++++ b/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/host-vm-stats-count-ratelimit.patch
+@@ -0,0 +1,34 @@
++Rate-limit the host_statistics64() oversized-count vm_log_error in osfmk/kern/host.c.
++
++macOS 27.3 sysmond polls host_statistics64(HOST_VM_INFO64) with count=104 (> HOST_VM_INFO64_COUNT=62),
++flooding the kernel msgbuf ring with hundreds of identical warnings and pushing unixnu-exit lines out
++of msgbuf.txt before diagnostics export. Keep the first 5 occurrences and preserve the DTrace probe.
++
++diff --git a/osfmk/kern/host.c b/osfmk/kern/host.c
++--- a/osfmk/kern/host.c
+++++ b/osfmk/kern/host.c
++@@ -829,13 +829,17 @@ vm_stats(void *info, unsigned int *count)
++ 	natural_t throttled_count = vm_page_throttled_count;
++ 
++ 	if (*count > HOST_VM_INFO64_COUNT) {
++-		vm_log_error("host_statistics64() count is larger than expected "
++-		    "(actual:%u > HOST_VM_INFO64_COUNT:%u). This is most likely a bug in "
++-		    "%s [%d] and is likely to result in memory corruption. The buffer count "
++-		    "must be passed in units of integer_t's. HOST_VM_INFO64_COUNT may be "
++-		    "used as shorthand.\n",
++-		    *count, HOST_VM_INFO64_COUNT,
++-		    task_best_name(current_task()), task_pid(current_task()));
+++		static uint32_t vm_stats_bad_count_logs = 0;
+++		if (os_atomic_load(&vm_stats_bad_count_logs, relaxed) < 5 &&
+++		    os_atomic_inc_orig(&vm_stats_bad_count_logs, relaxed) < 5) {
+++			vm_log_error("host_statistics64() count is larger than expected "
+++			    "(actual:%u > HOST_VM_INFO64_COUNT:%u). This is most likely a bug in "
+++			    "%s [%d] and is likely to result in memory corruption. The buffer count "
+++			    "must be passed in units of integer_t's. HOST_VM_INFO64_COUNT may be "
+++			    "used as shorthand.\n",
+++			    *count, HOST_VM_INFO64_COUNT,
+++			    task_best_name(current_task()), task_pid(current_task()));
+++		}
++ 		DTRACE_VM2(vm_stats_bad_count,
++ 		    uint, *count,
++ 		    uint, HOST_VM_INFO64_COUNT);
+diff --git a/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/xnuconfig-macos-pageout-balance.patch b/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/xnuconfig-macos-pageout-balance.patch
+new file mode 100644
+index 0000000..c9e6932
+--- /dev/null
++++ b/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/xnuconfig-macos-pageout-balance.patch
+@@ -0,0 +1,43 @@
++Balance macOS file-backed page cache protection and anonymous page compression under CONFIG_JETSAM.
++
++This kernel serves macOS (XNU_TARGET_OS_OSX) on the board's embedded memory configuration (CONFIG_JETSAM),
++which Apple's macOS kernels do not define. Two iOS-only CONFIG_JETSAM paths in osfmk/vm/vm_pageout.c
++worked against macOS idle memory usage on sheng (8 GiB):
++- vm_page_filecache_min_divisor = 70 (protects only 14.3% / ~900 MiB of file cache instead of stock macOS
++  27 / 37.0% / ~2.35 GiB) and vm_page_xpmapped_min_divisor = 40 (instead of 36).
++- The inline CONFIG_JETSAM override forcing *grab_anonymous = FALSE whenever file-backed pages exceed
++  ~900 MiB, preventing the VM compressor from compressing cold inactive boot daemons (Compressions = 0)
++  while evicting warm file cache instead.
++
++Gate both blocks with CONFIG_JETSAM && !XNU_TARGET_OS_OSX so macOS uses stock macOS pageout balance
++while keeping vm_compressor_low_on_space() safety guards intact and leaving iPadOS unchanged.
++diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
++--- a/osfmk/vm/vm_pageout.c
+++++ b/osfmk/vm/vm_pageout.c
++@@ -3129,7 +3129,7 @@
++ 	}
++ 	*grab_anonymous = (vm_page_anonymous_count > vm_page_anonymous_min);
++ 
++-#if CONFIG_JETSAM
+++#if CONFIG_JETSAM && !XNU_TARGET_OS_OSX
++ 	/* If the file-backed pool has accumulated
++ 	 * significantly more pages than the jetsam
++ 	 * threshold, prefer to reclaim those
++@@ -3158,7 +3158,7 @@
++ 			VM_PAGEOUT_DEBUG(vm_grab_anon_nops, 1);
++ 		}
++ 	}
++-#endif /* CONFIG_JETSAM */
+++#endif /* CONFIG_JETSAM && !XNU_TARGET_OS_OSX */
++ 
++ want_anonymous:
++ 	if (*grab_anonymous == FALSE || *anons_grabbed >= ANONS_GRABBED_LIMIT || vm_page_queue_empty(&vm_page_queue_anonymous)) {
++@@ -5835,7 +5835,7 @@
++ 
++ 	vm_pageout_state.vm_memory_pressure = 0;
++ 	vm_pageout_state.vm_page_filecache_min = 0;
++-#if CONFIG_JETSAM
+++#if CONFIG_JETSAM && !XNU_TARGET_OS_OSX
++ 	vm_pageout_state.vm_page_filecache_min_divisor = 70;
++ 	vm_pageout_state.vm_page_xpmapped_min_divisor = 40;
++ #else
+--- a/profiles/os/macos-27.3-26C5035r/patches/xnu/series
++++ b/profiles/os/macos-27.3-26C5035r/patches/xnu/series
+@@ -63,3 +63,5 @@
+ ../xnu-12377/macos-addon-applications.patch
+ ../xnu-12377/macos-vmm-present-proc-filter.patch
+ ../xnu-12377/macos-corebrightness-physical-blcontrol.patch
++../xnu-12377/xnuconfig-macos-pageout-balance.patch
++../xnu-12377/host-vm-stats-count-ratelimit.patch

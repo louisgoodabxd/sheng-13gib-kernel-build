@@ -1,0 +1,31 @@
+--- a/package/ShengBattmgr.c
++++ b/package/ShengBattmgr.c
+@@ -278,6 +278,8 @@
+     if (s->external) {
+         int adapter = HAS(BmUsbAdapter) && V(BmUsbAdapter) > 0 ? V(BmUsbAdapter) : HAS(BmUsbType) ? V(BmUsbType) : 0;
+         if (adapter < 6 && HAS(BmRealType) && V(BmRealType) >= 6 && V(BmRealType) <= 8) adapter = V(BmRealType);
++        /* A computer port can supply power while the battery is still discharging. */
++        if (adapter == 1 && HAS(BmCurrent) && s->current_ma < -50) s->charging = 0;
+         s->adapter_family = family(adapter);
+         s->adapter_mv = HAS(BmUsbVoltage) ? V(BmUsbVoltage) / 1000 : 0;
+         s->adapter_ma = HAS(BmUsbMax) && V(BmUsbMax) > 0 ? V(BmUsbMax) / 1000 : HAS(BmUsbCurrent) ? V(BmUsbCurrent) / 1000 : 0;
+--- a/package/tests/battmgr_host.c
++++ b/package/tests/battmgr_host.c
+@@ -291,8 +291,17 @@
+     /* A computer's standard port (SDP) at 100 mA: after the cycle the limit goes up to 900 mA, once; the next cycle reads it back. */
+     sheng_battmgr_init(&b);
+     usb[0] = 1; usb[6] = 1; usb[7] = 1; usb[5] = 100000; usb_set_count = 0; usb_set_result = 0;
++    const int32_t original_current = battery[9];
++    battery[9] = 73000;
+     sheng_battmgr_refresh(&b, 1);
+     CHECK(run_cycle(&b) == BmFields && b.limit_due == 900000);
++    sheng_battmgr_snapshot(&b, &s);
++    CHECK(s.external && s.status_known && s.current_ma == -73 && !s.charging);
++    /* A positive reading on the same port still permits charging. */
++    b.value[BmCurrent] = -73000;
++    sheng_battmgr_snapshot(&b, &s);
++    CHECK(s.external && s.current_ma == 73 && s.charging);
++    battery[9] = original_current;
+     CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_USB_SET && le32(request + 16) == 5);
+     CHECK(le32(request + 20) == 900000 && sheng_battmgr_next(&b, reply) == 0);  /* one in flight */
+     answer(request, reply);
