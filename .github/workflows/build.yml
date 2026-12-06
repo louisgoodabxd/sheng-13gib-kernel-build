@@ -64,10 +64,12 @@ jobs:
           for test in association control rx scan-host scan-policy-host scan-result-host; do
             python3 "device/scripts/check-wifi-$test.py"
           done
-      - name: Apply the Iris command queue and buffer lifecycle fixes
+      - name: Apply the Iris and VideoToolbox decoding fixes
         run: |
           git -C device apply "$PWD/build/sheng-video-hfi-queue.patch"
           git -C device apply "$PWD/build/sheng-video-buffer-lifetime.patch"
+          git -C device apply "$PWD/build/sheng-video-samples.patch"
+          git -C device apply "$PWD/build/sheng-video-probe-comparator.patch"
       - name: Install build tools
         run: |
           brew install dtc llvm lld llvm@22 lld@22 cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup unifdef openssl@3 zstd
@@ -159,6 +161,19 @@ jobs:
           python3 "$target/tree/scripts/seal-source-crypto-kernel.py" artifacts/kernel.macho --kernel-args "$(cat build/inputs/boot-args.txt)"
           python3 build/check-usb-device-config.py artifacts/kernel.macho
           shasum -a 256 artifacts/kernel.macho > artifacts/SHA256SUMS.txt
+      - name: Compile and check the VideoToolbox probe
+        run: |
+          lab=artifacts/video-verification
+          mkdir "$lab"
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          xcrun clang -target arm64e-apple-macos27.0 -isysroot "$sdk" \
+            -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations -fobjc-arc \
+            -framework AVFoundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
+            device/scripts/macos-lab/video-probe.m -Wl,-segalign,0x4000 -o "$lab/video-probe"
+          codesign --force --sign - --timestamp=none --pagesize 4096 "$lab/video-probe"
+          codesign --verify --strict "$lab/video-probe"
+          cp device/scripts/compare-video-probe.py "$lab/"
+          (cd "$lab" && shasum -a 256 video-probe compare-video-probe.py > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
           name: sheng-13gib-kernel

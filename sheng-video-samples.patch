@@ -1,0 +1,139 @@
+diff --git a/drivers/QcomIris/kernel/VtHost.cpp b/drivers/QcomIris/kernel/VtHost.cpp
+index e9ee48522bd683727d79f9023e73e0d589f5643e..b1cad9e4338e022c5418ea08bfa4a153e1ac7954 100644
+--- a/drivers/QcomIris/kernel/VtHost.cpp
++++ b/drivers/QcomIris/kernel/VtHost.cpp
+@@ -332,6 +332,7 @@ struct Session {
+     uint32_t codec = 0, width = 0, height = 0;
+     bool encoder = false;
+     uint32_t nalLength = 4;
++    uint32_t outputSampleLimit = 0;
+     bool tenBit = false;   // hvcC's bitDepthLumaMinus8 above 0: the pixel buffers asked for are x420
+     // Temporal layers (hvcC's numTemporalLayers; 0 unknown, 1 none). The lock screen's aerials are five: TID 0-1 are 30 of the
+     // 240 frames a second, and no frame of a lower layer refers to a higher one (any sub-layer cut is a stream), so the layers
+@@ -2528,6 +2529,8 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
+     f.planes[0].sizeimage = OutputBytes;
+     r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
+     if (r) { failed(3, r); return refuse(-12911); }
++    // IrisMedia reports the same sizeimage as the plane length of every OUTPUT buffer.
++    s->outputSampleLimit = f.planes[0].sizeimage;
+     // Decode order (display delay 0): every frame out as soon as decoded, as Apple's host gives them (a device without it says
+     // EINVAL: display order, every dfrm answered at once as before).
+     // vt-order=0 keeps the device's display order (pictures held back until later ones arrive, the tail out at a drain).
+@@ -2625,6 +2628,35 @@ int queueFrameAnswered(Session *s, const uint8_t *m, uint32_t n, uint64_t reques
+     return Deferred;
+ }
+ 
++// Convert the whole sample, or refuse it before it enters the decoder's input queue.
++uint32_t sampleToAnnexB(const Atom &sample, uint32_t nalLength, bool hevc, uint8_t *bytes, uint32_t capacity,
++                        uint8_t &tid) {
++    const uint8_t start[4] = {0, 0, 0, 1};
++    const uint8_t *p = sample.body, *end = p + sample.size;
++    const uint32_t minNalSize = hevc ? 2 : 1;
++    uint32_t used = 0;
++    bool foundVcl = !hevc;
++    while (p != end) {
++        if (uint32_t(end - p) <= nalLength) return 0;
++        uint32_t length = 0;
++        for (uint32_t i = 0; i < nalLength; ++i) length = length << 8 | p[i];
++        p += nalLength;
++        if (length < minNalSize || length > uint32_t(end - p) || capacity - used < sizeof start ||
++            length > capacity - used - sizeof start) return 0;
++        // HEVC stores temporal ID plus one in the low three bits of the second header byte.
++        if (!foundVcl && ((p[0] >> 1) & 0x3f) < 32) {
++            foundVcl = true;
++            const uint8_t temporalIdPlusOne = p[1] & 7;
++            tid = temporalIdPlusOne ? temporalIdPlusOne - 1 : 0;
++        }
++        memcpy(bytes + used, start, sizeof start);
++        memcpy(bytes + used + sizeof start, p, length);
++        used += sizeof start + length;
++        p += length;
++    }
++    return used;
++}
++
+ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
+     IOLockLock(s->lock);   // the worker's idle close reads them
+     s->lastInputAt = mach_absolute_time();
+@@ -2670,32 +2702,27 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
+         s->resync = false;
+     }
+     if (!s->outputStreaming) return -12902;
+-    const uint32_t capacity = sdat.size + (s->nalLength < 4 ? sdat.size : 0) + (s->parametersSent ? 0 : s->parameterSetsSize) + 64;
++    const uint32_t prefix = s->parametersSent ? 0 : s->parameterSetsSize;
++    const uint32_t limit = s->outputSampleLimit;
++    if (!sdat.size || prefix >= limit || sdat.size > limit - prefix) {
++        failed(7, int32_t(sdat.size));
++        return -12909;   // kVTVideoDecoderBadDataErr
++    }
++    // Each NAL has a length field and at least one byte. Replacing every length with a start code can more than double a sample.
++    const uint32_t maxNals = sdat.size / (s->nalLength + 1);
++    const uint64_t bound = uint64_t(prefix) + sdat.size + uint64_t(maxNals) * (4 - s->nalLength);
++    const uint32_t capacity = bound < limit ? uint32_t(bound) : limit;
+     uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(capacity));
+     if (!bytes) return -12904;
+-    uint32_t at = 0;
+-    const uint8_t start[4] = {0, 0, 0, 1};
+-    if (!s->parametersSent) {
+-        memcpy(bytes, s->parameterSets, s->parameterSetsSize);
+-        at = s->parameterSetsSize;
+-        s->parametersSent = true;
+-    }
+-    const uint32_t prefix = at;
+-    const uint8_t *p = sdat.body, *end = sdat.body + sdat.size;
+-    // The temporal layer of the frame's first VCL NAL unit (HEVC types 0-31; nuh_temporal_id_plus1 the low 3 bits of byte 2).
+     uint8_t tid = 0;
+-    bool vcl = !hevcSession(s);
+-    while (uint32_t(end - p) > s->nalLength) {
+-        uint32_t length = 0;
+-        for (uint32_t i = 0; i < s->nalLength; ++i) length = length << 8 | p[i];
+-        p += s->nalLength;
+-        if (length > uint32_t(end - p) || at + 4 + length > capacity) { failed(7, int32_t(length)); break; }
+-        if (!vcl && length >= 2 && ((p[0] >> 1) & 0x3f) < 32) { vcl = true; tid = (p[1] & 7) ? uint8_t((p[1] & 7) - 1) : 0; }
+-        memcpy(bytes + at, start, 4);
+-        memcpy(bytes + at + 4, p, length);
+-        at += 4 + length;
+-        p += length;
++    const uint32_t sampleSize = sampleToAnnexB(sdat, s->nalLength, hevcSession(s), bytes + prefix, capacity - prefix, tid);
++    if (!sampleSize) {
++        IOFree(bytes, capacity);
++        failed(7, int32_t(sdat.size));
++        return -12909;
+     }
++    if (prefix) memcpy(bytes, s->parameterSets, prefix);
++    const uint32_t at = prefix + sampleSize;
+     IOLockLock(s->lock);
+     const int64_t ptsUs = presentationUs(sbuf);
+     if (ptsUs >= 0 && s->lastInputUs != INT64_MIN) {
+@@ -2732,20 +2759,24 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
+         failed(6, 0);
+         return -12911;
+     }
+-    // Kept for a start again: from a sync sample on, while all fit.
+-    if (sync) { clearReplay(s); s->replayable = true; }
++    // A replay starts with parameter sets even if the original sync sample did not need them.
++    if (sync) {
++        clearReplay(s);
++        s->replayable = s->parameterSetsSize < limit && sampleSize <= limit - s->parameterSetsSize;
++    }
+     if (s->replayable) {
+         uint8_t *copy = nullptr;
+-        if (s->replayCount < MaxReplay && s->replaySize + (at - prefix) <= MaxReplayBytes &&
+-            (copy = static_cast<uint8_t *>(IOMalloc(at - prefix)))) {
+-            memcpy(copy, bytes + prefix, at - prefix);
+-            s->replay[s->replayCount++] = {frame, copy, at - prefix, ptsUs, tid};
+-            s->replaySize += at - prefix;
++        if (s->replayCount < MaxReplay && s->replaySize + sampleSize <= MaxReplayBytes &&
++            (copy = static_cast<uint8_t *>(IOMalloc(sampleSize)))) {
++            memcpy(copy, bytes + prefix, sampleSize);
++            s->replay[s->replayCount++] = {frame, copy, sampleSize, ptsUs, tid};
++            s->replaySize += sampleSize;
+         } else {
+             clearReplay(s);
+         }
+     }
+     s->inputs[s->inputHead++ % MaxInputs] = {frame, bytes, at, capacity, ptsUs, tid};
++    s->parametersSent = true;
+     ++s->pendingFrames;
+     ++s->statIn;
+     if (s->outstandingCount < MaxInputs) s->outstanding[s->outstandingCount++] = frame;
