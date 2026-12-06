@@ -12,7 +12,7 @@ index b59e033..ec7d28e 100644
      }
      IOReturn disable(IONetworkInterface *) override {
 diff --git a/package/WifiNet.cpp b/package/WifiNet.cpp
-index 7a5d6db..ab0d7ad 100644
+index 7a5d6db..e0d5d72 100644
 --- a/package/WifiNet.cpp
 +++ b/package/WifiNet.cpp
 @@ -89,7 +89,7 @@ enum {
@@ -24,15 +24,7 @@ index 7a5d6db..ab0d7ad 100644
  // results of an association, as the framework numbers them
  enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
  
-@@ -130,6 +130,7 @@ static_assert(sizeof(assoc_request) == 592 && __builtin_offsetof(assoc_request,
- static_assert(sizeof(assoc_request27) == 656 && __builtin_offsetof(assoc_request27, network) == 0x10, "24A446 association layout");
- static_assert(sizeof(channels_list) == 4824, "channel list layout");
- static_assert(sizeof(link_event) == 32, "link event layout");
-+static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "scan frequency limit");
- 
- ifnet_t gIf;
- uint8_t gMac[6];
-@@ -181,7 +182,7 @@ void post_event(uint32_t code, const void *payload, size_t length) {
+@@ -181,7 +181,7 @@ void post_event(uint32_t code, const void *payload, size_t length) {
  }
  // link state for the network configuration: the interface's flags and the stack's own link events
  void post_link(bool up) {
@@ -41,7 +33,7 @@ index 7a5d6db..ab0d7ad 100644
  #if SHENG_WIFI_ETHERNET
    sheng_ethernet_wifi_link(up);   // the family posts the link events and sets the interface's flags
  #else
-@@ -279,11 +280,25 @@ void on_link_update(const nw_wifi_status *status) {
+@@ -279,11 +279,25 @@ void on_link_update(const nw_wifi_status *status) {
    if (!gPower || gLinkSuppressed || status->state != NW_STA_UP || status->signal_dbm >= 0) return;
    link_event event{}; event.rssi = status->signal_dbm;
    event.noise = static_cast<uint16_t>(-95); event.snr = status->signal_dbm > -95 ? status->signal_dbm + 95 : 0;
@@ -68,7 +60,7 @@ index 7a5d6db..ab0d7ad 100644
  void note_frame(const uint8_t *e, size_t n, bool out) {
    Kinds &k = out ? gKindsOut : gKindsIn; const unsigned type = n >= 14 ? (e[12] << 8 | e[13]) : 0; const char *dir = out ? "out" : "in";
    if (type == 0x0806) {
-@@ -293,29 +308,45 @@ void note_frame(const uint8_t *e, size_t n, bool out) {
+@@ -293,29 +307,45 @@ void note_frame(const uint8_t *e, size_t n, bool out) {
    if (type == 0x86dd) { k.ip6++; return; }
    if (type != 0x0800 || n < 34) { k.other++; return; }
    k.ip4++; const uint8_t *ip = e + 14; const unsigned ihl = (ip[0] & 15) * 4;
@@ -132,7 +124,7 @@ index 7a5d6db..ab0d7ad 100644
  }
  // Receive measurements (log-wifi=1; nothing is read or counted without it).
  inline uint64_t rx_now() { return gRxProfile ? mach_absolute_time() : 0; }
-@@ -386,6 +417,11 @@ void flush_rx() {
+@@ -386,6 +416,11 @@ void flush_rx() {
      gRxHead = gRxTail = nullptr; gRxPendingPackets = gRxPendingBytes = 0;
      struct ifnet_stat_increment_param inc{}; inc.packets_in = count; inc.bytes_in = bytes;
      const uint64_t began = rx_now();
@@ -144,6 +136,25 @@ index 7a5d6db..ab0d7ad 100644
      const errno_t error = ifnet_input(gIf, packets, &inc);
      gRxTime.input += rx_now() - began;
      gRxBatches++; if (count > gRxLargestBatch) gRxLargestBatch = count;
+@@ -499,7 +534,8 @@ int ethernet_output(mbuf_t m) { return if_output(gIf, m); }
+ // ---- Apple80211 ----
+ void fill_channel(channel &c, uint32_t mhz) {
+   c.version = 1;
+-  if (mhz >= 4900) { c.channel = (mhz - 5000) / 5; c.flags = 0x2 | 0x10; } else { c.channel = mhz == 2484 ? 14 : (mhz - 2407) / 5; c.flags = 0x2 | 0x8; }
++  c.channel = sheng_wifi_channel_number(mhz);
++  c.flags = 0x2 | sheng_wifi_channel_band(mhz);
+ }
+ // The time the network was heard goes out with the record: now on the clock that counts sleep, less the age (WifiScanResult.h).
+ void fill_result(scan_result &r, const nw_bss_info &b, uint32_t requestBytes) {
+@@ -588,7 +624,7 @@ int apple80211(bool set, apple80211req &rq) {
+         nw_wifi_status current; nw_wifi_status_get(&current);
+         if (current.state >= NW_STA_AUTH) return EBUSY; // preserve pending teardown
+       }
+-      // The channels asked for go with it (WifiScan.h sheng_wifi_scan_frequencies): every band took longer than the scan is waited for.
++      // Keep the requested frequencies when they fit the installed supplicant's scan request.
+       uint32_t ssidLength = 0, scanType = 0, frequencies = 0, mhz[SHENG_WIFI_SCAN_FREQUENCIES]; const uint8_t *ssid = nullptr;
+       if (type == kScanReq) {
+         const uint32_t copied = SHENG_WIFI_SCAN_ONE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY;
 @@ -617,15 +653,18 @@ int apple80211(bool set, apple80211req &rq) {
        // a settled link the scan goes on the air unless its channels were just there (WifiScanPolicy.h). Otherwise the daemon gets the
        // held results.
@@ -169,7 +180,24 @@ index 7a5d6db..ab0d7ad 100644
        int result = nw_wifi_scan_frequencies(ssid && ssidLength && ssidLength <= 32 ? ssid : nullptr, ssid && ssidLength <= 32 ? ssidLength : 0,
                                              frequencies ? mhz : nullptr, frequencies);
        if (result) { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); return ENETDOWN; }
-@@ -694,8 +733,9 @@ int apple80211(bool set, apple80211req &rq) {
+@@ -679,10 +718,14 @@ int apple80211(bool set, apple80211req &rq) {
+   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
+   case kPowerSave: return answer_value(rq, 0);
+   case kCardCaps: sheng_wifi_caps_fill(out.raw); return answer_bytes(rq, out.raw, SHENG_WIFI_CAPS_BYTES);   // WifiScan.h
+-  case kPhyMode: w[0] = 1; w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40; w[2] = st.state == NW_STA_UP ? 0x8 : 0; return copy_out(rq, w, 12);
++  case kPhyMode: {
++    constexpr uint32_t phy11ac = 0x80, phy11ax = 0x100;
++    w[0] = 1; w[1] = 0x7f | phy11ac | phy11ax;
++    w[2] = st.state == NW_STA_UP ? (st.freq_mhz >= 5925 ? phy11ax : 0x8) : 0;
++    return copy_out(rq, w, 12); }
+   case kSsid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.ssid, st.ssid_len);
+   case kBssid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.bssid, 6);
+-  case kChannel: if (st.state < NW_STA_AUTH) return ENOENT; w[0] = 1; fill_channel(*reinterpret_cast<channel *>(out.raw + 4), st.freq_mhz); return copy_out(rq, w, 16);
++  case kChannel: if (st.state < NW_STA_AUTH || !st.freq_mhz) return ENOENT; w[0] = 1; fill_channel(*reinterpret_cast<channel *>(out.raw + 4), st.freq_mhz); return copy_out(rq, w, 16);
+   case kRssi: case kNoise: {   // {version, radios, unit (0: dBm), per chain[4], aggregate, extension per chain[4], its aggregate}
+     if (type == kRssi && st.state != NW_STA_UP) return ENOENT;
+     const uint32_t v = static_cast<uint32_t>(type == kRssi ? static_cast<int32_t>(st.signal_dbm) : -95);
+@@ -694,8 +737,9 @@ int apple80211(bool set, apple80211req &rq) {
    case kAssociateResult: return answer_value(rq, static_cast<uint32_t>(gAssocResult));
    case kSupportedChannels: case kHwSupportedChannels: {
      out.chans.version = 1; unsigned n = 0;
@@ -181,7 +209,7 @@ index 7a5d6db..ab0d7ad 100644
      out.chans.count = n; return copy_out(rq, &out.chans, sizeof out.chans); }
    case kScanResult: {
      // A held network that has not been heard for a minute is passed over (WifiScanPolicy.h).
-@@ -1015,6 +1055,7 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
+@@ -1015,6 +1059,7 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
  #endif
    memcpy(gMac, mac, 6);
    gGrp = lck_grp_alloc_init("wifi-net", LCK_GRP_ATTR_NULL); gLock = lck_mtx_alloc_init(gGrp, LCK_ATTR_NULL);
@@ -189,7 +217,7 @@ index 7a5d6db..ab0d7ad 100644
    { uint32_t diagnostics = 0; PE_parse_boot_argn("log-wifi", &diagnostics, sizeof diagnostics); gRxProfile = diagnostics != 0; }
  #if SHENG_WIFI_ETHERNET
    (void)if_event_stub;
-@@ -1037,6 +1078,7 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
+@@ -1037,6 +1082,7 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
    if (!attached) { log(3, "wifi-net: no Ethernet controller (ethernet=1) to carry the module's frames"); return; }
    gIf = sheng_ethernet_ifnet();
    nw_wifi_set_events(&gEvents);
@@ -198,10 +226,20 @@ index 7a5d6db..ab0d7ad 100644
      thread_t t = nullptr; if (aj && kernel_thread_start(autoJoin, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
      t = nullptr; if (kernel_thread_start(trafficLog, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t); }
 diff --git a/package/WifiScan.h b/package/WifiScan.h
-index 2460cc0..cbd72ba 100644
+index 2460cc0..a571060 100644
 --- a/package/WifiScan.h
 +++ b/package/WifiScan.h
-@@ -85,10 +85,27 @@ static inline void sheng_wifi_scan_multiple_target(const struct sheng_wifi_scan_
+@@ -77,28 +77,69 @@ static inline void sheng_wifi_scan_multiple_target(const struct sheng_wifi_scan_
+ 
+ 
+ // The channels a scan asks for (both requests, as __getScanData fills them): request 10 has their count at 0x44 and the list from
+-// 0x48, request 86 at 0x210 and from 0x214; 12 bytes each {version, channel, flags}, flags 0x8 2.4 GHz and 0x10 5 GHz (WifiNet.cpp
+-// fill_channel). They go to the radio as MHz (Ath12kWifi nw_wifi_scan_frequencies, at most 32): airportd's auto-join scans name two to
+-// eighteen, and a scan of every band instead took about 15.7 s on WCN7850, past the 12 s it is waited for, so each one ended empty.
++// 0x48, request 86 at 0x210 and from 0x214; 12 bytes each {version, channel, flags}. The installed supplicant accepts up to 32
++// frequencies per request. Broad scans include the preferred 6 GHz channels to keep discovery inside the scan deadline.
+ #define SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT 0x44u
+ #define SHENG_WIFI_SCAN_ONE_CHANNELS 0x48u
  #define SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT 0x210u
  #define SHENG_WIFI_SCAN_MULTIPLE_CHANNELS 0x214u
  #define SHENG_WIFI_SCAN_CHANNEL_ENTRY 12u
@@ -210,31 +248,59 @@ index 2460cc0..cbd72ba 100644
  #define SHENG_WIFI_SCAN_FREQUENCIES 32u     // Ath12kWifi NW_WIFI_SCAN_FREQUENCIES_MAX
  #define SHENG_WIFI_CHANNEL_2GHZ 0x8u
  #define SHENG_WIFI_CHANNEL_5GHZ 0x10u
++#define SHENG_WIFI_CHANNEL_6GHZ 0x2000u
 +#define SHENG_WIFI_CHANNEL_ACTIVE 0x80u
 +#define SHENG_WIFI_CHANNEL_DFS 0x100u
-+
-+// Hardware channel candidates. cfg80211 and the firmware apply the actual country and scan restrictions.
+ 
+-// MHz of a channel this driver reports (2.4 and 5 GHz), 0 for another band.
++// Hardware channel candidates for discovery, with the 6 GHz preferred scanning channels.
++// cfg80211 and the firmware apply country and scan restrictions.
 +static const uint16_t sheng_wifi_channel_frequencies[] = {
 +    2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
 +    5180, 5200, 5220, 5240,
 +    5260, 5280, 5300, 5320,
 +    5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5720,
 +    5745, 5765, 5785, 5805, 5825,
++    5975, 6055, 6135, 6215, 6295, 6375, 6455, 6535, 6615, 6695, 6775, 6855, 6935, 7015, 7095,
 +};
 +
 +static inline uint32_t sheng_wifi_channel_scan_flag(uint32_t mhz)
 +{
 +    if ((mhz >= 5260 && mhz <= 5320) || (mhz >= 5500 && mhz <= 5720)) return SHENG_WIFI_CHANNEL_DFS;
++    if (mhz >= 5925) return 0;  // 6 GHz probe restrictions depend on the channel and regdomain.
 +    return SHENG_WIFI_CHANNEL_ACTIVE;
 +}
- 
- // MHz of a channel this driver reports (2.4 and 5 GHz), 0 for another band.
++
++// MHz of a 20 MHz channel in an Apple80211 request, or zero if unrecognized.
  static inline uint32_t sheng_wifi_channel_mhz(uint32_t channel, uint32_t flags)
-@@ -98,7 +115,7 @@ static inline uint32_t sheng_wifi_channel_mhz(uint32_t channel, uint32_t flags)
+ {
++    if (flags & SHENG_WIFI_CHANNEL_6GHZ) {
++        if (channel == 2) return 5935;
++        return channel >= 1 && channel <= 233 && channel % 4 == 1 ? 5950 + 5 * channel : 0;
++    }
+     if (flags & SHENG_WIFI_CHANNEL_2GHZ) return channel == 14 ? 2484 : channel >= 1 && channel <= 13 ? 2407 + 5 * channel : 0;
+     if (flags & SHENG_WIFI_CHANNEL_5GHZ) return channel >= 1 && channel <= 196 ? 5000 + 5 * channel : 0;
      return 0;
  }
  
 -// The distinct frequencies asked for, in order, into mhz; 0 for every band: no list, none this driver reports, more entries than
++static inline uint32_t sheng_wifi_channel_band(uint32_t mhz)
++{
++    if (mhz >= 5925) return SHENG_WIFI_CHANNEL_6GHZ;
++    if (mhz >= 5000) return SHENG_WIFI_CHANNEL_5GHZ;
++    return SHENG_WIFI_CHANNEL_2GHZ;
++}
++
++static inline uint32_t sheng_wifi_channel_number(uint32_t mhz)
++{
++    if (mhz == 5935) return 2;
++    if (mhz >= 5955 && mhz <= 7115) return (mhz - 5950) / 5;
++    if (mhz >= 5005 && mhz < 5925) return (mhz - 5000) / 5;
++    if (mhz == 2484) return 14;
++    if (mhz >= 2412 && mhz <= 2472) return (mhz - 2407) / 5;
++    return 0;
++}
++
 +// The distinct frequencies asked for, in order, into mhz; 0 for a broad scan: no list, none this driver reports, more entries than
  // SHENG_WIFI_SCAN_CHANNELS_READ or distinct frequencies than SHENG_WIFI_SCAN_FREQUENCIES, or a list past the size copied.
  static inline uint32_t sheng_wifi_scan_frequencies(const uint8_t *req, size_t size, uint32_t count_at, uint32_t list_at,
@@ -264,13 +330,14 @@ index a371b4a..acae192 100644
      if (!count) return true;
      for (size_t i = 0; i < count; ++i) {
 diff --git a/package/tests/wifi_scan_host.c b/package/tests/wifi_scan_host.c
-index e72cc24..89cdadb 100644
+index e72cc24..f1c965b 100644
 --- a/package/tests/wifi_scan_host.c
 +++ b/package/tests/wifi_scan_host.c
-@@ -150,6 +150,19 @@ static void single_scan_channels_become_frequencies(void)
+@@ -150,7 +150,39 @@ static void single_scan_channels_become_frequencies(void)
      CHECK(mhz[0] == 2412 && mhz[1] == 2472 && mhz[2] == 2484);
  }
  
+-// Repeated channels once; a band this driver does not report (6 GHz) left out; none left, or a list that does not fit, is every band.
 +static void radar_channels_are_advertised_for_passive_scanning(void)
 +{
 +    static const uint16_t tested[] = {5180, 5260, 5320, 5500, 5720, 5745, 5825};
@@ -284,14 +351,53 @@ index e72cc24..89cdadb 100644
 +    }
 +}
 +
- // Repeated channels once; a band this driver does not report (6 GHz) left out; none left, or a list that does not fit, is every band.
++static void six_ghz_channels_keep_their_band(void)
++{
++    unsigned preferred = 0;
++    for (unsigned i = 0; i < sizeof(sheng_wifi_channel_frequencies) / sizeof(sheng_wifi_channel_frequencies[0]); ++i) {
++        const uint32_t mhz = sheng_wifi_channel_frequencies[i];
++        const uint32_t band = sheng_wifi_channel_band(mhz), channel = sheng_wifi_channel_number(mhz);
++        CHECK(sheng_wifi_channel_mhz(channel, band) == mhz);
++        if (band == SHENG_WIFI_CHANNEL_6GHZ) {
++            CHECK(channel % 16 == 5 && sheng_wifi_channel_scan_flag(mhz) == 0);
++            ++preferred;
++        }
++    }
++    CHECK(preferred == 15);
++    CHECK(sheng_wifi_channel_number(5935) == 2 && sheng_wifi_channel_mhz(2, SHENG_WIFI_CHANNEL_6GHZ) == 5935);
++    CHECK(sheng_wifi_channel_number(7115) == 233 && sheng_wifi_channel_mhz(233, SHENG_WIFI_CHANNEL_6GHZ) == 7115);
++    CHECK(sheng_wifi_channel_mhz(3, SHENG_WIFI_CHANNEL_6GHZ) == 0);
++    CHECK(sheng_wifi_channel_mhz(237, SHENG_WIFI_CHANNEL_6GHZ) == 0);
++}
++
++// Repeated channels once; an unknown band left out. An empty or oversized list asks for a broad scan.
  static void channel_lists_are_cleaned(void)
  {
-@@ -187,6 +200,7 @@ int main(void)
+     static uint8_t req[0x80 + 64 * 12];
+@@ -158,10 +190,14 @@ static void channel_lists_are_cleaned(void)
+     memset(req, 0, sizeof req);
+     static const uint32_t repeated[][2] = {{6, 0x8}, {6, 0x8}, {36, 0x10}, {37, 0x2000}};
+     put_channels(req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, repeated, 4);
++    CHECK(sheng_wifi_scan_frequencies(req, sizeof req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, mhz) == 3);
++    CHECK(mhz[0] == 2437 && mhz[1] == 5180 && mhz[2] == 6135);
++    static const uint32_t six[][2] = {{1, SHENG_WIFI_CHANNEL_6GHZ}, {5, SHENG_WIFI_CHANNEL_6GHZ}};
++    put_channels(req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, six, 2);
+     CHECK(sheng_wifi_scan_frequencies(req, sizeof req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, mhz) == 2);
+-    CHECK(mhz[0] == 2437 && mhz[1] == 5180);
+-    static const uint32_t six[][2] = {{37, 0x2000}};
+-    put_channels(req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, six, 1);
++    CHECK(mhz[0] == 5955 && mhz[1] == 5975);
++    static const uint32_t unknown[][2] = {{1, 0x4000}};
++    put_channels(req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, unknown, 1);
+     CHECK(sheng_wifi_scan_frequencies(req, sizeof req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, mhz) == 0);
+     put_u32(req + SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, 0);
+     CHECK(sheng_wifi_scan_frequencies(req, sizeof req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, mhz) == 0);
+@@ -187,6 +223,8 @@ int main(void)
      malformed_requests_are_refused();
      named_scan_channels_become_frequencies();
      single_scan_channels_become_frequencies();
 +    radar_channels_are_advertised_for_passive_scanning();
++    six_ghz_channels_keep_their_band();
      channel_lists_are_cleaned();
      printf("checks %u\n", checks);
      return 0;
@@ -314,7 +420,7 @@ index d3678ee..785364a 100644
  
  static void on_a_settled_link_channels_just_on_the_air_are_not_scanned_again(void)
 diff --git a/porting.toml b/porting.toml
-index 92c1e22..a50f14e 100644
+index 92c1e22..161c84f 100644
 --- a/porting.toml
 +++ b/porting.toml
 @@ -816,6 +816,11 @@ completion = ["Scanning, association, address configuration and sustained bidire
@@ -324,7 +430,7 @@ index 92c1e22..a50f14e 100644
 +[[area.evidence]]
 +kind = "source"
 +reference = "package/WifiNet.cpp"
-+result = "The macOS Ethernet carrier follows Wi-Fi authorization. Scans keep the association channel through the initial 15 seconds of the link, even with an empty cache. DHCP Offer and ACK logs report whether the router option or a classless default route is present. The 5 GHz backport retains WCN7850 regulatory rules and the installed supplicant's 32-frequency limit. Gateway installation and channel discovery require device verification."
++result = "The macOS Ethernet carrier follows Wi-Fi authorization. Scans keep the association channel through the initial 15 seconds of the link, even with an empty cache. DHCP Offer and ACK logs report whether the router option or a classless default route is present. Broad scans include 2.4 GHz, 5 GHz and the firmware-permitted 6 GHz preferred scanning channels by default. The scan protocol retains the installed supplicant's 32-frequency limit for directed requests. Gateway installation and channel discovery require device verification."
 +
  [[area.evidence]]
  kind = "host"

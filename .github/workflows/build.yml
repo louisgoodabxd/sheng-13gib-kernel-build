@@ -60,7 +60,7 @@ jobs:
       - name: Apply and test the Wi-Fi backports
         run: |
           git -C device apply "$PWD/build/sheng-wifi-gateway.patch"
-          git -C device/drivers/Ath12kWifi apply --whitespace=nowarn "$PWD/build/sheng-ath12k-5ghz.patch"
+          git -C device/drivers/Ath12kWifi apply --whitespace=nowarn "$PWD/build/sheng-ath12k-regulatory.patch"
           for test in association control rx scan-host scan-policy-host scan-result-host; do
             python3 "device/scripts/check-wifi-$test.py"
           done
