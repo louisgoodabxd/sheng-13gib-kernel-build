@@ -53,10 +53,10 @@
      setCoreRole(role);
      if (role == kRoleHost) {
          vbusOverride(false);
-+        // The Sheng Android driver enables GUCTL.HSTINAUTORETRY in host mode.
-+        // Program it after the core reset and before xHCI starts.
++        // Use the Sheng Android host settings for IN retry and sparse control transfers.
++        constexpr uint32_t hostControl = (1u << 14) | (1u << 17);
 +        volatile uint32_t &guctl = gGlobals.va[0x12c / 4];
-+        guctl |= 1u << 14;
++        guctl |= hostControl;
 +        barrier();
          enterHost();
      } else {

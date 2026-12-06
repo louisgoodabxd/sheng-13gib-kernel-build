@@ -59,7 +59,16 @@ jobs:
           python-version: '3.14'
       - name: Install build tools
         run: |
-          brew install dtc llvm lld llvm@22 lld@22 cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw
+          brew install dtc llvm lld llvm@22 lld@22 cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup unifdef openssl@3 zstd
+          ipsw_dir="$RUNNER_TEMP/ipsw-3.1.758"
+          mkdir -p "$ipsw_dir"
+          curl --fail --show-error --silent --location --retry 3 \
+            https://github.com/blacktop/ipsw/releases/download/v3.1.758/ipsw_3.1.758_macOS_arm64_extras.tar.gz \
+            --output "$ipsw_dir/ipsw.tar.gz"
+          printf '%s  %s\n' f72b28f75208f72a2771c089a4110998a860ef5facf62835eaac545cae3e98d9 "$ipsw_dir/ipsw.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$ipsw_dir/ipsw.tar.gz" -C "$ipsw_dir" ipsw
+          "$ipsw_dir/ipsw" version
+          echo "$ipsw_dir" >> "$GITHUB_PATH"
           {
             echo "$HOME/.cargo/bin"
             echo "/opt/homebrew/opt/bison/bin"
