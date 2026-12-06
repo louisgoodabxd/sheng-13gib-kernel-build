@@ -1,0 +1,102 @@
+--- a/package/VideoProbe.cpp
++++ b/package/VideoProbe.cpp
+@@ -153,6 +153,7 @@
+     struct qcom_iris_mmu mmu;
+     TablePages tables;
+     QcomIrisBuffer uc;
++    IOMemoryDescriptor *failedMapping;
+     bool voted, ready, initSignalled;
+     IOSimpleLock *irqLock;
+     unsigned irqDepth;
+@@ -475,7 +476,7 @@
+ void *hostAllocate(void *, size_t bytes) {return IOMallocData(bytes);}
+ void hostRelease(void *, void *memory, size_t bytes) {IOFreeData(memory, bytes);}
+ 
+-int mapPrepared(IOMemoryDescriptor *memory, uint64_t first, uint64_t end, uint32_t align, uint32_t *iova)
++int mapSegments(IOMemoryDescriptor *memory, uint64_t first, uint64_t end, uint32_t align, uint32_t *iova)
+ {
+     size_t count = 0;
+     for (uint64_t at = first; at < end;) {
+@@ -500,6 +501,25 @@
+     IODeleteData(segments, struct qcom_iris_segment, count);
+     return rc;
+ }
++
++// The caller supplies a prepared reference. On error this function releases it or keeps it wired
++// if a translation may have been published. Mapping is serialized by the video lock after startup.
++int mapPrepared(IOMemoryDescriptor *memory, uint64_t first, uint64_t end, uint32_t align, uint32_t *iova,
++                IODirection direction = kIODirectionNone)
++{
++    const bool alreadyFaulted = v.mmu.poisoned;
++    const int rc = alreadyFaulted ? -EIO : mapSegments(memory, first, end, align, iova);
++    if (rc) {
++        if (!alreadyFaulted && v.mmu.poisoned) {
++            // The affected map is the only one that can fault this domain. Its pages remain reserved until reboot.
++            v.failedMapping = memory;
++        } else {
++            memory->complete(direction);
++            memory->release();
++        }
++    }
++    return rc;
++}
+ }  // namespace
+ 
+ bool QcomIrisDeviceReady(void) {return __atomic_load_n(&v.ready, __ATOMIC_ACQUIRE);}
+@@ -509,6 +529,7 @@
+ int QcomIrisDeviceAllocate(uint64_t bytes, QcomIrisBuffer *b)
+ {
+     *b = {};
++    if (v.mmu.poisoned) return -EIO;
+     bytes = (bytes + 4095) & ~UINT64_C(4095);
+     const uint64_t limit = UINT64_C(1) << v.mmu.arena.config.output_bits;
+     /* A physical mask makes the kernel allocate the buffer as one contiguous run, which a 4K stream's buffers (50 to 130 MB each)
+@@ -529,7 +550,7 @@
+     bzero(memory->getBytesNoCopy(), (size_t)bytes);
+     uint32_t iova = 0;
+     const int rc = mapPrepared(memory, 0, bytes, 4096, &iova);
+-    if (rc) {refused(3, rc); memory->complete(); memory->release(); return rc;}
++    if (rc) {refused(3, rc); return rc;}
+     *b = {memory, iova, 0, bytes, memory->getBytesNoCopy(), nullptr};
+     native_video_stats[17] = native_video_stats[17] + 1;
+     return 0;
+@@ -538,13 +559,14 @@
+ int QcomIrisDeviceMap(IOMemoryDescriptor *memory, uint64_t offset, uint64_t length, QcomIrisBuffer *b)
+ {
+     *b = {};
++    if (v.mmu.poisoned) return -EIO;
+     if (!memory || !length || offset + length > memory->getLength() || offset + length < offset) return -EINVAL;
+     const uint64_t first = offset & ~UINT64_C(4095), end = (offset + length + 4095) & ~UINT64_C(4095);
+     if (memory->prepare(kIODirectionInOut) != kIOReturnSuccess) return -ENOMEM;
+     memory->retain();
+     uint32_t iova = 0;
+-    const int rc = mapPrepared(memory, first, end > memory->getLength() ? memory->getLength() : end, 4096, &iova);
+-    if (rc) {memory->complete(kIODirectionInOut); memory->release(); return rc;}
++    const int rc = mapPrepared(memory, first, end > memory->getLength() ? memory->getLength() : end, 4096, &iova, kIODirectionInOut);
++    if (rc) return rc;
+     *b = {memory, iova, first, end - first, nullptr, nullptr};
+     native_video_stats[17] = native_video_stats[17] + 1;
+     return 0;
+@@ -636,7 +658,7 @@
+         bzero(memory->getBytesNoCopy(), region);
+         uint32_t iova = 0;
+         const int rc = mapPrepared(memory, 0, region, 1u << 20, &iova);
+-        if (rc) {memory->complete(); memory->release(); fail(StQueues, rc); return false;}
++        if (rc) {fail(StQueues, rc); return false;}
+         v.uc = {memory, iova, 0, region, memory->getBytesNoCopy(), nullptr};
+     }
+     uint8_t *base = static_cast<uint8_t *>(v.uc.cpu);
+--- a/porting.toml
++++ b/porting.toml
+@@ -1492,6 +1492,11 @@
+ next_action = ["Compare decoded 10-bit pictures with a reference decoder."]
+ 
+ [[area.evidence]]
++kind = "source"
++reference = "package/VideoProbe.cpp"
++result = "An HFI command leaves one word free in the ring. If a VPU mapping update faults the SMMU context, the driver keeps that allocation wired until reboot. A refusal in a healthy context releases its prepared reference and a faulted context rejects subsequent maps before allocating. Device verification is pending."
++
++[[area.evidence]]
+ kind = "device"
+ reference = "package/BootLog.c"
+ command = "fastboot boot boot.img (log-video=1 diag=1); the test agent transcodes a 1280x720 H.264 clip with avconvert"

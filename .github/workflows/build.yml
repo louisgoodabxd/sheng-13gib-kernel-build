@@ -64,6 +64,10 @@ jobs:
           for test in association control rx scan-host scan-policy-host scan-result-host; do
             python3 "device/scripts/check-wifi-$test.py"
           done
+      - name: Apply the Iris command queue and buffer lifecycle fixes
+        run: |
+          git -C device apply "$PWD/build/sheng-video-hfi-queue.patch"
+          git -C device apply "$PWD/build/sheng-video-buffer-lifetime.patch"
       - name: Install build tools
         run: |
           brew install dtc llvm lld llvm@22 lld@22 cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup unifdef openssl@3 zstd
@@ -132,6 +136,11 @@ jobs:
         run: |
           python3 tools/test-reg-range.py
           python3 tools/test-cfg80211-control.py
+      - name: Run the Iris and Sheng video host fixtures
+        run: |
+          target="$PWD/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree"
+          ARM_SMMU_4K_DIR="$target/kits/ArmSmmu4K" bash device/drivers/QcomIris/tools/check.sh
+          python3 device/scripts/check-video-platform.py --tree "$target"
       - name: Verify and seal the boot kernel
         env:
           UNIXNU_XNU_ARCH: arm64e
