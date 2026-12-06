@@ -37,6 +37,11 @@ jobs:
           submodules: recursive
       - name: Select the Adreno740 cache and import optimizations
         run: |
+          revision=503076c0de684463074027e87188b530fc02849d
+          git -C UniXNU/drivers/Adreno740 fetch --depth=1 origin "$revision"
+          git -C UniXNU/drivers/Adreno740 checkout --detach "$revision"
+          # Keep UniXNU's subsequent submodule updates on this revision.
+          git -C UniXNU add drivers/Adreno740
           python3 - <<'PYTHON'
           from pathlib import Path
           path = Path('UniXNU/components.toml')
@@ -159,6 +164,7 @@ jobs:
         run: |
           target="$PWD/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree"
           revision="$(git -C "$target/drivers/Adreno740" rev-parse HEAD)"
+          echo "Built Adreno740 revision $revision"
           test "$revision" = 503076c0de684463074027e87188b530fc02849d
           python3 build/check-adreno-host.py "$target"
       - name: Verify and seal the boot kernel
