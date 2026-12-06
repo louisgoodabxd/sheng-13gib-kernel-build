@@ -1,0 +1,40 @@
+--- a/QcomDwc3.cpp
++++ b/QcomDwc3.cpp
+@@ -672,15 +672,15 @@
+     IOSleep(100);
+     *gctl = *gctl & ~(1u << 11);
+     barrier();
++    // dwc3_set_prtcap clears both PHY suspend bits before changing the port role.
++    gGlobals.va[0x200 / 4] &= ~(1u << 6 | 1u << 8);
++    gGlobals.va[0x2c0 / 4] &= ~(1u << 17);
++    barrier();
++    if (!repeater(false, role == kRoleHost)) IOLog("qcom-dwc3: repeater mode write failed: %d\n", role);
+     *gctl = (*gctl & ~(3u << 12)) | (role == kRoleHost ? 1u : 2u) << 12;
+-    barrier();
+-    // snps,dis_u2_susphy_quirk, snps,dis_enblslpm_quirk, as in the device reset.
+-    gGlobals.va[0x200 / 4] = gGlobals.va[0x200 / 4] & ~(1u << 6 | 1u << 8);
+-    gGlobals.va[0x2c0 / 4] = gGlobals.va[0x2c0 / 4] & ~(1u << 17);
+     barrier();
+     gCoreRole = role;
+     gDeviceStackAllowed = role == kRoleDevice;
+-    repeater(false, role == kRoleHost);
+ }
+ // qmp_combo_typec_switch_set and ps5169: the lanes follow the plug. The GPIO means something once a cable is in.
+ void followOrientation() {
+@@ -739,6 +739,16 @@
+     if (gCoreRole != kRoleHost) return;
+     const uint32_t cap = gXhciRegs.va[0];
+     const volatile uint32_t *op = gXhciRegs.va + (cap & 0xffu) / 4;
++    // Sample a newly latched transaction fault. 0x400 alone is not a fault.
++    static uint32_t previousFault;
++    const volatile uint32_t *cb = gSmmu.va + (gSmmuPages + gSmmuBank) * 1024;
++    const uint32_t fsr = cb[0x58 / 4];
++    const uint32_t faults = fsr & 0xc00001feu;
++    if (faults && fsr != previousFault) {
++        IOLog("qcom-dwc3: xHCI DMA fsr=%x far=%08x:%08x syndrome=%x\n",
++              fsr, cb[0x64 / 4], cb[0x60 / 4], cb[0x68 / 4]);
++    }
++    previousFault = fsr;
+     native_usb_stats[47] = op[0]; native_usb_stats[48] = op[1];
+     native_usb_stats[49] = op[0x400 / 4]; native_usb_stats[50] = op[0x410 / 4];
+     native_usb_stats[51] = gXhciRegs.va[1];
