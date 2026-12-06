@@ -1,0 +1,28 @@
+--- a/QcomEusb2Phy.h
++++ b/QcomEusb2Phy.h
+@@ -41,5 +41,9 @@
+ /* PM8550B repeater, offsets from its peripheral base (SID 7, 0xfd00): enable, then the PMIC tuning table. */
+ enum {kQcomRepeaterStatus = 0x08, kQcomRepeaterOk = 0x80, kQcomRepeaterEnable = 0x46, kQcomRepeaterEnableBit = 0x80,
+       kQcomRepeaterForceEn5 = 0xe8, kQcomRepeaterForceVal5 = 0xed};
+-static const struct {uint8_t offset, value;} kQcomRepeaterTune[] = {{0x51, 0x08}, {0x54, 0x03}, {0x57, 0x05}};
++/* Sheng PM8550B device and host overrides from the active board device tree. */
++static const struct {uint8_t offset, device, host;} kQcomRepeaterTune[] = {
++    {0x50, 0x00, 0x00}, {0x51, 0x0f, 0x0c}, {0x52, 0x03, 0x01}, {0x53, 0x07, 0x07},
++    {0x54, 0x03, 0x02}, {0x55, 0x03, 0x03}, {0x56, 0x00, 0x00}, {0x57, 0x07, 0x07},
++};
+ #endif
+--- a/QcomDwc3.cpp
++++ b/QcomDwc3.cpp
+@@ -187,9 +187,9 @@
+     bool ok = s.apid >= 0 && mapRegion(obs, 0xc440000, 0x20ull * (uint32_t)(s.apid + 1)) && mapRegion(chn, 0xc500000, 0x1000ull * (uint32_t)(s.apid + 1));
+     if (ok) {
+         s.obs = obs.va; s.chn = chn.va;
+-        if (init) {
+-            ok = spmiWrite(s, kQcomRepeaterEnable, kQcomRepeaterEnableBit);
+-            for (const auto &t : kQcomRepeaterTune) ok = ok && spmiWrite(s, t.offset, t.value);
++        if (init) ok = spmiWrite(s, kQcomRepeaterEnable, kQcomRepeaterEnableBit);
++        for (const auto &t : kQcomRepeaterTune) {
++            ok = ok && spmiWrite(s, t.offset, host ? t.host : t.device);
+         }
+         const uint8_t force = host ? 1u << 6 : 0;   // F_CLK_19P2M_EN, V_CLK_19P2M_EN
+         ok = ok && spmiWrite(s, kQcomRepeaterForceEn5, force) && spmiWrite(s, kQcomRepeaterForceVal5, force);
