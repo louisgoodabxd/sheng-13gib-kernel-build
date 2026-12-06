@@ -1,4 +1,4 @@
-name: Sheng 13 GiB XNU
+name: Sheng Wi-Fi and USB XNU
 on: [workflow_dispatch]
 permissions:
   contents: read
@@ -102,8 +102,23 @@ jobs:
         run: |
           python3 build/prepare.py
           python3 build/move-diagnostic-formats.py
-      - name: Apply the USB host role-switch fix
-        run: git -C device/drivers/QcomDwc3 apply "$PWD/build/sheng-usb-role-switch.patch"
+      - name: Apply USB role, host PHY and macOS device configuration fixes
+        working-directory: device/drivers/QcomDwc3
+        run: |
+          git apply "$GITHUB_WORKSPACE/build/sheng-usb-role-switch.patch"
+          git apply "$GITHUB_WORKSPACE/build/sheng-usb-host-tuning.patch"
+          git apply "$GITHUB_WORKSPACE/build/sheng-usb-macos-device-config.patch"
+          clang++ -std=c++17 -I. tests/ucsi_host.cpp -o "$RUNNER_TEMP/ucsi-host"
+          "$RUNNER_TEMP/ucsi-host"
+      - name: Stage the locked supplicant archive
+        working-directory: device/drivers/Ath12kWifi
+        run: |
+          mkdir -p deps
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors --connect-timeout 12 --max-time 60 \
+            https://sources.buildroot.net/wpa_supplicant/wpa_supplicant-2.12.tar.gz \
+            --output deps/wpa_supplicant-2.12.tar.gz.part
+          printf '%s  %s\n' 08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6 deps/wpa_supplicant-2.12.tar.gz.part | shasum -a 256 -c -
+          mv deps/wpa_supplicant-2.12.tar.gz.part deps/wpa_supplicant-2.12.tar.gz
       - name: Compile and prelink XNU
         working-directory: UniXNU
         run: |
@@ -133,6 +148,7 @@ jobs:
           cp "$target/kernel/kernel.macho" "$target/kernel/kernel.json" capacity.txt artifacts/
           python3 "$target/tree/scripts/patch-xnu-entry-probe.py" artifacts/kernel.macho --panic-screen --no-reset
           python3 "$target/tree/scripts/seal-source-crypto-kernel.py" artifacts/kernel.macho --kernel-args "$(cat build/inputs/boot-args.txt)"
+          python3 build/check-usb-device-config.py artifacts/kernel.macho
           shasum -a 256 artifacts/kernel.macho > artifacts/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:

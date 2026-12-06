@@ -1,0 +1,20 @@
+diff --git a/QcomDwc3.cpp b/QcomDwc3.cpp
+index 4fddfc1..c45f2f0 100644
+--- a/QcomDwc3.cpp
++++ b/QcomDwc3.cpp
+@@ -878,7 +878,14 @@ extern "C" void qcom_dwc3_publish(void) {
+         nub->setDeviceMemory(ranges);
+         nub->setName("usb-drd0");
+         nub->setProperty("bus-number", zero);
+-        nub->setProperty("configuration-string", (void *)"standardMuxOnly", 16);
++        // The macOS USBDeviceConfigurator exposes standardBringup. Its AppleUSBMux
++        // description starts the native device stack and joins the power plane.
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++        static const char configuration[] = "standardBringup";
++#else
++        static const char configuration[] = "standardMuxOnly";
++#endif
++        nub->setProperty("configuration-string", const_cast<char *>(configuration), sizeof configuration);
+         // snps,dis-u1-entry-quirk, snps,dis-u2-entry-quirk.
+         nub->setProperty("u1-init-disable", true);
+         nub->setProperty("u2-init-disable", true);
