@@ -171,11 +171,19 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+      - name: Dump firmware build log
+        if: failure()
+        run: |
+          set -x
+          find . -name 'firmware.log' -o -name 'build.log' | head -20
+          tail -n 120 core/out/*/*/logs/firmware.log || true
+
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: triboot-probe-logs
           path: |
+            core/out/**/logs/*.log
             uefi-sheng/Build/shengPkg/**/build.log
             uefi-sheng/Build/**/*.log
             tool/out/**
