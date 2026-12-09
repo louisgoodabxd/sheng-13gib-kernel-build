@@ -103,7 +103,8 @@ jobs:
           python-version: '3.14'
 
       - name: Restore verified Sheng fastboot inputs
-        uses: actions/cache@v4
+        id: firmware-inputs
+        uses: actions/cache/restore@v4
         with:
           path: |
             device/.cache/firmware/sheng/porting-inputs
@@ -123,10 +124,21 @@ jobs:
           python3 scripts/import-sheng-uefi.py
           test -s "$UNIXNU_UEFI/Binaries/sheng/MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf"
 
+      - name: Cache verified Sheng fastboot inputs
+        if: steps.firmware-inputs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            device/.cache/firmware/sheng/porting-inputs
+            device/.cache/firmware/sheng/porting-inputs.json
+          key: ${{ steps.firmware-inputs.outputs.cache-primary-key }}
+
       - name: Install build tools
         run: |
           set -euxo pipefail
-          brew install llvm@22 lld@22 dtc mtools ninja cmake
+          brew install llvm@22 lld@22 dtc mtools ninja cmake make
+          # The pinned VfrCompile makefile uses GNU make's grouped targets.
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
           # EDK II clang_bin() wants every tool in one directory; BootShim's Makefile
           # uses `clang` and `llvm-objcopy` from PATH.
           mkdir -p uefi-toolchain
@@ -223,7 +235,7 @@ jobs:
           sys.path.insert(0, str(ws / 'core/scripts'))
           from tooling.config.resolve_profile import resolve_profile
           import tooling.firmware.apply_uefi_patches as patches
-          from tooling.firmware.build_uefi import build_uefi
+          import tooling.firmware.build_uefi as uefi_build
 
           # DarwinBoot 8544957 (the gitlink core pins) predates the "-v"/"vc-text=1" Verbose rewrite
           # these two patches expect: the loader has no Verbose variable any more. Tolerate the
@@ -242,12 +254,18 @@ jobs:
 
           patches._replace_once_idempotent = _tolerant
 
+          # The pinned core's UniXNU application uses this FILE_GUID.
+          uefi_build.REQUIRED_MODULES = [
+              (name, '9B665204-A133-47A2-9396-9E2B370A4E25' if name == 'UniXNU' else guid)
+              for name, guid in uefi_build.REQUIRED_MODULES
+          ]
           resolved = resolve_profile()
           print('os_profile', resolved['macos']['os_profile'])
           patches.apply_uefi_patches(ws / 'core', ws / 'uefi-sheng', resolved)
-          result = build_uefi(unixnu_core=ws / 'core', device_dir=ws / 'device',
-                              uefi_dir=ws / 'uefi-sheng', edk2_dir=ws / 'uefi-sheng' / 'Mu_Basecore',
-                              config_path=ws / 'tool/configs/device.local.toml')
+          result = uefi_build.build_uefi(
+              unixnu_core=ws / 'core', device_dir=ws / 'device',
+              uefi_dir=ws / 'uefi-sheng', edk2_dir=ws / 'uefi-sheng' / 'Mu_Basecore',
+              config_path=ws / 'tool/configs/device.local.toml')
           print(f'PASS UEFI: {result}')
           PY
 
@@ -285,7 +303,9 @@ jobs:
         run: |
           set -x
           find . -name 'firmware.log' -o -name 'build.log' | head -20
-          tail -n 120 core/out/*/*/logs/firmware.log || true
+          for log in core/out/*/*/logs/{basetools,firmware}.log; do
+            if [ -f "$log" ]; then tail -n 120 "$log"; fi
+          done
 
       - uses: actions/upload-artifact@v4
         if: failure()
