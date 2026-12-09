@@ -257,13 +257,14 @@ jobs:
           ]
           resolved = resolve_profile()
           print('os_profile', resolved['macos']['os_profile'])
+          if not (resolved['bootmenu']['enable_cover_keyboard']
+                  and resolved['firmware']['disable_boot_guard']):
+              raise RuntimeError('Triboot requires cover keyboard support and a disabled boot guard')
           patches.apply_uefi_patches(ws / 'core', ws / 'uefi-sheng', resolved)
 
           # FVMAIN is LZMA-compressed. Publish the same inventory that the
           # build verifies as a searchable RAW file in the outer volume.
-          modules = list(uefi_build.REQUIRED_MODULES)
-          if resolved['bootmenu']['enable_cover_keyboard']:
-              modules.append(uefi_build.COVER_MODULE)
+          modules = [*uefi_build.REQUIRED_MODULES, uefi_build.COVER_MODULE]
           uefi = ws / 'uefi-sheng'
           (uefi / 'triboot-dxe.txt').write_text(
               ''.join(f'{name} {guid}\n' for name, guid in modules), encoding='ascii')
@@ -283,6 +284,17 @@ jobs:
               unixnu_core=ws / 'core', device_dir=ws / 'device',
               uefi_dir=ws / 'uefi-sheng', edk2_dir=ws / 'uefi-sheng' / 'Mu_Basecore',
               config_path=ws / 'tool/configs/device.local.toml')
+          # build_uefi checks the FD size and the module names and GUIDs in
+          # GenFds' FVMAIN reports. Also verify the searchable on-disk inventory.
+          fd = Path(result['fd']).read_bytes()
+          for name, guid in modules:
+              if f'{name} {guid}\n'.encode('ascii') not in fd:
+                  raise RuntimeError(f'FD missing inventory entry for {name} ({guid})')
+              print(f'PASS FD: {name} ({guid}) present in FVMAIN and raw inventory')
+          forbidden, guid = uefi_build.FORBIDDEN_MODULE
+          if forbidden.encode('ascii') in fd or forbidden.encode('utf-16le') in fd:
+              raise RuntimeError(f'Forbidden {forbidden} string in FD')
+          print(f'PASS FD: {forbidden} ({guid}) absent from FVMAIN and raw FD strings')
           print(f'PASS UEFI: {result}')
           PY
 
