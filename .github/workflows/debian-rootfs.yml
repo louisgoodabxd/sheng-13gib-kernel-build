@@ -1,0 +1,32 @@
+name: Sheng Debian rootfs
+
+on:
+  push:
+    branches: [debian-rootfs]
+    paths:
+      - .github/workflows/debian-rootfs.yml
+      - scripts/debian-rootfs.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rootfs:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and verify Debian arm64 ext4
+        env:
+          SHENG_SHADOW_HASHES: ${{ secrets.SHENG_DEBIAN_SHADOW_HASHES }}
+        run: |
+          docker run --rm --privileged --env SHENG_SHADOW_HASHES \
+            -v "$PWD:/work" -w /work debian:trixie bash scripts/debian-rootfs.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sheng-debian-trixie-arm64-rootfs
+          path: debian-rootfs-output/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
