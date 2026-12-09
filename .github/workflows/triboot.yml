@@ -26,7 +26,7 @@ on:
         default: '64007162'
       data_gib:
         description: 'APFS Data size inside the macos partition'
-        default: '205'
+        default: '210'
       stock_release_tag:
         description: 'Release tag holding the stock boot.img asset'
         default: 'triboot-inputs-20261209'
@@ -43,7 +43,7 @@ env:
   UEFI_REF: e0dcc1144a02979a356271fa620bddb945475460
   EDK2_REF: cfb93724a06ff86ff5ba971413368a7809ee42a5
   STOCK_BOOT_SHA256: d76b763a949a1a6664418d027c5a89305bb27e9262775624a4d6fc8a92220fb6
-  OS_PROFILE_ARG: macos-27
+  OS_PROFILE_ARG: macos-27.3-26C5035r
 
 jobs:
   triboot:
@@ -95,14 +95,33 @@ jobs:
         run: |
           set -euxo pipefail
           git -C uefi-sheng submodule update --init --depth 1 -- \
-            Binaries Common/Mu Common/Mu_OEM_Sample Silicium-ACPI \
-            Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl || true
-          ls uefi-sheng/Common/Mu | head -3
-          ls uefi-sheng/Mu_Basecore | head -3
+            Common/Mu Common/Mu_OEM_Sample Silicium-ACPI \
+            Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl
 
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
+
+      - name: Restore verified Sheng fastboot inputs
+        uses: actions/cache@v4
+        with:
+          path: |
+            device/.cache/firmware/sheng/porting-inputs
+            device/.cache/firmware/sheng/porting-inputs.json
+          key: sheng-fastboot-inputs-${{ env.DEVICE_REF }}
+
+      - name: Import Sheng vendor firmware modules
+        working-directory: device
+        env:
+          UNIXNU_UEFI: ${{ github.workspace }}/uefi-sheng
+        run: |
+          set -euxo pipefail
+          # The pinned Device-Binaries repository has no Sheng package.
+          # The device preflight derives it from the SHA-256-pinned fastboot archive.
+          python3 scripts/download-sheng-firmware.py
+          python3 scripts/extract-sheng-firmware.py --delete-archive
+          python3 scripts/import-sheng-uefi.py
+          test -s "$UNIXNU_UEFI/Binaries/sheng/MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf"
 
       - name: Install build tools
         run: |
@@ -251,7 +270,7 @@ jobs:
             -o artifacts/boot-triboot.img
           python3 tool/tooling/firmware/pack_triboot.py verify artifacts/boot-triboot.img
           cp stock-boot.img artifacts/stock-boot.img
-          shasum -a 256 artifacts/* > artifacts/SHA256SUMS.txt
+          (cd artifacts && shasum -a 256 SILICIUM_UEFI.fd selector.bin boot-triboot.img) > artifacts/SHA256SUMS.txt
           cat artifacts/SHA256SUMS.txt
 
       - uses: actions/upload-artifact@v4
