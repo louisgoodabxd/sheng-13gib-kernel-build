@@ -37,7 +37,7 @@ permissions:
 env:
   HOMEBREW_NO_AUTO_UPDATE: 1
   DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
-  TOOL_REF: 242116d15b6a59a606b51a2c4f05ef2c7b4d0ddd
+  TOOL_REF: 9d92edce9574372ef9f74dd470795e2297b7b0e6
   CORE_REF: d830d23b0d19c9322d906c21afeca1d6c54aeffe
   DEVICE_REF: cb28c7320913f7be4594d447c3f5886ba8ce4b81
   UEFI_REF: e0dcc1144a02979a356271fa620bddb945475460
@@ -58,7 +58,7 @@ jobs:
       - name: Check out triboot tooling
         uses: actions/checkout@v4
         with:
-          repository: mccding/UniXNU-xiaomipad6spro
+          repository: louisgoodabxd/UniXNU-xiaomipad6spro
           ref: ${{ env.TOOL_REF }}
           path: tool
 
@@ -175,6 +175,8 @@ jobs:
             --macos-first-lba "${{ inputs.macos_first_lba }}" \
             --macos-last-lba "${{ inputs.macos_last_lba }}" \
             --data-gib "${{ inputs.data_gib }}" \
+            --menu-default hyperos \
+            --menu-tag-style type \
             --force
           ./sheng-build config validate
           ./sheng-build config resolve
