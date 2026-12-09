@@ -47,15 +47,14 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
-          ref: 137740473de6ce9026484f69eb3c5d1703cf77ee
+          ref: d830d23b0d19c9322d906c21afeca1d6c54aeffe
           path: core
-          submodules: recursive
 
       - name: Check out device sources
         uses: actions/checkout@v4
         with:
-          repository: louisgoodabxd/UniXNU-sheng
-          ref: 1dea4c6533b7d178e31292dac2dd1970ceebf487
+          repository: mccding/UniXNU-sheng
+          ref: cb28c7320913f7be4594d447c3f5886ba8ce4b81
           path: device
           submodules: recursive
 
@@ -74,11 +73,13 @@ jobs:
           path: uefi-sheng/Mu_Basecore
           submodules: recursive
 
-      - name: Install missing submodules of the UEFI checkout
+      - name: Install the UEFI submodules the FD build needs
         run: |
-          git -C uefi-sheng submodule update --init --depth 1 2>/dev/null || true
+          set -euxo pipefail
+          git -C uefi-sheng submodule update --init --depth 1 -- Binaries Common/Mu Silicium-ACPI || true
           ls uefi-sheng
-          ls uefi-sheng/Mu_Basecore | head
+          ls uefi-sheng/Common/Mu | head -3
+          ls uefi-sheng/Mu_Basecore | head -3
 
       - uses: actions/setup-python@v5
         with:
