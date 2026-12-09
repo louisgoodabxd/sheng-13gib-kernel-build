@@ -237,22 +237,18 @@ jobs:
           import tooling.firmware.apply_uefi_patches as patches
           import tooling.firmware.build_uefi as uefi_build
 
-          # DarwinBoot 8544957 (the gitlink core pins) predates the "-v"/"vc-text=1" Verbose rewrite
-          # these two patches expect: the loader has no Verbose variable any more. Tolerate the
-          # missing anchor instead of aborting, so the rest of the patch set still lands.
+          # The pinned DarwinBoot has no Verbose assignment. Skip the token
+          # helper and its call-site rewrite together, keeping other anchors strict.
           _strict = patches._replace_once_idempotent
 
-          def _tolerant(path, old, new, label):
-              if label.startswith('DarwinBoot'):
-                  text = path.read_text(encoding='utf-8')
-                  if new in text:
-                      return
-                  if text.count(old) != 1:
-                      print(f'SKIP {label}: anchor absent in {path.name} (pinned DarwinBoot predates the patch)')
-                      return
+          def _apply_pinned(path, old, new, label):
+              if (label in ('DarwinBoot HasBootArgToken', 'DarwinBoot Verbose token check')
+                      and '  Verbose = ' not in path.read_text(encoding='utf-8')):
+                  print(f'SKIP {label}: pinned DarwinBoot has no Verbose assignment')
+                  return
               _strict(path, old, new, label)
 
-          patches._replace_once_idempotent = _tolerant
+          patches._replace_once_idempotent = _apply_pinned
 
           # The pinned core's UniXNU application uses this FILE_GUID.
           uefi_build.REQUIRED_MODULES = [
@@ -262,6 +258,27 @@ jobs:
           resolved = resolve_profile()
           print('os_profile', resolved['macos']['os_profile'])
           patches.apply_uefi_patches(ws / 'core', ws / 'uefi-sheng', resolved)
+
+          # FVMAIN is LZMA-compressed. Publish the same inventory that the
+          # build verifies as a searchable RAW file in the outer volume.
+          modules = list(uefi_build.REQUIRED_MODULES)
+          if resolved['bootmenu']['enable_cover_keyboard']:
+              modules.append(uefi_build.COVER_MODULE)
+          uefi = ws / 'uefi-sheng'
+          (uefi / 'triboot-dxe.txt').write_text(
+              ''.join(f'{name} {guid}\n' for name, guid in modules), encoding='ascii')
+          fdf = uefi / 'Platforms/Xiaomi/shengPkg/sheng.fdf'
+          text = fdf.read_text()
+          anchor = '  !include SiliciumPkg/Common.fdf.inc'
+          if text.count(anchor) != 1:
+              raise RuntimeError(f'{fdf}: expected one outer volume include')
+          inventory = (
+              '  FILE FREEFORM = 8B1AA0CC-A95B-4F64-A88F-1800B78CE733 {\n'
+              '    SECTION RAW = triboot-dxe.txt\n'
+              '  }\n\n'
+          )
+          fdf.write_text(text.replace(anchor, inventory + anchor))
+
           result = uefi_build.build_uefi(
               unixnu_core=ws / 'core', device_dir=ws / 'device',
               uefi_dir=ws / 'uefi-sheng', edk2_dir=ws / 'uefi-sheng' / 'Mu_Basecore',
@@ -287,6 +304,17 @@ jobs:
             --uefi-payload artifacts/uefi-payload.bin \
             -o artifacts/boot-triboot.img
           python3 tool/tooling/firmware/pack_triboot.py verify artifacts/boot-triboot.img
+          python3 - <<'PY'
+          from pathlib import Path
+
+          image = Path('artifacts/boot-triboot.img').read_bytes()
+          names = [line.split()[0] for line in Path('uefi-sheng/triboot-dxe.txt').read_bytes().splitlines()]
+          for name in names:
+              if name not in image:
+                  raise SystemExit(f'Boot image missing raw firmware inventory entry: {name.decode()}')
+          if b'ShengBootGuardDxe' in image:
+              raise SystemExit('Forbidden ShengBootGuardDxe string in boot image')
+          PY
           cp stock-boot.img artifacts/stock-boot.img
           (cd artifacts && shasum -a 256 SILICIUM_UEFI.fd selector.bin boot-triboot.img) > artifacts/SHA256SUMS.txt
           cat artifacts/SHA256SUMS.txt
