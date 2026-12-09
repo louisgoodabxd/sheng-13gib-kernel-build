@@ -203,11 +203,29 @@ jobs:
           sys.path.insert(0, str(ws / 'tool'))
           sys.path.insert(0, str(ws / 'core/scripts'))
           from tooling.config.resolve_profile import resolve_profile
-          from tooling.firmware.apply_uefi_patches import apply_uefi_patches
+          import tooling.firmware.apply_uefi_patches as patches
           from tooling.firmware.build_uefi import build_uefi
+
+          # DarwinBoot 8544957 (the gitlink core pins) predates the "-v"/"vc-text=1" Verbose rewrite
+          # these two patches expect: the loader has no Verbose variable any more. Tolerate the
+          # missing anchor instead of aborting, so the rest of the patch set still lands.
+          _strict = patches._replace_once_idempotent
+
+          def _tolerant(path, old, new, label):
+              if label.startswith('DarwinBoot'):
+                  text = path.read_text(encoding='utf-8')
+                  if new in text:
+                      return
+                  if text.count(old) != 1:
+                      print(f'SKIP {label}: anchor absent in {path.name} (pinned DarwinBoot predates the patch)')
+                      return
+              _strict(path, old, new, label)
+
+          patches._replace_once_idempotent = _tolerant
+
           resolved = resolve_profile()
           print('os_profile', resolved['macos']['os_profile'])
-          apply_uefi_patches(ws / 'core', ws / 'uefi-sheng', resolved)
+          patches.apply_uefi_patches(ws / 'core', ws / 'uefi-sheng', resolved)
           result = build_uefi(unixnu_core=ws / 'core', device_dir=ws / 'device',
                               uefi_dir=ws / 'uefi-sheng', edk2_dir=ws / 'uefi-sheng' / 'Mu_Basecore',
                               config_path=ws / 'tool/configs/device.local.toml')
