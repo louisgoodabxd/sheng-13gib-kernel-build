@@ -94,6 +94,7 @@ jobs:
             ln -sf "/opt/homebrew/opt/$pkg/bin/$name" "uefi-toolchain/$name"
           done
           echo "CLANG_BIN=$PWD/uefi-toolchain/" >> "$GITHUB_ENV"
+          echo "$PWD/uefi-toolchain" >> "$GITHUB_PATH"
           "$PWD/uefi-toolchain/clang" --version
           "$PWD/uefi-toolchain/lld-link" --version
 
