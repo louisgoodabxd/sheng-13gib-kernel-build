@@ -1,0 +1,179 @@
+name: Sheng triboot probe
+
+# Probe run: build SILICIUM_UEFI.fd + sheng-selector.bin on a macOS runner with the
+# upstream (mccding/UniXNU-xiaomipad6spro) tooling, our core/device/uefi checkouts and
+# our real GPT numbers. No kernel, no rootfs, no ESP — those come in later stages.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ram_gb:
+        description: 'RAM tier (8/12/16)'
+        default: '16'
+      macos_first_lba:
+        description: 'macos partition first LBA (4096-byte logical blocks)'
+        default: '196404224'
+      macos_last_lba:
+        description: 'macos partition last LBA (4096-byte logical blocks)'
+        default: '257221631'
+      data_gib:
+        description: 'APFS Data size inside the macos partition'
+        default: '210'
+
+permissions:
+  contents: read
+
+jobs:
+  uefi:
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - name: Check out build recipes
+        uses: actions/checkout@v4
+        with:
+          path: build
+
+      - name: Check out triboot tooling
+        uses: actions/checkout@v4
+        with:
+          repository: mccding/UniXNU-xiaomipad6spro
+          ref: 242116d15b6a59a606b51a2c4f05ef2c7b4d0ddd
+          path: tool
+
+      - name: Check out core sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 137740473de6ce9026484f69eb3c5d1703cf77ee
+          path: core
+          submodules: recursive
+
+      - name: Check out device sources
+        uses: actions/checkout@v4
+        with:
+          repository: louisgoodabxd/UniXNU-sheng
+          ref: 1dea4c6533b7d178e31292dac2dd1970ceebf487
+          path: device
+          submodules: recursive
+
+      - name: Check out UEFI sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: 66421cb7bb5694843aec8de1ca3d1de4c20cca38
+          path: uefi-sheng
+
+      - name: Check out pinned EDK II basecore
+        uses: actions/checkout@v4
+        with:
+          repository: microsoft/mu_basecore
+          ref: cfb93724a06ff86ff5ba971413368a7809ee42a5
+          path: uefi-sheng/Mu_Basecore
+          submodules: recursive
+
+      - name: Install missing submodules of the UEFI checkout
+        run: |
+          git -C uefi-sheng submodule update --init --depth 1 2>/dev/null || true
+          ls uefi-sheng
+          ls uefi-sheng/Mu_Basecore | head
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Install build tools
+        run: |
+          brew install llvm@22 lld@22 dtc mtools ninja cmake
+          mkdir -p uefi-toolchain
+          for name in clang llvm-lib llvm-rc lld-link; do
+            pkg=lld@22; [ "$name" = lld-link ] || pkg=llvm@22
+            ln -sf "/opt/homebrew/opt/$pkg/bin/$name" "uefi-toolchain/$name"
+          done
+          echo "CLANG_BIN=$PWD/uefi-toolchain/" >> "$GITHUB_ENV"
+          "$PWD/uefi-toolchain/clang" --version
+          "$PWD/uefi-toolchain/lld-link" --version
+
+      - name: Install AArch64 cross toolchain
+        run: |
+          brew tap messense/macos-cross-toolchains
+          brew install aarch64-unknown-linux-gnu
+          aarch64-unknown-linux-gnu-gcc --version | head -1
+          echo "CROSS_COMPILE=aarch64-unknown-linux-gnu-" >> "$GITHUB_ENV"
+
+      - name: Initialize triboot config
+        working-directory: tool
+        run: |
+          set -euo pipefail
+          ./sheng-build config init --random-identity \
+            --ram-gb "${{ inputs.ram_gb }}" \
+            --storage-mode triboot \
+            --macos-part-label macos \
+            --macos-first-lba "${{ inputs.macos_first_lba }}" \
+            --macos-last-lba "${{ inputs.macos_last_lba }}" \
+            --data-gib "${{ inputs.data_gib }}" \
+            --force
+          ./sheng-build config validate
+          ./sheng-build config resolve
+          cat configs/device.local.toml
+          cat out/resolved/unixnu.toml || true
+
+      - name: Build SILICIUM_UEFI.fd
+        working-directory: tool
+        env:
+          UNIXNU_UEFI: ${{ github.workspace }}/uefi-sheng
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sys, os
+          from pathlib import Path
+          sys.path.insert(0, os.environ['GITHUB_WORKSPACE'] + '/tool')
+          sys.path.insert(0, os.environ['GITHUB_WORKSPACE'] + '/core/scripts')
+          from tooling.config.resolve_profile import resolve_profile
+          from tooling.firmware.apply_uefi_patches import apply_uefi_patches
+          from tooling.firmware.build_uefi import build_uefi
+          ws = Path(os.environ['GITHUB_WORKSPACE'])
+          resolved = resolve_profile()
+          apply_uefi_patches(ws/'core', ws/'uefi-sheng', resolved)
+          build_uefi(unixnu_core=ws/'core', device_dir=ws/'device',
+                     uefi_dir=ws/'uefi-sheng', edk2_dir=ws/'uefi-sheng'/'Mu_Basecore',
+                     config_path=ws/'tool/configs/device.local.toml')
+          PY
+
+      - name: Build selector.bin
+        working-directory: tool
+        run: |
+          set -euo pipefail
+          make -C firmware/selector clean
+          make -C firmware/selector CROSS_COMPILE="$CROSS_COMPILE"
+          ls -l firmware/selector/build/
+
+      - name: Collect artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          cp uefi-sheng/Build/shengPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd artifacts/
+          cp uefi-sheng/Build/shengPkg/DEBUG_CLANGPDB/FV/FVMAIN.Fv.txt artifacts/ || true
+          cp uefi-sheng/Build/shengPkg/DEBUG_CLANGPDB/FV/FVMAIN.inf artifacts/ || true
+          cp tool/firmware/selector/build/selector.bin artifacts/
+          cp tool/configs/device.local.toml artifacts/ || true
+          shasum -a 256 artifacts/* | tee artifacts/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: triboot-probe
+          path: artifacts/
+          retention-days: 7
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: triboot-probe-logs
+          path: |
+            uefi-sheng/Build/shengPkg/**/build.log
+            uefi-sheng/Build/**/*.log
+            tool/out/**
+          retention-days: 7
