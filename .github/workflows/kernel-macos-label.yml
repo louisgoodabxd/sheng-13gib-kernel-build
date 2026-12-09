@@ -1,0 +1,160 @@
+name: Sheng macos partition kernel
+on: [workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  kernel:
+    runs-on: macos-26
+    timeout-minutes: 180
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      UNIXNU_IPSW_JOBS: 16
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: build
+      - name: Check out device sources
+        uses: actions/checkout@v4
+        with:
+          repository: louisgoodabxd/UniXNU-sheng
+          ref: 4727ca4891dfccbc86e062fce2f06f9d5714314c
+          path: device
+          submodules: recursive
+      - name: Apply pinned Wi-Fi source-fetch fix
+        working-directory: device/drivers/Ath12kWifi
+        run: |
+          git fetch --depth=1 https://github.com/UniXNU/Ath12kWifi.git refs/pull/11/head
+          git diff 61c3fac122ccfdc54c4adc70eae93c545918928c 5e2f04e72e93d7c1765b96d2029a28aa4039453a -- tools/fetch-sources.py | git apply --check
+          git diff 61c3fac122ccfdc54c4adc70eae93c545918928c 5e2f04e72e93d7c1765b96d2029a28aa4039453a -- tools/fetch-sources.py | git apply
+      - name: Check out core sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 137740473de6ce9026484f69eb3c5d1703cf77ee
+          path: UniXNU
+          submodules: recursive
+      - name: Select the macos GPT partition
+        run: |
+          python3 - <<'PYTHON'
+          from pathlib import Path
+
+          def replace_once(path, old, new):
+              source = path.read_bytes()
+              matches = source.count(old)
+              if matches != 1:
+                  raise SystemExit(f'{path}: expected one {old!r}, found {matches}')
+              path.write_bytes(source.replace(old, new))
+              print(f'{path}: replaced {old!r} with {new!r}')
+
+          replace_once(Path('device/drivers/ShengUfs/RootLayout.h'),
+                       b'static const char wanted[] = "userdata";',
+                       b'static const char wanted[] = "macos";')
+          native = Path('UniXNU/drivers/NativeUfs/src/NativeUfs.cpp')
+          if native.is_file():
+              replace_once(native, b'"userdata"', b'"macos"')
+          else:
+              build = Path('UniXNU/scripts/build-sheng-source-storage.py').read_bytes()
+              source = Path('device/drivers/ShengUfs/NativeUfs.cpp').read_bytes()
+              if (build.count(b"device / 'drivers/ShengUfs/NativeUfs.cpp'") != 1
+                      or source.count(b'#include "RootLayout.h"') != 1):
+                  raise SystemExit('Missing both expected Sheng UFS source layouts')
+              print('Pinned core uses the patched device RootLayout.h via ShengUfs/NativeUfs.cpp')
+          PYTHON
+      - name: Make room for the complete panic renderer
+        run: |
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          path = Path('device/scripts/patch-xnu-entry-probe.py')
+          source = path.read_text()
+          old = 'CAVES = {1: 0xFFFFFFF00B9D0500, 2: 0xFFFFFFF00B9D0560, 3: 0xFFFFFFF00B9D05C0, 4: 0xFFFFFFF00B9D0620}'
+          new = 'CAVES = {1: 0xFFFFFFF00B9D04C0, 2: 0xFFFFFFF00B9D0520, 3: 0xFFFFFFF00B9D0580, 4: 0xFFFFFFF00B9D05E0}'
+          if source.count(old) != 1:
+              raise SystemExit('Unexpected panic probe layout; refusing unverified change')
+          path.write_text(source.replace(old, new))
+          PYTHON
+      - name: Check out firmware sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: 4e782bdcb040f3e5b1754b7f11f28a75e1a98871
+          path: uefi-sheng
+          submodules: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Install build tools
+        run: |
+          brew install dtc llvm lld llvm@22 lld@22 cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw
+          {
+            echo "$HOME/.cargo/bin"
+            echo "/opt/homebrew/opt/bison/bin"
+          } >> "$GITHUB_PATH"
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          toolchain = Path('uefi-toolchain').resolve()
+          toolchain.mkdir()
+          for name in ('clang', 'llvm-lib', 'llvm-rc', 'lld-link'):
+              package = 'lld@22' if name == 'lld-link' else 'llvm@22'
+              (toolchain / name).symlink_to(Path('/opt/homebrew/opt') / package / 'bin' / name)
+          with Path(__import__('os').environ['GITHUB_ENV']).open('a') as output:
+              output.write('CLANG_BIN=' + str(toolchain) + '/\n')
+          PYTHON
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Install page-table and verified root inputs
+        run: |
+          python3 build/prepare.py
+          python3 build/move-diagnostic-formats.py
+      - name: Apply the USB host role-switch fix
+        run: git -C device/drivers/QcomDwc3 apply "$PWD/build/sheng-usb-role-switch.patch"
+      - name: Compile and prelink XNU
+        working-directory: UniXNU
+        run: |
+          ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
+          ./unixnu fetch --os macos-27
+          python3 ../device/scripts/extract-files.py --device ../device
+          python3 ../device/drivers/Ath12kWifi/tools/fetch-sources.py
+          ./unixnu build kernel --os macos-27
+      - name: Verify and seal the boot kernel
+        env:
+          UNIXNU_XNU_ARCH: arm64e
+        run: |
+          set -euo pipefail
+          export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
+          export UNIXNU_UEFI="$PWD/uefi-sheng"
+          target=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+          test -f "$target/kernel/kernel.macho"
+          find "$target/tree/.cache/xnu-work" -name pmap.h -exec grep -H '^#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES \* 48)' {} + | tee capacity.txt
+          test -s capacity.txt
+          cmp build/inputs/root-policies.bin "$target/tree/build/sheng-source-storage/root-policies.bin"
+          mkdir artifacts
+          cp "$target/kernel/kernel.macho" "$target/kernel/kernel.json" capacity.txt artifacts/
+          python3 "$target/tree/scripts/patch-xnu-entry-probe.py" artifacts/kernel.macho --panic-screen --no-reset
+          python3 "$target/tree/scripts/seal-source-crypto-kernel.py" artifacts/kernel.macho --kernel-args "$(cat build/inputs/boot-args.txt)"
+          cp "$target/tree/build/sheng-source-storage/root-policies.bin" artifacts/kernel.macho.vroot
+          (cd artifacts && shasum -a 256 kernel.macho kernel.macho.vroot) > artifacts/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sheng-macos-label-kernel
+          path: artifacts/
+          compression-level: 1
+          retention-days: 3
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-logs
+          path: UniXNU/out/sheng/*/*/logs/*.log
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: unsealed-kernel-diagnostics
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/kernel/
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf
+            UniXNU/out/ipsw/26C5035r/kernelcache.decompressed
+          retention-days: 3
