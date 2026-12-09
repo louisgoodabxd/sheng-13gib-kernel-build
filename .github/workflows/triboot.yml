@@ -62,7 +62,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/uefi-sheng
-          ref: 66421cb7bb5694843aec8de1ca3d1de4c20cca38
+          ref: e0dcc1144a02979a356271fa620bddb945475460
           path: uefi-sheng
 
       - name: Check out pinned EDK II basecore
