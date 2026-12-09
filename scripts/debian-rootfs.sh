@@ -6,7 +6,7 @@ shadow_hashes=${SHENG_SHADOW_HASHES:?Two local SHA-512 crypt hashes are required
 unset SHENG_SHADOW_HASHES
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y --no-install-recommends ca-certificates curl debootstrap e2fsprogs gzip kmod
+apt-get install -y --no-install-recommends ca-certificates curl debian-archive-keyring debootstrap e2fsprogs gzip kmod
 
 release=7.3.4
 abi=7.3.4-sm8550-00104-g87ac0f2347eb
@@ -67,7 +67,7 @@ chroot "$root" apt-get install -y --no-install-recommends ca-certificates
 sed -i 's|http://|https://|g' "$root/etc/apt/sources.list"
 chroot "$root" apt-get update -qq
 chroot "$root" apt-get install -y --no-install-recommends \
-    systemd-sysv systemd-networkd systemd-resolved udev dbus-user-session \
+    systemd-sysv systemd-resolved systemd-timesyncd udev dbus-user-session \
     e2fsprogs kmod iproute2 iputils-ping openssh-server sudo rfkill \
     firmware-realtek wireless-regdb usbutils \
     lightdm lightdm-gtk-greeter xserver-xorg-core xserver-xorg-input-libinput \
@@ -137,7 +137,7 @@ Requires=sheng-ssh-host-keys.service
 After=sheng-ssh-host-keys.service
 EOF
 chroot "$root" useradd --create-home --groups sudo --shell /bin/bash sheng
-printf '%s\n' "$shadow_hashes" | chroot "$root" chpasswd -e
+printf '%s\n' "$shadow_hashes" | tr -d '\r' | chroot "$root" chpasswd -e
 unset shadow_hashes
 cat > "$root/etc/systemd/system/getty@tty1.service.d/20-sheng.conf" <<'EOF'
 [Service]
@@ -242,3 +242,13 @@ tune2fs -l "$image" | grep -E '^(Filesystem volume name|Filesystem features|Bloc
 gzip -1 -c "$image" > "$output/${image##*/}.gz"
 gzip -t "$output/${image##*/}.gz"
 (cd "$output" && sha256sum ./*.img.gz > SHA256SUMS.txt && wc -c ./*.img.gz)
+
+# Expand only the working copy to match the documented GPT sector range.
+partition_bytes=$(( (257483520 - 240707584 + 1) * 4096 ))
+truncate -s "$partition_bytes" "$image"
+{
+    printf '\nSimulated sda32 expansion (%s bytes)\n' "$partition_bytes"
+    resize2fs "$image"
+    e2fsck -fn "$image"
+    tune2fs -l "$image" | grep -E '^(Block count|Free blocks|Block size|Filesystem state):'
+} 2>&1 | tee -a "$output/rootfs-build-verification.txt"
