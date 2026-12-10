@@ -118,6 +118,25 @@ jobs:
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
+      - name: Apply the GPU DCVS policy patch
+        # Kernel-side device patch: package/GpuPowerProbe.cpp and package/BootLog.c only.
+        # Anchored on the build-tools boundary so it composes with the touch-lid step below
+        # in either order; the APFS TRIM step (committed at aae9317) is not touched.
+        run: |
+          set -euo pipefail
+          p="$PWD/build/device-patches/gpu-dcvs-policy.patch"
+          if git -C device cat-file -e HEAD:package/GpuDcvsPolicy.h 2>/dev/null; then
+            echo "GPU DCVS policy is already in the device pin; skipping patch and static check"
+          else
+            test -f "$p"
+            git -C device apply --check "$p"
+            git -C device apply "$p"
+            python3 build/device-patches/check-gpu-patch.py --patch "$p"
+          fi
+          git -C device diff --stat -- package/GpuPowerProbe.cpp package/BootLog.c
+      - name: Host-test the GPU DCVS policy
+        # Compiles package/GpuDcvsPolicy.h through the host test; no GPU or Mach calls.
+        run: python3 device/scripts/check-gpu-dcvs-host.py
       - name: Install page-table and verified root inputs
         run: |
           python3 build/prepare.py
