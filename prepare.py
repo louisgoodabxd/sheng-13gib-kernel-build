@@ -52,9 +52,20 @@ for index, name in enumerate(('OS', 'SystemOS', 'App')):
     evidence.write_text(json.dumps(record, indent=2) + '\n')
 
 profile_patches = core / 'profiles/os/macos-27.3-26C5035r/patches'
-va_patch = Path(__file__).with_name('sheng-macos-13gib-va-budget.patch')
-va_target = profile_patches / 'xnu-12377' / va_patch.name
-va_target.write_bytes(va_patch.read_bytes())
 series = profile_patches / 'xnu/series'
-with series.open('a') as entries:
-    entries.write(f'\n../xnu-12377/{va_patch.name}\n')
+
+extra_patches = [Path(__file__).with_name('sheng-macos-13gib-va-budget.patch')]
+extra_patches += sorted(Path(__file__).with_name('xnu-patches').glob('*.patch'))
+if not extra_patches:
+    raise SystemExit('no XNU patches selected for this build')
+
+lines = series.read_text().splitlines()
+for patch in extra_patches:
+    if not patch.is_file():
+        raise SystemExit(f'missing XNU patch {patch}')
+    target = profile_patches / 'xnu-12377' / patch.name
+    target.write_bytes(patch.read_bytes())
+    entry = f'../xnu-12377/{patch.name}'
+    if entry not in lines:
+        lines.append(entry)
+series.write_text('\n'.join(lines) + '\n')

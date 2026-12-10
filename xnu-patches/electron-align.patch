@@ -1,0 +1,61 @@
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -117,6 +117,17 @@
+ 	KMEM_DIRECTION_COUNT,
+ });
+ 
++/*
++ * macOS user space places VM_FLAGS_ANYWHERE reservations on 16 KiB boundaries:
++ * dyld takes every image base from vm_allocate(ANYWHERE), and V8's
++ * FlagList::FreezeFlags() requires &v8_flags to be 16 KiB aligned.  This port
++ * runs 64-bit user maps with 4 KiB pages (native-4k-user-abi), so the map's own
++ * page mask only guarantees 4 KiB here.  vm-anywhere-16k=0 restores the old
++ * placement for A/B runs on the same kernel.  The random-address hole search
++ * ignores the mask; see the electron-align plan (2026-12-10) section 3.7.
++ */
++static TUNABLE(bool, vm_anywhere_16k, "vm-anywhere-16k", true);
++
+ SECURITY_READ_ONLY_LATE(vm_map_t) kernel_map;
+ static SECURITY_READ_ONLY_LATE(struct mach_vm_range) kmem_ranges[KMEM_RANGE_COUNT - 1];
+ static struct vm_guard_object_slab kmem_slabs[KMEM_RANGE_ID_MAX][KMEM_DIRECTION_COUNT];
+@@ -1415,6 +1426,7 @@
+ {
+ 	vm_map_offset_t map_addr;
+ 	vm_map_size_t   map_size;
++	vm_map_offset_t mask = 0;
+ 	kern_return_t   result;
+ 
+ 	if (map == VM_MAP_NULL) {
+@@ -1453,11 +1465,30 @@
+ 
+ 	vm_map_kernel_flags_update_range_id(&vmk_flags, map, map_size);
+ 
++#if defined(__arm64__) && !__ARM_16K_PG__ && XNU_TARGET_OS_OSX
++	/*
++	 * macOS user space places image reservations on 16 KiB boundaries; this
++	 * port's 64-bit user map uses 4 KiB pages, so ask the hole search for a
++	 * 16 KiB start.  Only the start is aligned: the size was already rounded
++	 * to the map page size, and the map keeps 4 KiB granularity.  Fixed
++	 * mappings keep their exact address (vm_map_enter would fail them on a
++	 * non-zero mask), kernel maps are excluded, and 16 KiB-page maps are a
++	 * no-op because their page mask already is 0x3fff.
++	 */
++	if (vm_anywhere_16k &&
++	    !vmk_flags.vmf_fixed &&
++	    map->pmap != kernel_pmap &&
++	    vm_map_is_64bit(map) &&
++	    VM_MAP_PAGE_SHIFT(map) == FOURK_PAGE_SHIFT) {
++		mask = (vm_map_offset_t)0x3fff;      /* 16 KiB - 1 */
++	}
++#endif
++
+ 	result = vm_map_enter(
+ 		map,
+ 		&map_addr,
+ 		map_size,
+-		(vm_map_offset_t)0,
++		mask,
+ 		vmk_flags,
+ 		VM_OBJECT_NULL,
+ 		(vm_object_offset_t)0,
