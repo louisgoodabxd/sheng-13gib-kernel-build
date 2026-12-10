@@ -124,6 +124,15 @@ jobs:
           python3 build/move-diagnostic-formats.py
       - name: Apply the USB host role-switch fix
         run: git -C device/drivers/QcomDwc3 apply "$PWD/build/sheng-usb-role-switch.patch"
+      - name: Apply the CPU frequency policy extraction
+        run: git -C device apply "$PWD/build/device-patches/cpu-policy.patch"
+      - name: Apply the device touch-lid doze fix
+        run: git -C device apply "$PWD/build/device-patches/lid-touch-dozegate.patch"
+      - name: Host-test the CPU frequency policy and the touch lid gate
+        working-directory: device
+        run: |
+          python3 scripts/check-cpufreq-snapshot-host.py
+          python3 scripts/check-touch-lid-host.py
       - name: Compile and prelink XNU
         working-directory: UniXNU
         run: |

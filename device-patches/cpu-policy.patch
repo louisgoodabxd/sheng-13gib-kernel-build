@@ -1,0 +1,3209 @@
+diff --git a/package/BootDiagExport.c b/package/BootDiagExport.c
+index cc406b4..755d7c4 100644
+--- a/package/BootDiagExport.c
++++ b/package/BootDiagExport.c
+@@ -63,6 +63,32 @@ static int unixnu_fairplay_diag SYSCTL_HANDLER_ARGS {
+ SYSCTL_PROC(_kern, OID_AUTO, unixnu_fairplay_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_fairplay_diag, "A",
+             "SoftwareAES selector counters and vmm-hide telemetry");
+ 
++// The cached CPU sampler is independent of diagnostic export; reading never polls hardware or starts the governor.
++#include "CpuFreqSnapshot.h"
++extern size_t sheng_cpufreq_snapshot_text(char *, size_t) __attribute__((weak_import));
++static int unixnu_cpufreq SYSCTL_HANDLER_ARGS {
++#pragma unused(oidp, arg1, arg2)
++  if (!sheng_cpufreq_snapshot_text) return ENOTSUP;
++  char text[SHENG_CPUFREQ_SNAPSHOT_TEXT];
++  const size_t length = sheng_cpufreq_snapshot_text(text, sizeof text);
++  return SYSCTL_OUT(req, text, length);
++}
++SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_cpufreq, "A",
++            "Cached EPSS domain state and CPU governor sample (kHz, per mille, nanoseconds)");
++
++// Raw LUT rows are returned from the lock-protected cache; this read path never touches EPSS.
++extern size_t sheng_cpufreq_lut_snapshot_copy(void *, size_t) __attribute__((weak_import));
++static int unixnu_cpufreq_lut SYSCTL_HANDLER_ARGS {
++#pragma unused(oidp, arg1, arg2)
++  if (!sheng_cpufreq_lut_snapshot_copy) return ENOTSUP;
++  sheng_cpufreq_lut_snapshot snapshot;
++  const size_t length = sheng_cpufreq_lut_snapshot_copy(&snapshot, sizeof snapshot);
++  if (length != sizeof snapshot) return EOVERFLOW;
++  return SYSCTL_OUT(req, &snapshot, length);
++}
++SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq_lut, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_cpufreq_lut, "S",
++            "Cached raw SM8550 EPSS frequency LUT snapshot, version 2");
++
+ extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
+ /* Opt-in capture of the cache loader's own error log. Runs on the log writer,
+  * reads one fixed file and stops after two minutes; ordinary boots do no I/O. */
+diff --git a/package/BootLog.c b/package/BootLog.c
+index e71225e..0dcda07 100644
+--- a/package/BootLog.c
++++ b/package/BootLog.c
+@@ -28,7 +28,7 @@ extern int vsnprintf(char *, size_t, const char *, va_list);
+ 
+ // Board diagnostic formats use the collection's read-only constant segment.
+ static const char boot_log_touch_cost_format[] __attribute__((section("__DATA_CONST,__const"))) = "[touch cost] irq armed=%u n=%u spurious=%u | wakes=%u peeks=%u stale=%u bad=%u reads=%u frames=%u | ms peek=%u read=%u process=%u";
+-static const char boot_log_cpu_gov_format[] __attribute__((section("__DATA_CONST,__const"))) = "[cpu gov] d0 changes=%u mhz=%u busy=%u%% | d1 changes=%u mhz=%u busy=%u%% | d2 changes=%u mhz=%u busy=%u%% | boosts=%u frame=%u/%uw";
++static const char boot_log_cpu_gov_format[] __attribute__((section("__DATA_CONST,__const"))) = "[cpu gov] d0 changes=%u mhz=%u busy=%u%% | d1 changes=%u mhz=%u busy=%u%% | d2 changes=%u mhz=%u busy=%u%% | boosts=%u frame=%u/%uw lmh=%u/%u/%u cap=%u/%u/%u";
+ static const char boot_log_cpu_ramp_format[] __attribute__((section("__DATA_CONST,__const"))) = "[cpu ramp] 10s windows 90%% busy/below top vote, run %% of vote: d0 %u/%u %u%% | d1 %u/%u %u%% | d2 %u/%u %u%%";
+ static const char boot_log_touch_spi_format[] __attribute__((section("__DATA_CONST,__const"))) = "[touch spi] wait=%u attach=%x irqs=%u slept=%u by irq=%u by deadline=%u polled after wake mean=%uus max=%uus";
+ static const char boot_log_bluetooth_format[] __attribute__((section("__DATA_CONST,__const"))) = "[bluetooth] state=%llu error=%lld phase=%llu baud=%llu tx=%llu rx=%llu irq=%llu timeout=%llu sleep=%llu smmu=%llu/%llu fsr=%llx fw=%llx qup=%llx votes=%llx soc=%llx rompatch=%llx power=%llx owners=%llx";
+@@ -425,6 +425,8 @@ extern volatile uint32_t native_touch_spi_wait[8] __attribute__((weak_import));
+ extern volatile uint32_t native_cpufreq_gov[9] __attribute__((weak_import));
+ extern volatile uint32_t native_cpufreq_boosts __attribute__((weak_import));
+ extern volatile uint32_t native_cpufreq_frame[2] __attribute__((weak_import));
++extern volatile uint32_t native_cpufreq_lmh[3] __attribute__((weak_import));
++extern volatile uint32_t native_cpufreq_cap[3] __attribute__((weak_import));
+ extern volatile uint32_t native_cpufreq_throttle[9] __attribute__((weak_import));
+ extern volatile uint64_t native_adreno_fence_phys __attribute__((weak_import));
+ extern int (*native_adreno_dram_read32)(uint64_t, uint32_t *) __attribute__((weak_import));
+@@ -1718,7 +1720,10 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
+                native_cpufreq_gov[0], native_cpufreq_gov[1], native_cpufreq_gov[2], native_cpufreq_gov[3], native_cpufreq_gov[4],
+                native_cpufreq_gov[5], native_cpufreq_gov[6], native_cpufreq_gov[7], native_cpufreq_gov[8],
+                &native_cpufreq_boosts ? native_cpufreq_boosts : 0, &native_cpufreq_frame ? native_cpufreq_frame[0] : 0,
+-               &native_cpufreq_frame ? native_cpufreq_frame[1] : 0);
++               &native_cpufreq_frame ? native_cpufreq_frame[1] : 0,
++               &native_cpufreq_lmh ? native_cpufreq_lmh[0] : 0, &native_cpufreq_lmh ? native_cpufreq_lmh[1] : 0,
++               &native_cpufreq_lmh ? native_cpufreq_lmh[2] : 0, &native_cpufreq_cap ? native_cpufreq_cap[0] : 0,
++               &native_cpufreq_cap ? native_cpufreq_cap[1] : 0, &native_cpufreq_cap ? native_cpufreq_cap[2] : 0);
+       at = put(out, at, cap, row, sizeof row);
+       if (&native_cpufreq_throttle) {
+         const volatile uint32_t *th = native_cpufreq_throttle;
+diff --git a/package/CpuFreqPolicy.h b/package/CpuFreqPolicy.h
+new file mode 100644
+index 0000000..f3609c1
+--- /dev/null
++++ b/package/CpuFreqPolicy.h
+@@ -0,0 +1,226 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* The SM8550 EPSS frequency allocation policy, as arithmetic and state that a host test can run. CpuFreqProbe.cpp supplies the
++ * registers, the busy shares and the thermal readings; everything here is a pure function of them: kHz frequencies, per-mille
++ * busy shares and millidegree temperatures. Every product is widened to 64 bits, so the largest one (a 3.8 GHz level times a
++ * 1000 per-mille share times a 140 % margin) stays far below 2^63.
++ *
++ * The three domains are not alike. d0 (A510/E, 3 CPUs) serves the GIC SPIs and needs little; d1 (A715+A710/M, 4 CPUs) is the
++ * sustained-heat bottleneck and the cluster the firmware's 1171 MHz LMh limit hits when all four cores load together; d2
++ * (Cortex-X3/P, 1 CPU) carries single-core latency. Each gets its own margin, hispeed jump, down-hold and floors. */
++#ifndef SHENG_CPU_FREQ_POLICY_H
++#define SHENG_CPU_FREQ_POLICY_H
++#include <stdint.h>
++
++namespace sheng_cpufreq_policy {
++
++constexpr int32_t kThermalNoneMc = (-2147483647 - 1);   /* ThermalProbe.h THERMAL_NONE */
++
++/* Per-domain allocation. `marginPct` scales current x busy (schedutil's 1.25x is 125); `hispeedPm` is the busy share that jumps
++ * straight to the non-turbo ceiling; `downHoldNs` is how long lower demand must persist before a downshift (a thermal cap or an
++ * LMh clamp bypasses it); `boostFloorPct` is the interactive floor as a percentage of the non-turbo ceiling (0 = the domain is
++ * not floored by touch at all, so the E cluster keeps following its own load); `quietFloorPct`/`quietHoldNs` are the post-load
++ * floor and how long it holds. */
++struct DomainAllocPolicy {
++    uint16_t marginPct;
++    uint16_t hispeedPm;
++    uint32_t downHoldNs;
++    uint16_t boostFloorPct;
++    uint16_t quietFloorPct;
++    uint32_t quietHoldNs;
++};
++/* The widening invariant below is a build-time proof that every product stays in 64 bits, and that the table keeps the
++ * four-byte-clean layout the packed boot-argument and log paths assume. */
++static_assert((uint64_t)3800000 * 1000 * 140 < (1ull << 63), "policy arithmetic stays in 64 bits");
++static_assert(sizeof(DomainAllocPolicy) == 16, "allocation policy layout");
++
++constexpr DomainAllocPolicy kAlloc[3] = {
++    /* d0 A510/E: 1.25x, 85 %, 64 ms; no touch floor (the E cores follow their own load) */
++    {125, 850, 64000000u, 0u, 0u, 0u},
++    /* d1 A715+A710/M: 1.30x (not 1.50x), 80 %, 48 ms; a touch floors it at 75 % so it can still rise to the top on demand;
++     * after the load it holds 40 % for 128 ms */
++    {130, 800, 48000000u, 75u, 40u, 128000000u},
++    /* d2 Cortex-X3/P: 1.40x, 75 %, 64 ms; a touch floors it at its full non-turbo level, after the load 50 % for 192 ms */
++    {140, 750, 64000000u, 100u, 50u, 192000000u},
++};
++
++/* d1 gives up part of its margin when three or more of its four CPUs are hot together at a high temperature: four cores at
++ * full tilt reach the firmware's 1171 MHz LMh limit at once and lose more than the narrower margin costs. */
++constexpr unsigned kMultiCoreCpus = 4;
++constexpr unsigned kMultiCoreActive = 3;
++constexpr uint32_t kActivePm = 600;
++constexpr int32_t kMultiCoreMc = 80000;
++constexpr uint16_t kMultiCoreMarginPct = 115;
++
++/* One window of a domain's CPUs: how many were at least 60 % busy, and their summed busy shares. */
++struct LoadWindow {
++    unsigned activeCpus = 0;
++    uint32_t sumBusyPm = 0;
++    void reset() {activeCpus = 0; sumBusyPm = 0;}
++    void add(uint32_t busyPm) {
++        sumBusyPm += busyPm;
++        if (busyPm >= kActivePm) ++activeCpus;
++    }
++};
++
++static inline uint16_t effectiveMarginPct(const DomainAllocPolicy &p, unsigned domainCpus, const LoadWindow &load, int32_t mc) {
++    if (domainCpus >= kMultiCoreCpus && load.activeCpus >= kMultiCoreActive && mc != kThermalNoneMc && mc >= kMultiCoreMc)
++        return kMultiCoreMarginPct;
++    return p.marginPct;
++}
++
++/* Asymmetric busy EWMA: a rising share is used at once, a falling one is damped 4:1, so one idle window does not drop the vote
++ * and one burst still raises it in the same window. Only the target uses it; the published busy_pm stays the raw busiest-CPU
++ * share. */
++struct BusyAverage {
++    uint32_t pm = 0;
++    void reset() {pm = 0;}
++    uint32_t update(uint32_t rawPm) {
++        if (rawPm >= pm) pm = rawPm;
++        else pm = (pm * 3u + rawPm) / 4u;
++        return pm;
++    }
++};
++
++/* Lowest level at or above `margin x busy x current`; the ceiling when no level covers it. `ceiling` is the highest non-turbo
++ * level. */
++static inline unsigned demandLevel(const uint32_t *khz, unsigned count, unsigned ceiling, uint32_t curKHz, uint32_t busyPm,
++                                   const DomainAllocPolicy &p, uint16_t marginPct) {
++    if (count < 2) return 0;
++    if (busyPm >= p.hispeedPm) return ceiling;
++    const uint64_t need = (uint64_t)curKHz * busyPm * marginPct / 100000ull;
++    unsigned at = 0;
++    while (at < ceiling && at + 1 < count && khz[at] < need) ++at;
++    return at;
++}
++
++static inline uint32_t percentKHz(uint32_t khz, uint32_t pct) {return (uint32_t)((uint64_t)khz * pct / 100ull);}
++
++/* Lowest level at or above floorKHz, never past `ceiling`. */
++static inline unsigned levelAtOrAbove(const uint32_t *khz, unsigned count, unsigned ceiling, unsigned at, uint32_t floorKHz) {
++    while (at < ceiling && at + 1 < count && khz[at] < floorKHz) ++at;
++    return at;
++}
++
++/* Highest level at or below limitKHz, never below minLevel. `at` must be a valid level. */
++static inline unsigned levelAtOrBelow(const uint32_t *khz, unsigned at, uint32_t limitKHz, unsigned minLevel) {
++    while (at > minLevel && khz[at] > limitKHz) --at;
++    return at;
++}
++
++/* The trip-point ceiling that existed before the 85 C pre-cap: 100 % below 90 C (75 % when any sensor reports over-temp),
++ * 75 % at 90 C falling linearly to 50 % at 95 C. Kept exact: the host test checks 89999/90000/90001/92500/95000 mC. */
++static inline uint32_t thermalRawPercent(int32_t mc, bool overAny) {
++    if (mc == kThermalNoneMc) return 100u;
++    if (mc >= 95000) return 50u;
++    if (mc >= 90000) return 75u - (uint32_t)(((uint64_t)(mc - 90000) * 25ull) / 5000ull);
++    return overAny ? 75u : 100u;
++}
++
++/* 85 to 90 C pre-cap, 95 % down to 85 %: the 90 C trip then steps 85 -> 75 % instead of a 25-point cliff. `preLatched` is the
++ * latch state before this reading: 85 C itself opens the band at 100 % (the 90 C trip points stay exact), and once the band is
++ * held, the 82..85 C hysteresis band keeps 95 % until the temperature falls below 82 C. */
++static inline uint32_t thermalPreCapPercent(int32_t mc, bool preLatched) {
++    if (mc <= 85000) return preLatched ? 95u : 100u;
++    if (mc >= 90000) return 85u;
++    return 95u - (uint32_t)(((uint64_t)(mc - 85000) * 10ull) / 5000ull);
++}
++
++/* Per-domain thermal cap with 3 C of release hysteresis and a fail-safe hold. `update` is fed one fresh reading; when a domain
++ * has no reading it returns false and keeps `pct`, so a stalled sampler cannot release a hot cluster. */
++struct ThermalCap {
++    uint32_t pct = 100u;
++    bool preLatched = false;   /* entered 85..90 C; released below 82 C */
++    bool hotLatched = false;   /* entered >= 90 C; released below 87 C */
++    bool urgent = false;       /* the clamp follows the temperature itself, not only the over-temp flag */
++    void reset() {pct = 100u; preLatched = hotLatched = urgent = false;}
++
++    bool update(int32_t mc, uint32_t rawPct) {
++        // A stale or missing reading is the fail-safe: keep the last cap (and its urgency) rather than release a hot cluster.
++        if (mc == kThermalNoneMc) return false;
++        const bool wasPreLatched = preLatched;
++        if (mc >= 90000) hotLatched = true;
++        else if (mc < 90000 - 3000) hotLatched = false;
++        if (mc >= 85000) preLatched = true;
++        else if (mc < 85000 - 3000) preLatched = false;
++        uint32_t cap;
++        if (hotLatched) cap = mc >= 90000 ? rawPct : 75u;
++        else if (preLatched) cap = thermalPreCapPercent(mc, wasPreLatched);
++        else cap = rawPct;
++        // The over-temp raw cap (75 %) and the 85..90 C pre-cap compose by taking the tighter one; the pre-cap must never relax
++        // an over-temp clamp into 97 %.
++        pct = rawPct < cap ? rawPct : cap;
++        urgent = pct < 100u;
++        return true;
++    }
++};
++
++/* LMh closed loop. The firmware limits the frequency and latches an interrupt; racing it costs unstable windows, so the vote
++ * follows the observed level. A clamp is taken when the interrupt is pending, or when the hardware ran under 80 % of the vote
++ * for three busy windows in a row; normal tracking releases it at once, otherwise it steps one level per 256 ms. */
++constexpr unsigned kLmhStreak = 3;
++constexpr uint32_t kLmhRecoverNs = 256000000u;
++
++struct LmhCap {
++    int level = -1;           /* highest allowed level index, -1 = no clamp */
++    unsigned streak = 0;
++    uint64_t stepAtNs = 0;
++
++    void reset() {level = -1; streak = 0; stepAtNs = 0;}
++
++    /* `pending`: LMh interrupt latched. `busLow`: busy >= 500 and the running frequency is under 80 % of the vote. `tracking`:
++     * the hardware runs at or above 80 % of the vote, or the cluster is idle. `observed`/`minLevel`/`ceiling`: levels of the
++     * running frequency, of the 50 % floor and of the non-turbo ceiling. Returns the highest level the vote may use, -1 for
++     * none. */
++    int update(bool pending, bool busLow, bool tracking, uint64_t nowNs, int observed, int minLevel, int ceiling) {
++        if (pending) {streak = 0; return take(observed, minLevel, ceiling, nowNs);}
++        streak = busLow ? streak + 1 : 0;
++        if ((int)streak >= (int)kLmhStreak) return take(observed, minLevel, ceiling, nowNs);
++        if (level < 0) return -1;
++        // A clamp recovers one level per kLmhRecoverNs and only while the hardware actually tracks the current vote. Releasing it
++        // as soon as one window looks fine would let the vote bounce to the full level (and be clamped again) every 8 ms; while
++        // the hardware still runs under the clamped vote, the level is held.
++        if (tracking && nowNs >= stepAtNs) {
++            level = level + 1 > ceiling ? ceiling : level + 1;
++            stepAtNs = nowNs + kLmhRecoverNs;
++            if (level >= ceiling) level = -1;
++        }
++        return level;
++    }
++
++private:
++    int take(int observed, int minLevel, int ceiling, uint64_t nowNs) {
++        if (observed < minLevel) observed = minLevel;
++        if (observed > ceiling) observed = ceiling;
++        level = observed;
++        stepAtNs = nowNs + kLmhRecoverNs;
++        return level;
++    }
++};
++
++/* Mode 4's L3: a domain's demand in per mille of its own non-turbo ceiling. */
++static inline uint32_t demandRatioPm(uint32_t khz, uint32_t ceilingKHz) {
++    if (!ceilingKHz) return 1000u;
++    const uint32_t ratio = (uint32_t)((uint64_t)khz * 1000ull / ceilingKHz);
++    return ratio > 1000u ? 1000u : ratio;
++}
++
++/* The dynamic L3 target: the highest domain demand on the L3 non-turbo band, raised to `framePct` while touch or frame
++ * activity holds the CPU domains up, to the full (turbo) level while several cores or the X3 are hot, and scaled by the
++ * tightest active thermal cap. */
++static inline uint32_t l3TargetKHz(uint32_t ratioPm, uint32_t nonTurboKHz, uint32_t fullKHz, bool interactive,
++                                   uint32_t framePct, bool cpuHot, uint32_t thermalPct) {
++    uint64_t target = (uint64_t)nonTurboKHz * (ratioPm > 1000u ? 1000u : ratioPm) / 1000ull;
++    if (interactive) {
++        const uint64_t floorKHz = percentKHz(nonTurboKHz, framePct > 100u ? 100u : framePct);
++        if (target < floorKHz) target = floorKHz;
++    }
++    if (cpuHot) target = fullKHz;
++    if (thermalPct < 100u) {
++        const uint64_t capKHz = percentKHz(nonTurboKHz, thermalPct);
++        if (target > capKHz) target = capKHz;
++    }
++    return (uint32_t)target;
++}
++
++} // namespace sheng_cpufreq_policy
++#endif /* SHENG_CPU_FREQ_POLICY_H */
+diff --git a/package/CpuFreqProbe.cpp b/package/CpuFreqProbe.cpp
+index 8cb23f0..6a0ed5c 100644
+--- a/package/CpuFreqProbe.cpp
++++ b/package/CpuFreqProbe.cpp
+@@ -3,8 +3,10 @@
+ //   1  read-only: report each domain's enable bit, current/requested level and its highest LUT entry
+ //   2  additionally request that highest non-turbo level in domain 0 (the boot CPU's cluster)
+ //   3  the same in every domain once it reads enabled, and the highest L3 level
+-//   4  mode 3's L3 vote, and a governor for the domains (below)
+-// Optional `cpufreq-cap=<MHz>`: mode 3 requests the highest non-turbo level at or below it (domains and L3).
++//   4  a governor for the domains and, with `cpufreq-l3-dyn=1`, for the L3 (below); the default is 0, the static vote
++// Optional `cpufreq-cap=<MHz>`: request the highest non-turbo level at or below it (domains and L3).
++// Optional `cpufreq-l3-dyn=<0|1>`: 1 maps the L3 vote to the domain demand in mode 4, 0 (the default) keeps mode 3's static
++// highest vote, so a default boot is comparable with HEAD and the dynamic L3 is its own A/B variable.
+ // Register layout is the qcom-cpufreq-hw "epss" data of the pinned mainline tree (reg_enable 0x0, reg_domain_state 0x20,
+ // reg_dcvs_ctrl 0xb0, reg_freq_lut 0x100 with 4-byte rows, reg_perf_state 0x320, per-core perf_state rows +4*i for the
+ // policy's other CPUs when dcvs_ctrl bit 0 is set); the three domain windows come from the cpufreq@17d91000 node of
+@@ -16,20 +18,42 @@
+ // probe maps the windows once and sheng_cpufreq_poll(), called every log round, votes each domain the first time it reads
+ // enabled and refreshes the row. Nothing here is validated on the device until a boot has shown it.
+ // Mode 4's governor runs every 16 ms: a CPU's busy share is 1 - its idle time over the window (sheng_cpu_idle_mach, a kernel helper
+-// over recount), a domain's the share of its busiest CPU. The domain gets the lowest LUT level at or above 1.25 x busy x its current
+-// frequency (schedutil's margin), the highest allowed level once a CPU is 90 % busy (a hispeed jump); it goes up at once and down only
+-// after 4 windows in a row that asked for less. Levels stay between `cpufreq-min=<MHz>` (default 0) and mode 3's highest
++// over recount), a domain's the share of its busiest CPU. The target follows CpuFreqPolicy.h: d0 1.25 x busy x current (85 % hispeed,
++// 64 ms down-hold), d1 1.30x (80 %, 48 ms), d2 1.40x (75 %, 64 ms); a hispeed share jumps straight to the non-turbo ceiling. The busy
++// share is smoothed with a rising-edge EWMA (a rise is used at once, a fall 4:1); only the target uses it: busy_pm, the throttle/ramp
++// counters and the record keep the raw busiest-CPU share. Levels stay between `cpufreq-min=<MHz>` (default 0) and mode 3's highest
+ // non-turbo level (or the cap). The XNU CPU numbers follow the DTS cpu order: cpus 0-2 are the A510 cores (domain 0, the E cluster),
+-// cpus 3-6 the A715/A710 cores (domain 1), cpu 7 the X3 (domain 2).
+-// Touch boost: when the touch report count moves, the P domains (1, 2) hold their highest allowed level until
+-// `cpufreq-boost-ms=<ms>` (default 1000, 0 = off) after the last report, so an app launch or a scroll starts at full speed
+-// instead of ramping by 1.25x per window. Outside a boost the P domains stop at the lowest level at or above half their highest
+-// one, and go lower only after 12 windows in a row under 10 % busy.
++// cpus 3-6 the A715/A710 cores (domain 1), cpu 7 the X3 (domain 2). A CPU that the optional sheng_cpu_is_online() hook reports
++// offline is left out of its domain's share; an idle counter that goes backwards (a hot-plug reset) counts as no busy time.
++// Touch boost: when the touch report count moves, d2 holds its full non-turbo level and d1 75 % of its ceiling until
++// `cpufreq-boost-ms=<ms>` (default 1000, 0 = off) after the last report: enough for a launch or a scroll to start fast, without
++// pinning four big cores at 2.8 GHz for a moving pointer. Either still rises to the full level when the load asks for it. Outside a
++// boost the P domains stop at their quiet floor (d1 40 % for 128 ms, d2 50 % for 192 ms) and go lower only after that.
+ // Frame floor: GPU submits (NativeAdreno's submit count) in 2 of the last 4 windows keep every domain at or above
+ // `cpufreq-frame-pct=<n>` (default 60) % of its highest level for `cpufreq-frame-ms=<ms>` (default 300, 0 = off), the E
+ // domain included: the render server also runs on the A510 cores (i566 profile: 23 % of backboardd's samples on cpus 0-2) and they
+ // sat at 307 MHz. i565 held the P domains at the top during frames and counted a domain's busy share as the sum of its CPUs: d1 then
+-// never left 2803 MHz (99 % busy), so both are gone; a touch still holds the P domains at the top.
++// never left 2803 MHz (99 % busy), so both are gone; a touch still holds the P domains near the top.
++// Multi-core: while three or more d1 CPUs are at least 60 % busy together at 80 C or more, d1 narrows its margin to 1.15x so four
++// cores do not all reach the firmware's 1171 MHz LMh limit at once.
++// Thermal: 85 to 90 C pre-caps linearly from 95 % at 86 C to 85 %, so the 90 C trip steps 85 -> 75 % instead of a 25-point cliff;
++// the 82..85 C band holds 95 % once it was entered and releases below 82 C. thermalCapPercent() supplies 75 % at 90 C down to
++// 50 % at 95 C and the over-temp flag's 75 %; the tighter of the two caps always wins, so an over-temp 75 % is never relaxed by
++// the pre-cap. A cap releases 3 C below the band that took it, and the last cap is kept while the thermal snapshot is stale or a
++// domain has no reading, so a stalled sampler cannot release a hot cluster. A cap or an LMh clamp that lowers the target bypasses
++// the down-hold and drops the vote in that window.
++// LMh: the thermal snapshot is read once per window (not twice per domain); a pending LMh interrupt clears REG_INTR_CLR bit 2 and
++// counts native_cpufreq_lmh whether or not `cpufreq-boost` is on. A pending interrupt, or three busy windows with the running
++// frequency under 80 % of the vote, clamps the domain near the observed level (never under 50 % of its ceiling); normal tracking
++// recovers one level per 256 ms, and while the hardware still runs under the clamped vote the level is held rather than released.
++// L3: in mode 4 with cpufreq-l3-dyn=1 the vote is the highest domain demand normalized to its ceiling, at least
++// `cpufreq-frame-pct` during touch/frame activity, the full level while three d1 cores or the X3 are hot, and limited by the active
++// thermal cap; it rises at once and falls after 128 ms, while a thermal cap that lowers the target drops it in the same window.
++// cpufreq-l3-dyn=0 (the default, and always in mode 3) votes the highest L3 level statically.
++// A domain that reads enable 0 drops its vote and its governor state and re-votes when it reads enable 1 again; a window over 1 s
++// (a suspend) resyncs the idle counters and re-validates every domain and the L3 instead of reporting a fabricated busy share.
++// MemBCM: a shared TCS 2 request normally completes within a few ms; after 500 ms without completion the governor clears the TCS,
++// releases the smmu lock and drops the incomplete vote, so Audio/Video cannot be blocked forever.
+ // Throttle count: in a window where a domain's busiest CPU was at least half busy, its domain state (the frequency the hardware
+ // runs, which also drops while the whole cluster idles) under 80 % of the vote counts as a throttled window, with the lowest seen.
+ // Ramp count: over the last 10 s, per domain, the windows whose busiest CPU was at least 90 % busy (such a cluster is rarely all
+@@ -44,6 +68,12 @@
+ #include <pexpert/pexpert.h>
+ #include <kern/thread.h>
+ #include <mach/mach_time.h>
++#include <string.h>
++#include "AppsSmmuLock.h"
++#include "CpuFreqPolicy.h"
++#include "CpuFreqSnapshot.h"
++#include "QcomRpmh.h"
++#include "ThermalProbe.h"
+ 
+ extern "C" {
+ char native_cpufreq_row[120];
+@@ -52,6 +82,10 @@ volatile uint32_t native_cpufreq_stage;
+ volatile uint32_t native_cpufreq_gov[9];
+ // Mode 4: touch boosts started since boot
+ volatile uint32_t native_cpufreq_boosts;
++// Mode 4: LMh interrupts seen and cleared per domain, with or without cpufreq-boost
++volatile uint32_t native_cpufreq_lmh[3];
++// Mode 4, per domain: the thermal cap in effect at the last 10 s publish (100 = uncapped)
++volatile uint32_t native_cpufreq_cap[3];
+ // Mode 4: frame floors started, 16 ms windows spent in one
+ volatile uint32_t native_cpufreq_frame[2];
+ // Mode 4, per domain: busy windows (busiest CPU >= 50 %), throttled ones among them, lowest domain state (MHz) in a throttled one
+@@ -68,7 +102,18 @@ volatile uint32_t native_cpufreq_count;
+ extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
+ extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
+ extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));
++extern volatile uint32_t native_thermal_info[9] __attribute__((weak_import));
++extern volatile uint32_t native_thermal_over[3] __attribute__((weak_import));
++extern volatile int32_t native_thermal_now[8] __attribute__((weak_import));
++extern volatile uint32_t native_thermal_lmh[3][8] __attribute__((weak_import));
++bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) __attribute__((weak_import));
+ uint64_t sheng_cpu_idle_mach(int cpu);
++// Optional: the platform's CPU online mask. A kernel that does not provide it leaves every CPU counted as online.
++#if defined(__clang__)
++int sheng_cpu_is_online(int cpu) __attribute__((weak_import));
++#else
++int sheng_cpu_is_online(int cpu) __attribute__((weak));
++#endif
+ }
+ static_assert(sizeof(native_cpufreq_rec) == 32, "cpufreq record");
+ enum {kCpuFreqRing = 32768};   // BootDiagExport.c CpuFreqRing
+@@ -78,11 +123,17 @@ constexpr uint64_t kDomainBase[3] = {0x17d91000, 0x17d92000, 0x17d93000};
+ constexpr unsigned kDomainCpus[3] = {3, 4, 1};
+ constexpr uint64_t kL3Base = 0x17d90000;
+ constexpr uint64_t kWindowSize = 0x1000;
+-constexpr uint32_t kRegEnable = 0x0, kRegDomainState = 0x20, kRegDcvsCtrl = 0xb0, kRegFreqLut = 0x100, kRegPerfState = 0x320;
++constexpr uint64_t kRscBase = 0x17a20000ULL, kRscSize = 0x10000ULL;
++constexpr uint32_t kRscTcsOffset = 0xd00u;
++constexpr unsigned kRscSharedTcs = 2u; // Shared with AudioProbe/VideoProbe via AppsSmmuLock
++constexpr uint64_t kCmdDbBase = 0x81c60000ULL, kCmdDbSize = 0x20000ULL;
++constexpr uint32_t kRegEnable = 0x0, kRegDomainState = 0x20, kRegDcvsCtrl = 0xb0, kRegFreqLut = 0x100, kRegIntrClr = 0x308, kRegPerfState = 0x320;
++constexpr uint32_t kIntrClrLmh = 1u << 2; // qcom-cpufreq-hw GT_IRQ_STATUS = BIT(2)
+ constexpr uint32_t kRegL3Vote = 0x90;
+ constexpr unsigned kLutEntries = 40;
+ constexpr uint32_t kXoKHz = 19200;        // bi_tcxo_div2
+ constexpr uint32_t kGpllHalfKHz = 300000; // GPLL0 600 MHz / CLK_HW_DIV 2
++constexpr unsigned kDomainFirstCpu[3] = {0, 3, 7};
+ 
+ struct Window {
+     IOMemoryMap *map;
+@@ -99,9 +150,19 @@ IOLock *gLock;
+ uint32_t rd32(uintptr_t base, uint32_t reg) {return *reinterpret_cast<volatile uint32_t *>(base + reg);}
+ void wr32(uintptr_t base, uint32_t reg, uint32_t value) {
+     *reinterpret_cast<volatile uint32_t *>(base + reg) = value;
++#if defined(__aarch64__)
+     __asm__ volatile("dsb sy" ::: "memory");
++#else
++    __atomic_thread_fence(__ATOMIC_SEQ_CST);
++#endif
+ }
+ uint32_t lutKHz(uint32_t row) {return (row >> 30) ? kXoKHz * (row & 0xff) : kGpllHalfKHz;}
++uint64_t machNowNs() {uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns;}
++bool cpuOnline(unsigned c) {
++    // A weak undefined function's address is null, so a kernel without the hook counts every CPU as online.
++    if (&sheng_cpu_is_online && sheng_cpu_is_online((int)c) == 0) return false;
++    return true;
++}
+ 
+ // Highest non-turbo LUT level (at or below the cap when one is set); the table ends at two equal frequencies.
+ int pickLevel(uintptr_t va, bool turboMatters, uint32_t *khzOut, unsigned *rowsOut) {
+@@ -180,20 +241,449 @@ struct Levels {
+     unsigned count;
+     uint8_t index[kLutEntries];   // LUT rows in ascending frequency, non-turbo, within the floor and the cap
+     uint32_t khz[kLutEntries];
++    bool hasBoost;
++    uint8_t boostIndex;
++    uint32_t boostKHz;
+ };
+ Levels gLevels[3];
++// Mode 4's L3: every LUT level (turbo included), ascending, within `cpufreq-cap`.
++Levels gL3Levels;
++uint32_t gL3NonTurboKHz;   // highest non-turbo L3 level
++uint32_t gL3FullKHz;       // highest L3 level, turbo when the table has one
++unsigned gL3Cur;           // level the dynamic L3 vote currently holds
++uint64_t gL3DownNs;        // how long a lower L3 target has persisted
++bool gL3DynEnabled = false;
+ uint32_t gFloorKHz;
++uint32_t gEFloorKHz = 768000;
+ unsigned gBoostMs, gFrameMs, gFramePct;
+ bool gHidBoost = true;
++bool gBoostEnabled;
++bool gMemBcmEnabled = true;
++int32_t gBoostMaxMc = 85000, gBoostResumeMc = 78000;
++bool gBoostThermalLatched[3];
++constexpr int32_t kThermalNone = (-2147483647 - 1);
++
++struct BcmInfo {
++    uint32_t address, unit;
++    uint16_t width;
++    uint8_t vcd;
++    bool found;
++};
++struct MemBcmState {
++    IOMemoryMap *rscMap;
++    uintptr_t rscVa;
++    QcomRscLayout layout;
++    BcmInfo mc0, sh0, acv;
++    bool ready;
++    bool inFlight;
++    uint64_t inFlightStartNs;
++    unsigned inFlightCmds;
++    uint32_t pendingTier, pendingMc0, pendingSh0, pendingAcv;
++    uint32_t tier, mc0Vote, sh0Vote, acvVote, sends;
++};
++MemBcmState gMemBcm;
++
++// Published independently of the diagnostic ring. Only the sampler touches EPSS; readers copy under gLock.
++struct DomainSnapshot {
++    uint32_t mapped, enabled, ready, stateKHz, voteKHz, voteValid;
++    uint32_t lutMinKHz, lutMaxKHz, minKHz, maxKHz, busyPm;
++    uint32_t boostKHz, boostActive;
++};
++struct L3Snapshot {
++    uint32_t mapped, enabled, voteValid, voteKHz, lutMinKHz, lutMaxKHz;
++};
++struct MemBcmSnapshot {
++    uint32_t enabled, ready, tier, mc0Vote, sh0Vote, acvVote, mc0Unit, sh0Unit, sends;
++};
++struct CpuSnapshot {
++    uint64_t sequence, sampleNs, intervalNs;
++    uint32_t mode, busyValid, flags, cpuBusyPm[kCpus];
++    DomainSnapshot domain[3];
++    L3Snapshot l3;
++    MemBcmSnapshot memBcm;
++};
++struct LutBounds {uint32_t minKHz, maxKHz; bool read;};
++LutBounds gLutBounds[3], gL3LutBounds;
++sheng_cpufreq_lut_snapshot gRawLutSnapshot;
++static_assert(sizeof(sheng_cpufreq_lut_domain) == 200 && sizeof(sheng_cpufreq_lut_snapshot) == 616, "CPU LUT snapshot ABI v2");
++CpuSnapshot gSnapshot;
++uint64_t gSnapshotSequence;
++IOLock *gSnapshotLock; // Release-published after the probe has initialized gLock and the first sample.
++
++void snapshotBegin(uint64_t t, uint64_t intervalNs, const uint32_t *cpuBusy, uint32_t flags) {
++    gSnapshot = {};
++    gSnapshot.sequence = ++gSnapshotSequence;
++    absolutetime_to_nanoseconds(t, &gSnapshot.sampleNs);
++    gSnapshot.intervalNs = intervalNs;
++    gSnapshot.mode = gMode;
++    gSnapshot.busyValid = cpuBusy != nullptr;
++    gSnapshot.flags = flags;
++    if (cpuBusy) for (unsigned c = 0; c < kCpus; ++c) gSnapshot.cpuBusyPm[c] = cpuBusy[c];
++}
++
++void captureRawLut(unsigned d) {
++    sheng_cpufreq_lut_domain &raw = gRawLutSnapshot.domain[d];
++    if (raw.flags & SHENG_CPUFREQ_LUT_FLAG_CAPTURED) return;
++    raw.first_cpu = kDomainFirstCpu[d];
++    raw.cpu_count = kDomainCpus[d];
++    raw.register_base = kDomainBase[d];
++    raw.sample_ns = 0;
++    absolutetime_to_nanoseconds(mach_absolute_time(), &raw.sample_ns);
++    raw.flags = SHENG_CPUFREQ_LUT_FLAG_CAPTURED | SHENG_CPUFREQ_LUT_FLAG_ENABLED;
++    raw.duplicate_frequency_index = SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX;
++    uint32_t previousKHz = 0;
++    for (unsigned i = 0; i < kLutEntries; ++i) {
++        const uint32_t row = rd32(gDomain[d].va, kRegFreqLut + i * 4);
++        const uint32_t khz = lutKHz(row);
++        raw.row[i] = row;
++        raw.row_count = i + 1;
++        if (i && khz == previousKHz &&
++            raw.duplicate_frequency_index == SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX) {
++            // Preserve the complete raw table. This is only a candidate end
++            // marker for comparison with the reference parser.
++            raw.duplicate_frequency_index = i;
++            raw.flags |= SHENG_CPUFREQ_LUT_FLAG_DUPLICATE_FREQUENCY;
++        }
++        previousKHz = khz;
++    }
++    raw.row_count = kLutEntries;
++}
++
++void snapshotDomain(unsigned d, bool enabled, bool ready, uint32_t busyPm) {
++    Window &w = gDomain[d];
++    DomainSnapshot &s = gSnapshot.domain[d];
++    s.mapped = w.va != 0;
++    s.enabled = enabled;
++    s.ready = enabled && ready;
++    LutBounds &bounds = gLutBounds[d];
++    if (enabled) captureRawLut(d);
++    if (enabled && !bounds.read) {
++        const sheng_cpufreq_lut_domain &raw = gRawLutSnapshot.domain[d];
++        const unsigned rows = raw.duplicate_frequency_index == SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX
++            ? raw.row_count : raw.duplicate_frequency_index;
++        for (unsigned i = 0; i < rows; ++i) {
++            const uint32_t row = raw.row[i], khz = lutKHz(row);
++            if (((row >> 16) & 7) == 1) continue;
++            if (!bounds.minKHz || khz < bounds.minKHz) bounds.minKHz = khz;
++            if (khz > bounds.maxKHz) bounds.maxKHz = khz;
++        }
++        bounds.read = true;
++    }
++    s.lutMinKHz = bounds.minKHz; s.lutMaxKHz = bounds.maxKHz;
++    if (gLevels[d].count) {
++        s.minKHz = gLevels[d].khz[0]; s.maxKHz = gLevels[d].khz[gLevels[d].count - 1];
++    }
++    s.boostKHz = gLevels[d].hasBoost ? gLevels[d].boostKHz : 0;
++    s.boostActive = enabled && gLevels[d].hasBoost && w.voted >= 0 && w.voted == gLevels[d].boostIndex;
++    s.busyPm = busyPm;
++    if (!enabled) return;
++    s.stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
++    s.voteValid = w.voted >= 0;
++    if (s.voteValid) s.voteKHz = w.votedKHz;
++}
++
++void snapshotL3() {
++    L3Snapshot &s = gSnapshot.l3;
++    s.mapped = gL3.va != 0;
++    if (!gL3.va) return;
++    const bool enabled = (rd32(gL3.va, kRegEnable) & 1) != 0;
++    s.enabled = enabled;
++    if (enabled && !gL3LutBounds.read) {
++        uint32_t prev = 0;
++        for (unsigned i = 0; i < kLutEntries; ++i) {
++            const uint32_t row = rd32(gL3.va, kRegFreqLut + i * 4), khz = lutKHz(row);
++            if (i > 0 && khz == prev) break;
++            prev = khz;
++            if (!gL3LutBounds.minKHz || khz < gL3LutBounds.minKHz) gL3LutBounds.minKHz = khz;
++            if (khz > gL3LutBounds.maxKHz) gL3LutBounds.maxKHz = khz;
++        }
++        gL3LutBounds.read = true;
++    }
++    s.lutMinKHz = gL3LutBounds.minKHz;
++    s.lutMaxKHz = gL3LutBounds.maxKHz;
++    if (enabled) {
++        s.voteValid = gL3.voted >= 0;
++        if (s.voteValid) s.voteKHz = gL3.votedKHz;
++    }
++}
++
++void snapshotMemBcm() {
++    MemBcmSnapshot &s = gSnapshot.memBcm;
++    s.enabled = gMemBcmEnabled ? 1u : 0u;
++    s.ready = gMemBcm.ready ? 1u : 0u;
++    s.tier = gMemBcm.tier;
++    s.mc0Vote = gMemBcm.mc0Vote;
++    s.sh0Vote = gMemBcm.sh0Vote;
++    s.acvVote = gMemBcm.acvVote;
++    s.mc0Unit = gMemBcm.mc0.unit;
++    s.sh0Unit = gMemBcm.sh0.unit;
++    s.sends = gMemBcm.sends;
++}
++
++uint32_t mmioLe32(uintptr_t base, size_t off) {
++    const uint32_t w = rd32(base, (uint32_t)(off & ~3u));
++    const unsigned shift = (unsigned)((off & 3u) * 8u);
++    if (!shift) return w;
++    return (w >> shift) | (rd32(base, (uint32_t)((off & ~3u) + 4u)) << (32u - shift));
++}
++
++uint16_t mmioLe16(uintptr_t base, size_t off) { return (uint16_t)(mmioLe32(base, off) & 0xffffu); }
++
++bool findCmdDbBcm(uintptr_t dbVa, size_t bytes, const char *name, BcmInfo &out) {
++    out = {};
++    if (!dbVa || bytes < 144 || mmioLe32(dbVa, 4) != QCOM_CMD_DB_MAGIC) return false;
++    uint8_t id[8] = {};
++    for (unsigned i = 0; i < 8 && name[i]; ++i) id[i] = (uint8_t)name[i];
++    const uint32_t idLo = (uint32_t)id[0] | ((uint32_t)id[1] << 8) | ((uint32_t)id[2] << 16) | ((uint32_t)id[3] << 24);
++    const uint32_t idHi = (uint32_t)id[4] | ((uint32_t)id[5] << 8) | ((uint32_t)id[6] << 16) | ((uint32_t)id[7] << 24);
++    for (unsigned s = 0; s < 8; ++s) {
++        const size_t slave = 8u + 16u * s;
++        if (!mmioLe16(dbVa, slave)) break;
++        const size_t heads = 144u + mmioLe16(dbVa, slave + 2);
++        const size_t data = 144u + mmioLe16(dbVa, slave + 4);
++        const size_t count = mmioLe16(dbVa, slave + 6);
++        if (heads > bytes || count * 24u > bytes - heads) return false;
++        for (size_t e = 0; e < count; ++e) {
++            const size_t entry = heads + 24u * e;
++            if (mmioLe32(dbVa, entry) != idLo || mmioLe32(dbVa, entry + 4) != idHi) continue;
++            const uint32_t addr = mmioLe32(dbVa, entry + 16);
++            const size_t auxLen = mmioLe16(dbVa, entry + 20);
++            const size_t auxAt = data + mmioLe16(dbVa, entry + 22);
++            if (!addr || auxLen < 8 || auxAt > bytes || auxLen > bytes - auxAt) return false;
++            out.address = addr;
++            out.unit = mmioLe32(dbVa, auxAt);
++            out.width = mmioLe16(dbVa, auxAt + 4);
++            out.vcd = (uint8_t)(mmioLe16(dbVa, auxAt + 6) & 0xffu);
++            out.found = true;
++            return true;
++        }
++    }
++    return false;
++}
++
++uint32_t computeBcmVote(uint64_t kBps, const BcmInfo &bcm) {
++    if (!kBps) return 0;
++    const uint64_t unit = bcm.unit ? bcm.unit : 1000u;
++    // cmd-db unit is either B/s (e.g. 1,000,000 -> scale kBps by 1000) or kB/s (e.g. 1,000).
++    const uint64_t num = unit >= 100000u ? kBps * 1000ull : kBps;
++    uint64_t v = (num + unit - 1u) / unit;
++    if (v < 1u) v = 1u;
++    if (v > 0x3fffu) v = 0x3fffu;
++    return (uint32_t)v;
++}
++
++uint32_t encodeBcmCmd(uint32_t voteX, uint32_t voteY, bool commit = true) {
++    const uint32_t cbit = commit ? (1u << 30) : 0u;
++    const uint32_t valid = (voteX || voteY) ? (1u << 29) : 0u;
++    return cbit | valid | ((voteX & 0x3fffu) << 14) | (voteY & 0x3fffu);
++}
++
++void initMemBcm() {
++    if (!gMemBcmEnabled || gMemBcm.ready) return;
++    IODeviceMemory *dbMem = IODeviceMemory::withRange(kCmdDbBase, kCmdDbSize);
++    IOMemoryMap *dbMap = dbMem ? dbMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++    if (dbMem) dbMem->release();
++    if (!dbMap) return;
++    const uintptr_t dbVa = static_cast<uintptr_t>(dbMap->getVirtualAddress());
++    const bool okMc0 = findCmdDbBcm(dbVa, kCmdDbSize, "MC0", gMemBcm.mc0);
++    const bool okSh0 = findCmdDbBcm(dbVa, kCmdDbSize, "SH0", gMemBcm.sh0);
++    (void)findCmdDbBcm(dbVa, kCmdDbSize, "ACV", gMemBcm.acv);
++    dbMap->release();
++    if (!okMc0 && !okSh0) return;
++    IODeviceMemory *rscMem = IODeviceMemory::withRange(kRscBase, kRscSize);
++    gMemBcm.rscMap = rscMem ? rscMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++    if (rscMem) rscMem->release();
++    if (!gMemBcm.rscMap) return;
++    gMemBcm.rscVa = static_cast<uintptr_t>(gMemBcm.rscMap->getVirtualAddress());
++    gMemBcm.layout = qcom_rsc_layout(rd32(gMemBcm.rscVa, 0));
++    gMemBcm.ready = true;
++}
++
++// Shared TCS 2 does not enable RSC_DRV_IRQ_ENABLE bit 2 (AdspProbe's SPI 5 handler only services TCS 1;
++// enabling bit 2 would trigger an unhandled level-IRQ storm on CPU 0). Confirm completion via either
++// irq_status (if enabled) or the per-TCS hardware status (CONTROLLER_IDLE bit 0) plus CMD_STATUS_COMPL
++// (BIT(16) at cmd_data + 4, matching Linux drivers/soc/qcom/rpmh-rsc.c) for every enabled command slot.
++bool memBcmTcsComplete(unsigned cmdCount) {
++    const uint32_t tcsBit = 1u << kRscSharedTcs;
++    if (rd32(gMemBcm.rscVa, kRscTcsOffset + gMemBcm.layout.irq_status) & tcsBit) return true;
++    const uint32_t base = gMemBcm.layout.tcs_stride * kRscSharedTcs;
++    if (!(rd32(gMemBcm.rscVa, kRscTcsOffset + base + gMemBcm.layout.status) & 1u)) return false;
++    const uint32_t cmdStatusOff = gMemBcm.layout.cmd_data + 4u;
++    for (unsigned c = 0; c < cmdCount; ++c) {
++        const uint32_t cmdBase = base + gMemBcm.layout.cmd_stride * c;
++        if (!(rd32(gMemBcm.rscVa, kRscTcsOffset + cmdBase + cmdStatusOff) & (1u << 16))) return false;
++    }
++    return cmdCount > 0;
++}
++
++void reclaimMemBcmInFlight() {
++    if (!gMemBcm.ready || !gMemBcm.rscVa || !gMemBcm.inFlight) return;
++    // The governor retains the lock until completion; never reacquire here.
++    const bool done = memBcmTcsComplete(gMemBcm.inFlightCmds);
++    const uint64_t nowNs = machNowNs();
++    const uint64_t ageNs = nowNs >= gMemBcm.inFlightStartNs ? nowNs - gMemBcm.inFlightStartNs : 0;
++    // applyMemBcmTier() gives the hardware 10 ms; a request still incomplete after 500 ms is dropped instead of holding the shared
++    // TCS 2 and the smmu lock forever, which would block Audio/Video behind it.
++    if (!done && ageNs <= 500000000ull) return;
++    QcomRpmhWrite writes[16];
++    const unsigned m = qcom_rpmh_finish(&gMemBcm.layout, kRscSharedTcs, writes, 16);
++    for (unsigned i = 0; i < m; ++i) wr32(gMemBcm.rscVa, kRscTcsOffset + writes[i].offset, writes[i].value);
++    if (done) {
++        // Only a completed request publishes its vote; a forced cleanup leaves the last known tier in place.
++        gMemBcm.tier = gMemBcm.pendingTier;
++        gMemBcm.mc0Vote = gMemBcm.pendingMc0;
++        gMemBcm.sh0Vote = gMemBcm.pendingSh0;
++        gMemBcm.acvVote = gMemBcm.pendingAcv;
++        ++gMemBcm.sends;
++    }
++    gMemBcm.inFlight = false;
++    gMemBcm.inFlightCmds = 0;
++    sm8550_apps_smmu_unlock();
++}
++
++bool applyMemBcmTier(uint32_t tier) {
++    if (!gMemBcm.ready || !gMemBcm.rscVa || tier > 2) return false;
++    if (!sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) return false;
++    reclaimMemBcmInFlight();
++    if (gMemBcm.inFlight) return false;
++    // SM8550 4-channel LPDDR5X-8400 aggregate peak (~67.2 GB/s); with real cmd-db unit=4,200,000 B/s,
++    // 68,800,000 kB/s maps to 0x3fff (16383, max DDR/LLCC OPP) and 34,400,000 kB/s to ~8191 (mid).
++    static constexpr uint64_t kTierKBps[3] = {0ull, 34400000ull, 68800000ull};
++    // SM8550 ACV policy (ShengGmuVotesSource.h / a6xx_catalog 0x43050a01): fixed=1, perfmode=BIT(3)=8u, perfmode_kbps=16500000.
++    static constexpr uint32_t kSm8550AcvPerfmode = 8u;
++    static constexpr uint64_t kSm8550AcvPerfmodeKBps = 16500000ull;
++    const uint64_t kBps = tier < 3 ? kTierKBps[tier] : kTierKBps[2];
++    uint32_t addrs[3] = {}, vals[3] = {}, voteX[3] = {}, voteY[3] = {};
++    uint8_t vcds[3] = {};
++    bool fixed[3] = {};
++    unsigned count = 0;
++    uint32_t mc0Vote = 0, sh0Vote = 0, acvVote = 0;
++    if (gMemBcm.sh0.found) {
++        sh0Vote = computeBcmVote(kBps, gMemBcm.sh0);
++        addrs[count] = gMemBcm.sh0.address;
++        vcds[count] = gMemBcm.sh0.vcd;
++        voteX[count] = sh0Vote;
++        voteY[count] = sh0Vote;
++        ++count;
++    }
++    if (gMemBcm.mc0.found) {
++        mc0Vote = computeBcmVote(kBps, gMemBcm.mc0);
++        addrs[count] = gMemBcm.mc0.address;
++        vcds[count] = gMemBcm.mc0.vcd;
++        voteX[count] = mc0Vote;
++        voteY[count] = mc0Vote;
++        ++count;
++    }
++    if (gMemBcm.acv.found) {
++        acvVote = kBps >= kSm8550AcvPerfmodeKBps ? kSm8550AcvPerfmode : 0u;
++        addrs[count] = gMemBcm.acv.address;
++        vcds[count] = gMemBcm.acv.vcd;
++        voteY[count] = acvVote;
++        fixed[count] = true;
++        ++count;
++    }
++    if (!count) return false;
++    for (unsigned j = 0; j < count; ++j) {
++        const bool commit = (j + 1u == count) || (vcds[j] != vcds[j + 1u]);
++        if (fixed[j]) {
++            vals[j] = (commit ? (1u << 30) : 0u) | (voteY[j] ? ((1u << 29) | (voteY[j] & 0x3fffu)) : 0u);
++        } else {
++            vals[j] = encodeBcmCmd(voteX[j], voteY[j], commit);
++        }
++    }
++    AppsSmmuLock tcsOwner;
++    if (!tcsOwner.ready()) return false;
++    QcomRpmhWrite writes[16];
++    const unsigned n = qcom_rpmh_active_request(&gMemBcm.layout, kRscSharedTcs, addrs, vals, count, writes, 16);
++    if (!n) return false;
++    for (unsigned i = 0; i < n; ++i) wr32(gMemBcm.rscVa, kRscTcsOffset + writes[i].offset, writes[i].value);
++    gMemBcm.inFlight = true;
++    gMemBcm.inFlightStartNs = machNowNs();
++    gMemBcm.inFlightCmds = count;
++    gMemBcm.pendingTier = tier;
++    gMemBcm.pendingMc0 = mc0Vote;
++    gMemBcm.pendingSh0 = sh0Vote;
++    gMemBcm.pendingAcv = acvVote;
++    // This governor thread keeps ownership even when hardware completion is delayed.
++    tcsOwner.transfer();
++    bool done = memBcmTcsComplete(count);
++    for (unsigned tries = 0; !done && tries < 10; ++tries) {
++        IOSleep(1);
++        done = memBcmTcsComplete(count);
++    }
++    if (!done) return false;
++    reclaimMemBcmInFlight();
++    return true;
++}
++
++uint8_t levelIndex(const Levels &l, unsigned at) {return at < l.count ? l.index[at] : l.boostIndex;}
++uint32_t levelKHz(const Levels &l, unsigned at) {return at < l.count ? l.khz[at] : l.boostKHz;}
++
++// One thermal sample per governor window, shared by boost admission, the thermal caps and the LMh loop.
++struct ThermalWindow {
++    bool sampler;    // sheng_thermal_boost_snapshot is linked
++    bool ok;         // it returned a snapshot
++    bool fresh;      // recent enough for boost admission
++    bool capFresh;   // recent enough for the thermal caps and the LMh loop
++    int32_t mc[3];
++    bool overAny;
++    uint32_t lmh[3];
++};
++
++bool boostAdmitted(unsigned d, const ThermalWindow &tw, uint32_t stateKHz, uint32_t votedKHz) {
++    if (!tw.sampler) return false;
++    if (!tw.ok || !tw.fresh) {
++        gBoostThermalLatched[d] = true;
++        return false;
++    }
++    const int32_t mc = tw.mc[d];
++    if (mc == kThermalNone) return false;
++    if (tw.overAny) {
++        gBoostThermalLatched[d] = true;
++        return false;
++    }
++    // Require LMh status to be explicitly clear (0); reject both pending (1) and unmapped/unknown (2).
++    if (tw.lmh[d] != 0) {
++        gBoostThermalLatched[d] = true;
++        return false;
++    }
++    if (stateKHz && votedKHz && stateKHz * 5 < votedKHz * 4) {
++        gBoostThermalLatched[d] = true;
++        return false;
++    }
++    if (mc >= gBoostMaxMc) {
++        gBoostThermalLatched[d] = true;
++        return false;
++    }
++    if (gBoostThermalLatched[d]) {
++        if (mc > gBoostResumeMc) return false;
++        gBoostThermalLatched[d] = false;
++    }
++    return true;
++}
++
++// The 90 C trip points, exact: the host test checks 89999/90000/90001/92500/95000 mC. The 85 C pre-cap and the release
++// hysteresis live in CpuFreqPolicy.h's ThermalCap, which wraps this function.
++uint32_t thermalCapPercent(int32_t mc, bool overAny) {
++    return sheng_cpufreq_policy::thermalRawPercent(mc, overAny);
++}
+ 
+ void buildLevels(unsigned d) {
+     Levels &l = gLevels[d];
+     l.count = 0;
++    l.hasBoost = false;
++    l.boostIndex = 0;
++    l.boostKHz = 0;
+     uint32_t prev = 0;
++    unsigned rows = 0;
++    uint32_t lastRow = 0, lastKHz = 0;
+     for (unsigned i = 0; i < kLutEntries; ++i) {
+         const uint32_t row = rd32(gDomain[d].va, kRegFreqLut + i * 4), khz = lutKHz(row);
+         if (i > 0 && khz == prev) break;
+         prev = khz;
++        rows = i + 1;
++        lastRow = row;
++        lastKHz = khz;
+         if (((row >> 16) & 7) == 1 || (gCapKHz && khz > gCapKHz)) continue;
+         unsigned at = l.count;
+         while (at > 0 && l.khz[at - 1] > khz) {l.khz[at] = l.khz[at - 1]; l.index[at] = l.index[at - 1]; --at;}
+@@ -204,23 +694,126 @@ void buildLevels(unsigned d) {
+     while (first + 1 < l.count && l.khz[first] < gFloorKHz) ++first;
+     for (unsigned i = first; i < l.count; ++i) {l.khz[i - first] = l.khz[i]; l.index[i - first] = l.index[i];}
+     l.count -= first;
++    if (rows > 0 && l.count > 0 && ((lastRow >> 16) & 7) == 1 &&
++        (!gCapKHz || lastKHz <= gCapKHz) && lastKHz > l.khz[l.count - 1]) {
++        l.hasBoost = true;
++        l.boostIndex = (uint8_t)(rows - 1);
++        l.boostKHz = lastKHz;
++    }
+ }
+ 
+ void setLevel(unsigned d, unsigned at) {
+     Window &w = gDomain[d];
+-    const uint32_t level = gLevels[d].index[at];
++    const uint32_t level = levelIndex(gLevels[d], at);
+     wr32(w.va, kRegPerfState, level);
+     if (rd32(w.va, kRegDcvsCtrl) & 1)
+         for (unsigned c = 1; c < kDomainCpus[d]; ++c) wr32(w.va, kRegPerfState + c * 4, level);
+     w.voted = (int)level;
+-    w.votedKHz = gLevels[d].khz[at];
++    w.votedKHz = levelKHz(gLevels[d], at);
++}
++
++// Mode 4's L3 level list: every LUT level within the cap, turbo included, ascending.
++void buildL3Levels() {
++    Levels &l = gL3Levels;
++    l.count = 0;
++    l.hasBoost = false;
++    l.boostIndex = 0;
++    l.boostKHz = 0;
++    gL3NonTurboKHz = gL3FullKHz = 0;
++    uint32_t prev = 0;
++    for (unsigned i = 0; i < kLutEntries; ++i) {
++        const uint32_t row = rd32(gL3.va, kRegFreqLut + i * 4), khz = lutKHz(row);
++        if (i > 0 && khz == prev) break;
++        prev = khz;
++        if (gCapKHz && khz > gCapKHz) continue;
++        unsigned at = l.count;
++        while (at > 0 && l.khz[at - 1] > khz) {l.khz[at] = l.khz[at - 1]; l.index[at] = l.index[at - 1]; --at;}
++        l.khz[at] = khz; l.index[at] = (uint8_t)i; ++l.count;
++    }
++    for (unsigned i = 0; i < l.count; ++i) {
++        if (((rd32(gL3.va, kRegFreqLut + l.index[i] * 4) >> 16) & 7) == 1) continue;
++        if (l.khz[i] > gL3NonTurboKHz) gL3NonTurboKHz = l.khz[i];
++    }
++    if (l.count) gL3FullKHz = l.khz[l.count - 1];
++    if (!gL3NonTurboKHz) gL3NonTurboKHz = gL3FullKHz;
++}
++
++void setL3Level(unsigned at) {
++    const uint32_t level = levelIndex(gL3Levels, at);
++    wr32(gL3.va, kRegL3Vote, level);
++    gL3.voted = (int)level;
++    gL3.votedKHz = levelKHz(gL3Levels, at);
++}
++
++unsigned l3LevelAtKHz(uint32_t khz) {
++    unsigned at = 0;
++    while (at + 1 < gL3Levels.count && gL3Levels.khz[at] < khz) ++at;
++    return at;
++}
++
++// Mode 3 and cpufreq-l3-dyn=0 keep the static highest vote; mode 4 follows the demand, at least the frame floor during touch
++// or frame activity, the full level while several cores are hot, and the tightest active thermal cap. It rises at once and
++// falls after 128 ms.
++void governL3(uint64_t windowNs, uint32_t ratioPm, bool interactive, bool cpuHot, uint32_t thermalPct) {
++    if (!gL3.va || gMode < 3) return;
++    if (!(rd32(gL3.va, kRegEnable) & 1)) {
++        if (gL3.voted >= 0) {gL3.voted = -1; gL3.votedKHz = 0;}
++        gL3Levels.count = 0;
++        gL3Cur = 0;
++        gL3DownNs = 0;
++        return;
++    }
++    if (gMode < 4 || !gL3DynEnabled) {
++        if (gL3.voted < 0) voteL3();
++        return;
++    }
++    const bool unvoted = gL3.voted < 0;
++    if (!gL3Levels.count) {
++        buildL3Levels();
++        gL3DownNs = 0;
++        if (!gL3Levels.count) {if (gL3.voted < 0) voteL3(); return;}
++        // Start from the level the static vote holds, so the first reduction still waits for the 128 ms hold.
++        gL3Cur = l3LevelAtKHz(unvoted ? gL3FullKHz : gL3.votedKHz);
++    }
++    const uint32_t demandKHz = sheng_cpufreq_policy::l3TargetKHz(ratioPm, gL3NonTurboKHz, gL3FullKHz, interactive, gFramePct,
++                                                                 cpuHot, 100u);
++    const uint32_t targetKHz = sheng_cpufreq_policy::l3TargetKHz(ratioPm, gL3NonTurboKHz, gL3FullKHz, interactive, gFramePct,
++                                                                 cpuHot, thermalPct);
++    // The demand target can land between LUT levels; the cap is exact, so clamp to the level at or below it as well.
++    unsigned at = l3LevelAtKHz(targetKHz);
++    if (thermalPct < 100u) {
++        const uint32_t capKHz = sheng_cpufreq_policy::percentKHz(gL3NonTurboKHz, thermalPct);
++        if (gL3Levels.khz[at] > capKHz) at = sheng_cpufreq_policy::levelAtOrBelow(gL3Levels.khz, at, capKHz, 0);
++    }
++    // A thermal cap that lowered the target follows the temperature in this same window; the 128 ms hold only damps a
++    // demand-driven reduction, exactly like a domain's capForced.
++    const bool thermalForced = at < l3LevelAtKHz(demandKHz);
++    if (unvoted || at > gL3Cur) {
++        gL3Cur = at;
++        gL3DownNs = 0;
++        setL3Level(at);
++    } else if (at < gL3Cur) {
++        gL3DownNs += windowNs;
++        if (thermalForced || gL3DownNs >= 128000000ull) {gL3Cur = at; gL3DownNs = 0; setL3Level(at);}
++    } else {
++        gL3DownNs = 0;
++    }
+ }
+ 
+ void governorThread(void *, wait_result_t) {
+     uint64_t lastIdle[kCpus] = {}, lastT = mach_absolute_time();
+-    for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = sheng_cpu_idle_mach((int)c);
+-    unsigned cur[3] = {}, down[3] = {}, quiet[3] = {};
++    bool wasOnline[kCpus] = {};
++    for (unsigned c = 0; c < kCpus; ++c) {
++        wasOnline[c] = cpuOnline(c);
++        lastIdle[c] = wasOnline[c] ? sheng_cpu_idle_mach((int)c) : 0;
++    }
++    unsigned cur[3] = {};
++    uint64_t downNs[3] = {}, quietNs[3] = {};
+     bool ready[3] = {};
++    sheng_cpufreq_policy::BusyAverage ewma[3];
++    sheng_cpufreq_policy::LoadWindow load[3];
++    sheng_cpufreq_policy::ThermalCap thermal[3];
++    sheng_cpufreq_policy::LmhCap lmh[3];
+     uint64_t boostAbs = 0, boostEnd = 0;
+     nanoseconds_to_absolutetime((uint64_t)gBoostMs * 1000000, &boostAbs);
+     // Touch reports (native_hid_input_events[6]), plus when cpufreq-hid-boost=1 (default): hardware/home button HID
+@@ -234,19 +827,58 @@ void governorThread(void *, wait_result_t) {
+         }
+         return count;
+     };
++    // Track legacy Method 5 + NativeMetal Method 19 (SubmitManifest).
++    auto gpuSubmitCount = [&]() -> uint32_t {
++        if (!&native_adreno_method_stats) return 0;
++        return native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0];
++    };
+     uint32_t hidCount = hidActivity();
+     uint64_t frameAbs = 0, frameEnd = 0;
+     nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
+-    uint32_t submits = &native_adreno_method_stats ? native_adreno_method_stats[5][0] : 0, recent = 0;
++    uint32_t submits = gpuSubmitCount();
++    uint64_t lastSubmitNs = 0;
++    bool haveSubmit = false;
+     uint64_t winNs = 0, khzNs[3] = {}, busyNs[3] = {};
+     uint32_t changes[3] = {};
+     uint32_t full[3] = {}, late[3] = {};
+     uint64_t fullVote[3] = {}, fullState[3] = {};   // sums of MHz over the windows counted in full
++    uint32_t memTier = 0;
++    uint64_t memDownNs = 0;
++    bool fastPoll = false;
+     for (;;) {
+-        IOSleep(16);
++        IOSleep(fastPoll ? 8 : 16);
+         const uint64_t t = mach_absolute_time(), dt = t - lastT;
+         lastT = t;
+         if (!dt) continue;
++        uint64_t ns = 0;
++        absolutetime_to_nanoseconds(dt, &ns);
++        if (ns > 1000000000ull) {
++            // A suspend or a stalled window: the idle counters restarted, so no busy share can be derived from the span. Resync
++            // and let the next window re-validate and re-vote every domain and the L3 from scratch.
++            for (unsigned c = 0; c < kCpus; ++c) {
++                wasOnline[c] = cpuOnline(c);
++                lastIdle[c] = wasOnline[c] ? sheng_cpu_idle_mach((int)c) : 0;
++            }
++            for (unsigned d = 0; d < 3; ++d) {
++                ready[d] = false;
++                cur[d] = 0;
++                downNs[d] = quietNs[d] = 0;
++                ewma[d].reset();
++                load[d].reset();
++                lmh[d].reset();
++            }
++            // The votes are shared with sheng_cpufreq_poll() and the snapshot readers, so the reset is taken under gLock.
++            IOLockLock(gLock);
++            for (unsigned d = 0; d < 3; ++d) gDomain[d].voted = -1;
++            gL3.voted = -1;
++            gL3Levels.count = 0;
++            gL3Cur = 0;
++            gL3DownNs = 0;
++            IOLockUnlock(gLock);
++            winNs = 0;
++            for (unsigned d = 0; d < 3; ++d) khzNs[d] = busyNs[d] = 0;
++            continue;
++        }
+         const uint32_t nowHid = hidActivity();
+         if (boostAbs && nowHid != hidCount) {
+             hidCount = nowHid;
+@@ -254,87 +886,238 @@ void governorThread(void *, wait_result_t) {
+             boostEnd = t + boostAbs;
+         }
+         if (frameAbs && &native_adreno_method_stats) {
+-            const uint32_t now = native_adreno_method_stats[5][0];
+-            recent = ((recent << 1) | (now != submits)) & 15;
+-            submits = now;
+-            if (__builtin_popcount(recent) >= 2) {
+-                if (t >= frameEnd) native_cpufreq_frame[0] = native_cpufreq_frame[0] + 1;
+-                frameEnd = t + frameAbs;
++            const uint32_t now = gpuSubmitCount();
++            if (now != submits) {
++                uint64_t nowNs = 0;
++                absolutetime_to_nanoseconds(t, &nowNs);
++                submits = now;
++                if (haveSubmit && nowNs >= lastSubmitNs && (nowNs - lastSubmitNs) <= 64000000ull) {
++                    if (t >= frameEnd) native_cpufreq_frame[0] = native_cpufreq_frame[0] + 1;
++                    frameEnd = t + frameAbs;
++                }
++                lastSubmitNs = nowNs;
++                haveSubmit = true;
+             }
+         }
+         const bool framing = t < frameEnd;
+         if (framing) native_cpufreq_frame[1] = native_cpufreq_frame[1] + 1;
+         const bool boost = t < boostEnd;
+         uint64_t busy[3] = {};   // per mille of the busiest CPU
++        uint32_t cpuBusy[kCpus] = {};
++        for (unsigned d = 0; d < 3; ++d) load[d].reset();
+         for (unsigned c = 0; c < kCpus; ++c) {
+-            const uint64_t idle = sheng_cpu_idle_mach((int)c), di = idle - lastIdle[c];
++            const unsigned d = (unsigned)kCpuDomain[c];
++            if (!cpuOnline(c)) {
++                wasOnline[c] = false;
++                lastIdle[c] = 0;
++                continue;
++            }
++            const uint64_t idle = sheng_cpu_idle_mach((int)c);
++            if (!wasOnline[c]) {
++                // First window after a hot-plug: there is no previous reading to subtract.
++                wasOnline[c] = true;
++                lastIdle[c] = idle;
++                continue;
++            }
++            // A counter that went backwards (a hot-plug reset) carries no usable interval, not a huge one: leave the core at 0 %
++            // busy for this window instead of turning a missing delta into 100 % busy.
++            if (idle < lastIdle[c]) {
++                lastIdle[c] = idle;
++                continue;
++            }
++            const uint64_t di = idle - lastIdle[c];
+             lastIdle[c] = idle;
+             const uint64_t b = di >= dt ? 0 : (dt - di) * 1000 / dt;
+-            const int d = kCpuDomain[c];
++            cpuBusy[c] = (uint32_t)b;
+             if (b > busy[d]) busy[d] = b;
++            load[d].add((uint32_t)b);
+         }
+-        uint64_t ns = 0;
+-        absolutetime_to_nanoseconds(dt, &ns);
+         winNs += ns;
++        uint64_t tNs = 0;
++        absolutetime_to_nanoseconds(t, &tNs);
+         native_cpufreq_rec rec = {};
+         rec.abs = t;
+         rec.flags = (boost ? 1 : 0) | (framing ? 2 : 0);
+         IOLockLock(gLock);
++        snapshotBegin(t, ns, cpuBusy, rec.flags);
++        // One thermal snapshot per window: boost admission, the thermal caps and the LMh loop read the same sample.
++        ThermalWindow tw = {};
++        tw.sampler = &sheng_thermal_boost_snapshot != nullptr;
++        ShengThermalBoostSnapshot tsnap = {};
++        tw.ok = tw.sampler && sheng_thermal_boost_snapshot(&tsnap);
++        if (tw.ok) {
++            const bool valid = tsnap.sample_count && tsnap.sample_ns && tNs >= tsnap.sample_ns;
++            const uint64_t ageNs = valid ? tNs - tsnap.sample_ns : 0;
++            const uint64_t periodNs = (uint64_t)tsnap.period_ms * 1000000ull;
++            const uint64_t boostMaxAgeNs = periodNs * 3ull > 1000000000ull ? periodNs * 3ull : 1000000000ull;
++            tw.fresh = valid && ageNs <= boostMaxAgeNs;
++            tw.capFresh = valid && ageNs <= 2000000000ull;
++            for (unsigned d = 0; d < 3; ++d) {
++                tw.mc[d] = tsnap.cpu_mc[d];
++                tw.lmh[d] = tsnap.lmh_pending[d];
++            }
++            tw.overAny = tsnap.over_any != 0;
++        } else {
++            for (unsigned d = 0; d < 3; ++d) tw.mc[d] = kThermalNone;
++        }
++        // LMh is a hardware limiter: clear its latch whether or not cpufreq-boost is on, and count the event.
++        if (tw.capFresh) {
++            for (unsigned d = 0; d < 3; ++d)
++                if (tw.lmh[d] == 1 && gDomain[d].va) {
++                    wr32(gDomain[d].va, kRegIntrClr, kIntrClrLmh);
++                    native_cpufreq_lmh[d] = native_cpufreq_lmh[d] + 1;
++                }
++        }
++        uint32_t ratioPm = 0, capPct = 100u;
++        bool anyActive = false;
+         for (unsigned d = 0; d < 3; ++d) {
+             Window &w = gDomain[d];
+-            if (!w.va || !(rd32(w.va, kRegEnable) & 1)) continue;
++            const bool enabled = w.va && (rd32(w.va, kRegEnable) & 1);
++            if (!enabled) {
++                if (ready[d] || w.voted >= 0) {
++                    // A cluster that reads enable 0 lost its state; rebuild and re-vote cleanly on the next enable 1.
++                    ready[d] = false;
++                    w.voted = -1;
++                    cur[d] = 0;
++                    downNs[d] = quietNs[d] = 0;
++                    ewma[d].reset();
++                    lmh[d].reset();
++                }
++                snapshotDomain(d, false, false, (uint32_t)busy[d]);
++                continue;
++            }
+             Levels &l = gLevels[d];
+             if (!ready[d]) {
+                 buildLevels(d);
+-                if (!l.count) continue;
++                if (!l.count) {snapshotDomain(d, true, false, (uint32_t)busy[d]); continue;}
+                 w.preKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
+                 cur[d] = l.count - 1;
+                 setLevel(d, cur[d]);
+                 ready[d] = true;
+             }
+-            unsigned want = l.count - 1;
+-            if (busy[d] < 900) {
+-                const uint64_t need = l.khz[cur[d]] * busy[d] * 125 / 100000;
+-                want = 0;
+-                while (want + 1 < l.count && l.khz[want] < need) ++want;
+-            }
+-            if (busy[d] >= 500 && cur[d] < l.count) {
+-                const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
++            const unsigned nonTurboMax = l.count - 1;
++            const uint32_t curKHz = levelKHz(l, cur[d]);
++            const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
++            const uint32_t busyPm = (uint32_t)busy[d];
++            // busy_pm, the counters and the record stay raw; only the target uses the smoothed share.
++            const uint32_t effectivePm = ewma[d].update(busyPm);
++            const int32_t mc = tw.capFresh ? tw.mc[d] : kThermalNone;
++            const uint16_t margin =
++                sheng_cpufreq_policy::effectiveMarginPct(sheng_cpufreq_policy::kAlloc[d], kDomainCpus[d], load[d], mc);
++            unsigned want = sheng_cpufreq_policy::demandLevel(l.khz, l.count, nonTurboMax, curKHz, effectivePm,
++                                                              sheng_cpufreq_policy::kAlloc[d], margin);
++            if (busyPm >= 500 && cur[d] <= l.count) {
+                 volatile uint32_t *th = &native_cpufreq_throttle[d * 3];
+                 th[0] = th[0] + 1;
+-                if (stateKHz && stateKHz * 5 < l.khz[cur[d]] * 4) {
++                if (stateKHz && stateKHz * 5 < curKHz * 4) {
+                     th[1] = th[1] + 1;
+                     if (!th[2] || stateKHz / 1000 < th[2]) th[2] = stateKHz / 1000;
+                 }
+-                if (busy[d] >= 900 && stateKHz) {
++                if (busyPm >= 900 && stateKHz) {
+                     ++full[d];
+                     if (cur[d] + 1 < l.count) ++late[d];
+-                    fullVote[d] += l.khz[cur[d]] / 1000;
++                    fullVote[d] += curKHz / 1000;
+                     fullState[d] += stateKHz / 1000;
+                 }
+             }
++            const uint32_t ceilingKHz = l.khz[nonTurboMax];
+             if (framing)
+-                while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[l.count - 1] * gFramePct) ++want;
++                want = sheng_cpufreq_policy::levelAtOrAbove(l.khz, l.count, nonTurboMax, want,
++                                                            sheng_cpufreq_policy::percentKHz(ceilingKHz, gFramePct));
+             if (d > 0) {
+-                quiet[d] = busy[d] < 100 ? quiet[d] + 1 : 0;
+-                if (boost) want = l.count - 1;
+-                else if (quiet[d] < 12)
+-                    while (want + 1 < l.count && l.khz[want] * 2 < l.khz[l.count - 1]) ++want;
++                const sheng_cpufreq_policy::DomainAllocPolicy &p = sheng_cpufreq_policy::kAlloc[d];
++                quietNs[d] = busyPm < 100 ? quietNs[d] + ns : 0;
++                if (boost)
++                    want = sheng_cpufreq_policy::levelAtOrAbove(l.khz, l.count, nonTurboMax, want,
++                                                                sheng_cpufreq_policy::percentKHz(ceilingKHz, p.boostFloorPct));
++                else if (quietNs[d] < p.quietHoldNs)
++                    want = sheng_cpufreq_policy::levelAtOrAbove(l.khz, l.count, nonTurboMax, want,
++                                                                sheng_cpufreq_policy::percentKHz(ceilingKHz, p.quietFloorPct));
++            } else if (gEFloorKHz && ceilingKHz >= 1500000) {
++                // Keep CPU0-2 (A510/E, which services default GIC SPIs) at or above cpufreq-e-min (default 768 MHz): at the
++                // 307 MHz level their GIC SPI handling turned into 125 ms spinlock timeouts.
++                want = sheng_cpufreq_policy::levelAtOrAbove(l.khz, l.count, nonTurboMax, want, gEFloorKHz);
+             }
++            const bool boostAllowed = gBoostEnabled && l.hasBoost && boostAdmitted(d, tw, stateKHz, w.voted >= 0 ? w.votedKHz : 0);
++            if (boostAllowed && busyPm >= 900) want = l.count;
++            // Thermal cap: the 85..90 C pre-cap, the 90..95 C ramp, 3 C release hysteresis and fail-safe retention live in
++            // ThermalCap; the 90 C trip points themselves stay thermalCapPercent()'s.
++            if (tw.capFresh) thermal[d].update(tw.mc[d], thermalCapPercent(tw.mc[d], tw.overAny));
++            const uint32_t pct = thermal[d].pct;
++            bool capForced = false;
++            if (pct < 100u) {
++                const uint32_t capKHz = sheng_cpufreq_policy::percentKHz(ceilingKHz, pct);
++                if (want > nonTurboMax) want = nonTurboMax;
++                const unsigned before = want;
++                want = sheng_cpufreq_policy::levelAtOrBelow(l.khz, want, capKHz, 0);
++                capForced = thermal[d].urgent && want < before;
++            }
++            // LMh: follow the observed level under the limiter, never under 50 % of the ceiling.
++            int lmhCap = -1;
++            if (tw.capFresh) {
++                const bool pending = tw.lmh[d] == 1;
++                const bool tracking = !stateKHz || !curKHz || (uint64_t)stateKHz * 5 >= (uint64_t)curKHz * 4;
++                const bool busLow =
++                    busyPm >= 500 && stateKHz && curKHz && (uint64_t)stateKHz * 5 < (uint64_t)curKHz * 4;
++                const unsigned minLevel = sheng_cpufreq_policy::levelAtOrBelow(
++                    l.khz, nonTurboMax, sheng_cpufreq_policy::percentKHz(ceilingKHz, 50), 0);
++                const int observed = (int)sheng_cpufreq_policy::levelAtOrBelow(l.khz, nonTurboMax, stateKHz, 0);
++                lmhCap = lmh[d].update(pending, busLow, tracking, tNs, observed, (int)minLevel, (int)nonTurboMax);
++            } else {
++                lmhCap = lmh[d].level;   // a stale sample keeps the clamp instead of racing the limiter blind
++            }
++            const bool lmhForced = lmhCap >= 0 && (int)want > lmhCap;
++            if (lmhForced) want = (unsigned)lmhCap;
+             if (want > cur[d]) {
+-                cur[d] = want; down[d] = 0; setLevel(d, want); ++changes[d];
++                cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
+             } else if (want < cur[d]) {
+-                if (++down[d] >= 4) {cur[d] = want; down[d] = 0; setLevel(d, want); ++changes[d];}
++                downNs[d] += ns;
++                if (capForced || lmhForced || (cur[d] == l.count && !boostAllowed) ||
++                    downNs[d] >= sheng_cpufreq_policy::kAlloc[d].downHoldNs) {
++                    cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
++                }
+             } else {
+-                down[d] = 0;
++                downNs[d] = 0;
+             }
+-            khzNs[d] += (uint64_t)l.khz[cur[d]] / 1000 * ns;
+-            busyNs[d] += busy[d] * ns / 10;
+-            rec.vote_mhz[d] = (uint16_t)(l.khz[cur[d]] / 1000);
+-            rec.state_mhz[d] = (uint16_t)((rd32(w.va, kRegDomainState) & 0xff) * kXoKHz / 1000);
+-            rec.busy_pm[d] = (uint16_t)busy[d];
++            const uint32_t ratio = sheng_cpufreq_policy::demandRatioPm(levelKHz(l, cur[d]), ceilingKHz);
++            if (ratio > ratioPm) ratioPm = ratio;
++            if (pct < capPct) capPct = pct;
++            anyActive = true;
++            khzNs[d] += (uint64_t)levelKHz(l, cur[d]) / 1000 * ns;
++            busyNs[d] += busyPm * ns / 10;
++            snapshotDomain(d, true, ready[d], busyPm);
++            rec.vote_mhz[d] = (uint16_t)(levelKHz(l, cur[d]) / 1000);
++            rec.state_mhz[d] = (uint16_t)(gSnapshot.domain[d].stateKHz / 1000);
++            rec.busy_pm[d] = (uint16_t)busyPm;
+         }
++        const bool cpuHot = load[1].activeCpus >= sheng_cpufreq_policy::kMultiCoreActive || busy[2] >= 900;
++        // With no enabled domain there is no demand to map; keep whatever the boot vote set rather than dropping the L3.
++        if (anyActive || gMode < 4 || !gL3DynEnabled) governL3(ns, ratioPm, boost || framing, cpuHot, capPct);
++        snapshotL3();
++        snapshotMemBcm();
+         IOLockUnlock(gLock);
++        fastPoll = framing || boost || busy[1] >= 350 || busy[2] >= 350;
++        if (gMemBcm.ready) {
++            reclaimMemBcmInFlight();
++            memTier = gMemBcm.tier;
++            uint32_t sumBusy = 0;
++            for (unsigned c = 0; c < kCpus; ++c) sumBusy += cpuBusy[c];
++            uint32_t wantTier = 0;
++            if (framing || boost || busy[2] >= 500 || busy[1] >= 500 || sumBusy >= 3000) wantTier = 2;
++            else if (busy[2] >= 200 || busy[1] >= 200 || busy[0] >= 500 || sumBusy >= 1500) wantTier = 1;
++            if (wantTier > memTier) {
++                memDownNs = 0;
++                if (applyMemBcmTier(wantTier)) memTier = wantTier;
++            } else if (wantTier < memTier) {
++                memDownNs += ns;
++                if (memDownNs >= 960000000ull) {
++                    if (applyMemBcmTier(wantTier)) { memTier = wantTier; memDownNs = 0; }
++                }
++            } else {
++                memDownNs = 0;
++                if (gMemBcm.inFlight) reclaimMemBcmInFlight();
++            }
++        }
+         if (native_cpufreq_rec *ring = native_cpufreq_ring) {
+             const uint32_t n = __atomic_fetch_add(&native_cpufreq_count, 1u, __ATOMIC_RELAXED);
+             ring[n & (kCpuFreqRing - 1)] = rec;
+@@ -344,6 +1127,7 @@ void governorThread(void *, wait_result_t) {
+                 native_cpufreq_gov[d * 3] = changes[d];
+                 native_cpufreq_gov[d * 3 + 1] = (uint32_t)(khzNs[d] / winNs);
+                 native_cpufreq_gov[d * 3 + 2] = (uint32_t)(busyNs[d] / winNs);
++                native_cpufreq_cap[d] = thermal[d].pct;
+                 changes[d] = 0; khzNs[d] = busyNs[d] = 0;
+                 native_cpufreq_ramp[d * 3] = full[d];
+                 native_cpufreq_ramp[d * 3 + 1] = late[d];
+@@ -356,6 +1140,62 @@ void governorThread(void *, wait_result_t) {
+ }
+ }
+ 
++extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {
++    if (!out || !capacity) return 0;
++    CpuSnapshot s = {};
++    if (IOLock *lock = __atomic_load_n(&gSnapshotLock, __ATOMIC_ACQUIRE)) {
++        IOLockLock(lock);
++        s = gSnapshot;
++        IOLockUnlock(lock);
++    }
++    uint64_t nowNs = 0;
++    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
++    const uint64_t ageNs = s.sequence && nowNs >= s.sampleNs ? nowNs - s.sampleNs : 0;
++    size_t n = (size_t)snprintf(out, capacity,
++        "version=1 available=%u sequence=%llu sample_ns=%llu age_ns=%llu interval_ns=%llu mode=%u busy_valid=%u touch_boost=%u frame_floor=%u boost_enabled=%u\n",
++        s.sequence != 0, (unsigned long long)s.sequence, (unsigned long long)s.sampleNs,
++        (unsigned long long)ageNs, (unsigned long long)s.intervalNs, s.mode, s.busyValid, s.flags & 1, (s.flags >> 1) & 1, gBoostEnabled ? 1u : 0u);
++    const char *const cpus[] = {"0-2", "3-6", "7"}, *const cores[] = {"A510/E", "A715+A710/M", "X3/P"};
++    for (unsigned d = 0; d < 3 && n < capacity; ++d) {
++        const DomainSnapshot &v = s.domain[d];
++        n += (size_t)snprintf(out + n, capacity - n,
++            "d%u cpus=%s cores=%s mapped=%u enabled=%u ready=%u state_khz=%u vote_khz=%u vote_valid=%u busy_pm=%u lut_min_khz=%u lut_max_khz=%u min_khz=%u max_khz=%u boost_khz=%u boost_active=%u\n",
++            d, cpus[d], cores[d], v.mapped, v.enabled, v.ready, v.stateKHz, v.voteKHz, v.voteValid, v.busyPm,
++            v.lutMinKHz, v.lutMaxKHz, v.minKHz, v.maxKHz, v.boostKHz, v.boostActive);
++    }
++    if (n < capacity) n += (size_t)snprintf(out + n, capacity - n,
++        "l3 mapped=%u enabled=%u vote_khz=%u vote_valid=%u lut_min_khz=%u lut_max_khz=%u\n",
++        s.l3.mapped, s.l3.enabled, s.l3.voteKHz, s.l3.voteValid, s.l3.lutMinKHz, s.l3.lutMaxKHz);
++    if (n < capacity) n += (size_t)snprintf(out + n, capacity - n,
++        "mem_bcm enabled=%u ready=%u tier=%u mc0_vote=%u sh0_vote=%u acv_vote=%u mc0_unit=%u sh0_unit=%u sends=%u\n",
++        s.memBcm.enabled, s.memBcm.ready, s.memBcm.tier, s.memBcm.mc0Vote, s.memBcm.sh0Vote, s.memBcm.acvVote,
++        s.memBcm.mc0Unit, s.memBcm.sh0Unit, s.memBcm.sends);
++    if (n < capacity) n += (size_t)snprintf(out + n, capacity - n,
++        "cpu_busy_pm=%u,%u,%u,%u,%u,%u,%u,%u\n",
++        s.cpuBusyPm[0], s.cpuBusyPm[1], s.cpuBusyPm[2], s.cpuBusyPm[3],
++        s.cpuBusyPm[4], s.cpuBusyPm[5], s.cpuBusyPm[6], s.cpuBusyPm[7]);
++    return n < capacity ? n + 1 : capacity; // Include the NUL for CTLTYPE_STRING and size-only sysctl queries.
++}
++
++extern "C" size_t sheng_cpufreq_lut_snapshot_copy(void *out, size_t capacity) {
++    if (!out || capacity < sizeof(sheng_cpufreq_lut_snapshot)) return 0;
++    sheng_cpufreq_lut_snapshot snapshot = {};
++    snapshot.version = SHENG_CPUFREQ_LUT_VERSION;
++    snapshot.byte_size = sizeof(snapshot);
++    snapshot.domain_count = SHENG_CPUFREQ_LUT_DOMAINS;
++    snapshot.entries_per_domain = SHENG_CPUFREQ_LUT_ENTRIES;
++    for (unsigned d = 0; d < SHENG_CPUFREQ_LUT_DOMAINS; ++d)
++        snapshot.domain[d].duplicate_frequency_index = SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX;
++    if (IOLock *lock = __atomic_load_n(&gSnapshotLock, __ATOMIC_ACQUIRE)) {
++        IOLockLock(lock);
++        for (unsigned d = 0; d < SHENG_CPUFREQ_LUT_DOMAINS; ++d)
++            snapshot.domain[d] = gRawLutSnapshot.domain[d];
++        IOLockUnlock(lock);
++    }
++    memcpy(out, &snapshot, sizeof(snapshot));
++    return sizeof(snapshot);
++}
++
+ extern "C" void sheng_cpufreq_poll(void) {
+     if (!gMode || !gLock) return;
+     IOLockLock(gLock);
+@@ -366,15 +1206,24 @@ extern "C" void sheng_cpufreq_poll(void) {
+     }
+     if (gL3.va && gMode >= 3 && gL3.voted < 0 && (rd32(gL3.va, kRegEnable) & 1)) voteL3();
+     refreshRow();
++    if (gMode < 4 || !gSnapshot.sequence) {
++        snapshotBegin(mach_absolute_time(), 0, nullptr, 0);
++        for (unsigned d = 0; d < 3; ++d)
++            snapshotDomain(d, gDomain[d].va && (rd32(gDomain[d].va, kRegEnable) & 1), false, 0);
++        snapshotL3();
++        snapshotMemBcm();
++    }
+     native_cpufreq_stage = 2;
+     IOLockUnlock(gLock);
+ }
+ 
+ extern "C" void sheng_cpufreq_probe(void) {
+-    unsigned mode = 0, capMHz = 0, minMHz = 0, boostMs = 1000, frameMs = 300, framePct = 60, hidBoost = 1;
++    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 1000, frameMs = 300, framePct = 60, hidBoost = 1;
++    unsigned boostEn = 0, boostMaxC = 85, boostResumeC = 0, memBcmEn = 1, l3DynEn = 0;
+     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
+     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
+     PE_parse_boot_argn("cpufreq-min", &minMHz, sizeof(minMHz));
++    PE_parse_boot_argn("cpufreq-e-min", &eMinMHz, sizeof(eMinMHz));
+     PE_parse_boot_argn("cpufreq-boost-ms", &boostMs, sizeof(boostMs));
+     PE_parse_boot_argn("cpufreq-hid-boost", &hidBoost, sizeof(hidBoost));
+     gHidBoost = (hidBoost != 0);
+@@ -384,15 +1233,35 @@ extern "C" void sheng_cpufreq_probe(void) {
+     gFrameMs = frameMs;
+     gFramePct = framePct > 100 ? 100 : framePct;
+     gFloorKHz = minMHz * 1000;
++    gEFloorKHz = eMinMHz * 1000;
++    PE_parse_boot_argn("cpufreq-boost", &boostEn, sizeof(boostEn));
++    PE_parse_boot_argn("cpufreq-boost-max-c", &boostMaxC, sizeof(boostMaxC));
++    if (boostMaxC < 50) boostMaxC = 50;
++    if (boostMaxC > 105) boostMaxC = 105;
++    boostResumeC = boostMaxC - 7;
++    PE_parse_boot_argn("cpufreq-boost-resume-c", &boostResumeC, sizeof(boostResumeC));
++    if (boostResumeC >= boostMaxC) boostResumeC = boostMaxC - 1;
++    PE_parse_boot_argn("cpufreq-mem-bcm", &memBcmEn, sizeof(memBcmEn));
++    PE_parse_boot_argn("cpufreq-l3-dyn", &l3DynEn, sizeof(l3DynEn));
++    gBoostEnabled = (boostEn != 0);
++    gMemBcmEnabled = (memBcmEn != 0);
++    gL3DynEnabled = (l3DynEn != 0);
++    gBoostMaxMc = (int32_t)boostMaxC * 1000;
++    gBoostResumeMc = (int32_t)boostResumeC * 1000;
++    for (unsigned d = 0; d < 3; ++d) gBoostThermalLatched[d] = false;
+     if (!mode || gLock) return;
+     gLock = IOLockAlloc();
+     if (!gLock) return;
++    for (unsigned d = 0; d < SHENG_CPUFREQ_LUT_DOMAINS; ++d)
++        gRawLutSnapshot.domain[d].duplicate_frequency_index = SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX;
+     native_cpufreq_stage = 1;
+     gCapKHz = capMHz * 1000;
+     for (unsigned d = 0; d < 3; ++d) mapWindow(gDomain[d], kDomainBase[d]);
+-    if (mode >= 3) mapWindow(gL3, kL3Base);
++    mapWindow(gL3, kL3Base);
++    if (mode >= 4) initMemBcm();
+     gMode = mode;
+     sheng_cpufreq_poll();
++    __atomic_store_n(&gSnapshotLock, gLock, __ATOMIC_RELEASE);
+     if (mode >= 4) {
+         thread_t thread = nullptr;
+         if (kernel_thread_start(governorThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+diff --git a/package/CpuFreqSnapshot.h b/package/CpuFreqSnapshot.h
+new file mode 100644
+index 0000000..99c502e
+--- /dev/null
++++ b/package/CpuFreqSnapshot.h
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#ifndef SHENG_CPU_FREQ_SNAPSHOT_H
++#define SHENG_CPU_FREQ_SNAPSHOT_H
++#include <stddef.h>
++#include <stdint.h>
++
++enum { SHENG_CPUFREQ_SNAPSHOT_TEXT = 2048 };
++enum {
++    SHENG_CPUFREQ_LUT_VERSION = 2,
++    SHENG_CPUFREQ_LUT_DOMAINS = 3,
++    SHENG_CPUFREQ_LUT_ENTRIES = 40,
++    SHENG_CPUFREQ_LUT_FLAG_CAPTURED = 1u << 0,
++    SHENG_CPUFREQ_LUT_FLAG_ENABLED = 1u << 1,
++    SHENG_CPUFREQ_LUT_FLAG_DUPLICATE_FREQUENCY = 1u << 2
++};
++#define SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX UINT32_C(0xffffffff)
++
++// Versioned, fixed-width copy of the EPSS frequency LUT. Rows contain the exact
++// 32-bit MMIO value. A captured domain always contains all 40 rows;
++// duplicate_frequency_index marks the second row of the first adjacent equal-
++// frequency pair as an analysis candidate, not a proven table terminator. No
++// pointer or live register mapping crosses this ABI.
++typedef struct {
++    uint32_t flags;
++    uint32_t row_count;
++    uint32_t first_cpu;
++    uint32_t cpu_count;
++    uint64_t register_base;
++    uint64_t sample_ns;
++    uint32_t duplicate_frequency_index;
++    uint32_t row[SHENG_CPUFREQ_LUT_ENTRIES];
++} sheng_cpufreq_lut_domain;
++
++typedef struct {
++    uint32_t version;
++    uint32_t byte_size;
++    uint32_t domain_count;
++    uint32_t entries_per_domain;
++    sheng_cpufreq_lut_domain domain[SHENG_CPUFREQ_LUT_DOMAINS];
++} sheng_cpufreq_lut_snapshot;
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++// Copies a cached sample under the governor lock; formats after unlocking. No hardware or storage access.
++size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity);
++// Copies only the cached LUT under the sampler lock. Returns 0 for a short buffer.
++size_t sheng_cpufreq_lut_snapshot_copy(void *out, size_t capacity);
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/package/tests/cpufreq_snapshot_host.cpp b/package/tests/cpufreq_snapshot_host.cpp
+new file mode 100644
+index 0000000..c2dc113
+--- /dev/null
++++ b/package/tests/cpufreq_snapshot_host.cpp
+@@ -0,0 +1,1380 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host exercise of the production CpuFreqProbe.cpp and the extracted C sysctl handler.
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cerrno>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <functional>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++#include <sys/mman.h>
++#include <unistd.h>
++
++static constexpr uint64_t kBases[4] = {0x17d91000, 0x17d92000, 0x17d93000, 0x17d90000};
++static uint32_t *gWindows[4];
++static bool gCanMap[4] = {true, true, true, true};
++static std::vector<class IOMemoryMap *> gMaps;
++static unsigned gMapAttempts, gMapSuccesses, gLockAllocations, gThreadStarts, gThreadDeallocations;
++static bool gFailLockAllocation, gFailThreadStart;
++static std::atomic<uint64_t> gAbsTime{1000000};
++static constexpr uint64_t kTimebaseNumer = 3, kTimebaseDenom = 2;
++static uint64_t rawForNs(uint64_t ns) { return ns * kTimebaseDenom / kTimebaseNumer; }
++static uint64_t nsForRaw(uint64_t raw) { return raw * kTimebaseNumer / kTimebaseDenom; }
++static std::array<std::atomic<uint64_t>, 8> gIdle{};
++static std::array<uint64_t, 8> gIdleRewind{};   // ns taken back off a CPU's idle counter after the next window (counter rollback)
++static uint32_t gOfflineMask;                   // bit set: sheng_cpu_is_online() reports that CPU offline
++static std::function<void(size_t)> gSleepHook;  // per-window input changes, run before each window's sleep
++static unsigned gSleepMsOverride;               // one-shot window length (suspend jump or cadence control)
++static std::array<uint32_t, 12> gBootArgs{};
++// A zero value normally means "argument absent" (the probe then uses its own default). The mode-4 knobs whose 0 is meaningful
++// (cpufreq-l3-dyn=0, cpufreq-hid-boost=0) are marked present explicitly.
++static std::array<bool, 12> gBootArgPresent{};
++static std::mutex gSleepMutex;
++static std::condition_variable gSleepCv;
++static std::vector<std::array<uint32_t, 8>> gBusySchedule;
++static size_t gSleepCalls, gSleepPermits;
++static bool gSleepGated, gSleepWaiting;
++
++struct IOLock { std::mutex mutex; };
++class IOMemoryMap {
++public:
++    explicit IOMemoryMap(uintptr_t address) : address(address) {}
++    uintptr_t getVirtualAddress() const { return address; }
++    void release() {}
++    uintptr_t address;
++};
++class IODeviceMemory {
++public:
++    explicit IODeviceMemory(unsigned index) : index(index) {}
++    static IODeviceMemory *withRange(uint64_t base, uint64_t size);
++    IOMemoryMap *map(unsigned options);
++    void release() { delete this; }
++    unsigned index;
++};
++using wait_result_t = int;
++using thread_t = void *;
++static constexpr int KERN_SUCCESS = 0, KERN_FAILURE = 1;
++static constexpr unsigned kIOMapAnywhere = 1, kIOMapInhibitCache = 2;
++
++extern "C" int PE_parse_boot_argn(const char *, void *, int);
++extern "C" void absolutetime_to_nanoseconds(uint64_t, uint64_t *);
++extern "C" void nanoseconds_to_absolutetime(uint64_t, uint64_t *);
++extern "C" uint64_t mach_absolute_time(void);
++extern "C" int kernel_thread_start(void (*)(void *, wait_result_t), void *, thread_t *);
++extern "C" void thread_deallocate(thread_t);
++extern "C" void IOSleep(unsigned);
++extern "C" IOLock *IOLockAlloc(void);
++extern "C" void IOLockLock(IOLock *);
++extern "C" void IOLockUnlock(IOLock *);
++extern "C" uint64_t sheng_cpu_idle_mach(int);
++extern "C" int host_sysctl_test(void);
++extern "C" int host_sysctl_lut_test(void);
++
++#include "../CpuFreqProbe.cpp"
++
++extern "C" {
++volatile uint32_t native_adreno_method_stats[20][4];
++volatile uint32_t native_hid_input_events[8];
++volatile int32_t native_keyboard_hid_stats[6];
++volatile uint32_t native_thermal_info[9];
++volatile uint32_t native_thermal_over[3];
++volatile int32_t native_thermal_now[8];
++volatile uint32_t native_thermal_lmh[3][8];
++// The platform's CPU online mask hook; a test can take a CPU offline and bring it back.
++int sheng_cpu_is_online(int cpu) { return ((gOfflineMask >> static_cast<unsigned>(cpu)) & 1u) ? 0 : 1; }
++static bool hostSharedHeld;
++bool sm8550_apps_smmu_lock(void) { if (hostSharedHeld) return false; hostSharedHeld = true; return true; }
++void sm8550_apps_smmu_unlock(void) { hostSharedHeld = false; }
++}
++
++static uint64_t gThermalSampleNsOverride = 0;
++static uint32_t gThermalPeriodMs = 100;
++static bool gThermalFreezeSampleNs = false;
++
++extern "C" bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) {
++    if (!out || native_thermal_info[0] != 2) return false;
++    uint64_t nowNs = 0;
++    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
++    out->sample_ns = gThermalFreezeSampleNs ? gThermalSampleNsOverride : nowNs;
++    out->period_ms = gThermalPeriodMs;
++    out->sample_count = native_thermal_info[1] ? native_thermal_info[1] : 1u;
++    out->over_any = (native_thermal_over[0] | native_thermal_over[1] | native_thermal_over[2]) != 0 ? 1u : 0u;
++    for (unsigned d = 0; d < 3; ++d) {
++        out->cpu_mc[d] = native_thermal_now[d];
++        out->lmh_pending[d] = native_thermal_lmh[d][7];
++    }
++    return true;
++}
++
++static std::atomic<unsigned> checks;
++#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); std::exit(1); } ++checks; } while (0)
++
++struct StopSampler {};
++
++static int windowIndex(uint64_t base) {
++    for (unsigned i = 0; i < 4; ++i) if (base == kBases[i]) return static_cast<int>(i);
++    return -1;
++}
++
++IODeviceMemory *IODeviceMemory::withRange(uint64_t base, uint64_t size) {
++    ++gMapAttempts;
++    const int index = windowIndex(base);
++    if (index < 0 || size != 0x1000 || !gWindows[index]) return nullptr;
++    return new IODeviceMemory(static_cast<unsigned>(index));
++}
++IOMemoryMap *IODeviceMemory::map(unsigned options) {
++    (void)options;
++    if (!gCanMap[index]) return nullptr;
++    auto *mapping = new IOMemoryMap(reinterpret_cast<uintptr_t>(gWindows[index]));
++    gMaps.push_back(mapping);
++    ++gMapSuccesses;
++    return mapping;
++}
++
++extern "C" int PE_parse_boot_argn(const char *name, void *out, int size) {
++    static const char *const names[] = {
++        "cpufreq", "cpufreq-cap", "cpufreq-min", "cpufreq-boost-ms", "cpufreq-frame-ms", "cpufreq-frame-pct",
++        "cpufreq-boost", "cpufreq-boost-max-c", "cpufreq-boost-resume-c", "cpufreq-l3-dyn", "cpufreq-e-min",
++        "cpufreq-hid-boost"
++    };
++    for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i) {
++        if (std::strcmp(name, names[i]) == 0 && size >= static_cast<int>(sizeof(uint32_t))) {
++            const auto it = gBootArgs[i];
++            if (!it && !gBootArgPresent[i]) return 0;
++            std::memcpy(out, &it, sizeof it);
++            return 1;
++        }
++    }
++    return 0;
++}
++extern "C" uint64_t mach_absolute_time(void) { return gAbsTime.load(std::memory_order_relaxed); }
++extern "C" void absolutetime_to_nanoseconds(uint64_t t, uint64_t *out) { *out = nsForRaw(t); }
++extern "C" void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) { *out = rawForNs(ns); }
++extern "C" int kernel_thread_start(void (*entry)(void *, wait_result_t), void *arg, thread_t *thread) {
++    ++gThreadStarts;
++    *thread = reinterpret_cast<thread_t>(entry);
++    (void)arg;
++    return gFailThreadStart ? KERN_FAILURE : KERN_SUCCESS;
++}
++extern "C" void thread_deallocate(thread_t) { ++gThreadDeallocations; }
++extern "C" IOLock *IOLockAlloc(void) {
++    ++gLockAllocations;
++    return gFailLockAllocation ? nullptr : new IOLock;
++}
++extern "C" void IOLockLock(IOLock *lock) { lock->mutex.lock(); }
++extern "C" void IOLockUnlock(IOLock *lock) { lock->mutex.unlock(); }
++extern "C" uint64_t sheng_cpu_idle_mach(int cpu) { return gIdle[static_cast<unsigned>(cpu)].load(std::memory_order_relaxed); }
++extern "C" void IOSleep(unsigned ms) {
++    std::array<uint32_t, 8> busy{};
++    size_t step;
++    if (gSleepGated) {
++        std::unique_lock<std::mutex> guard(gSleepMutex);
++        step = gSleepCalls++;
++        if (step >= gBusySchedule.size()) throw StopSampler{};
++        gSleepWaiting = true;
++        gSleepCv.notify_all();
++        gSleepCv.wait(guard, [] { return gSleepPermits != 0; });
++        --gSleepPermits;
++        gSleepWaiting = false;
++        busy = gBusySchedule[step];
++    } else {
++        step = gSleepCalls++;
++        if (gSleepHook) gSleepHook(step);
++        if (step >= gBusySchedule.size()) throw StopSampler{};
++        busy = gBusySchedule[step];
++    }
++    const unsigned slept = gSleepMsOverride ? gSleepMsOverride : ms;
++    gSleepMsOverride = 0;
++    const uint64_t dtNs = static_cast<uint64_t>(slept) * 1000000;
++    gAbsTime.fetch_add(rawForNs(dtNs), std::memory_order_relaxed);
++    for (unsigned c = 0; c < 8; ++c) {
++        if (gOfflineMask & (1u << c)) continue;   // an offline CPU's idle counter stops, it must not read as busy
++        gIdle[c].fetch_add(rawForNs(dtNs) * (1000 - busy[c]) / 1000, std::memory_order_relaxed);
++        if (gIdleRewind[c]) {
++            gIdle[c].fetch_sub(gIdleRewind[c], std::memory_order_relaxed);
++            gIdleRewind[c] = 0;
++        }
++    }
++}
++
++static uint32_t lutRow(unsigned l, unsigned cores = 2, unsigned source = 1) {
++    return (source << 30) | (cores << 16) | l;
++}
++static void initWindows() {
++    for (unsigned i = 0; i < 4; ++i) {
++        void *memory = nullptr;
++        CHECK(posix_memalign(&memory, 4096, 4096) == 0);
++        gWindows[i] = static_cast<uint32_t *>(memory);
++        std::memset(gWindows[i], 0, 4096);
++        gWindows[i][0] = 1;
++        gWindows[i][0x20 / 4] = 20; // hardware state is 384 MHz and does not follow the fake vote
++        gWindows[i][0xb0 / 4] = 1;
++        gWindows[i][0x100 / 4 + 0] = lutRow(0, 2, 0);      // GPLL0/2 = 300 MHz
++        gWindows[i][0x100 / 4 + 1] = lutRow(20);           // 384 MHz
++        gWindows[i][0x100 / 4 + 2] = lutRow(30);           // 576 MHz
++        gWindows[i][0x100 / 4 + 3] = lutRow(40);           // 768 MHz
++        gWindows[i][0x100 / 4 + 4] = lutRow(50, 1);        // 960 MHz turbo: excluded for CPU domains
++        gWindows[i][0x100 / 4 + 5] = lutRow(50);           // duplicate-frequency terminator
++        gWindows[i][0x100 / 4 + 6] = lutRow(60);           // unreachable 1152 MHz row after terminator
++    }
++}
++static void configure(unsigned mode, unsigned cap = 0, unsigned floor = 0,
++                      unsigned boost = 0, unsigned boostMaxC = 0, unsigned boostResumeC = 0,
++                      unsigned l3Dyn = 0, unsigned eMin = 768, unsigned hidBoost = 1) {
++    gBootArgs = {mode, cap, floor, 1000, 300, 60, boost, boostMaxC, boostResumeC, l3Dyn, eMin, hidBoost};
++    gBootArgPresent = {mode != 0, cap != 0, floor != 0, true, true, true, boost != 0, boostMaxC != 0,
++                       boostResumeC != 0, true, true, true};
++}
++static std::string snapshot() {
++    char text[SHENG_CPUFREQ_SNAPSHOT_TEXT];
++    const size_t size = sheng_cpufreq_snapshot_text(text, sizeof text);
++    CHECK(size > 0 && size <= sizeof text && text[size - 1] == '\0');
++    return std::string(text, size - 1);
++}
++static sheng_cpufreq_lut_snapshot lutSnapshot() {
++    sheng_cpufreq_lut_snapshot result{};
++    CHECK(sheng_cpufreq_lut_snapshot_copy(&result, sizeof result) == sizeof result);
++    return result;
++}
++static std::string lineFor(const std::string &text, const std::string &prefix) {
++    const size_t start = text.find(prefix);
++    CHECK(start != std::string::npos);
++    const size_t end = text.find('\n', start);
++    CHECK(end != std::string::npos);
++    return text.substr(start, end - start);
++}
++static uint32_t field(const std::string &line, const char *name) {
++    const std::string key = std::string(" ") + name + "=";
++    const size_t at = line.find(key);
++    CHECK(at != std::string::npos);
++    char *end = nullptr;
++    const unsigned long value = std::strtoul(line.c_str() + at + key.size(), &end, 10);
++    CHECK(end != line.c_str() + at + key.size());
++    return static_cast<uint32_t>(value);
++}
++static uint64_t wideField(const std::string &line, const char *name) {
++    const std::string key = std::string(" ") + name + "=";
++    const size_t at = line.find(key);
++    CHECK(at != std::string::npos);
++    char *end = nullptr;
++    const unsigned long long value = std::strtoull(line.c_str() + at + key.size(), &end, 10);
++    CHECK(end != line.c_str() + at + key.size());
++    return static_cast<uint64_t>(value);
++}
++static std::array<uint32_t, 8> cpuFields(const std::string &text) {
++    const std::string line = lineFor(text, "cpu_busy_pm=");
++    std::array<uint32_t, 8> values{};
++    const int count = std::sscanf(line.c_str(), "cpu_busy_pm=%u,%u,%u,%u,%u,%u,%u,%u",
++        &values[0], &values[1], &values[2], &values[3], &values[4], &values[5], &values[6], &values[7]);
++    CHECK(count == 8);
++    return values;
++}
++static bool coherentSnapshot(const std::string &text) {
++    if (text.find("available=1") == std::string::npos || text.find("mode=4 busy_valid=1") == std::string::npos) return false;
++    const std::array<uint32_t, 8> cpu = cpuFields(text);
++    const unsigned max0 = std::max(cpu[0], std::max(cpu[1], cpu[2]));
++    const unsigned max1 = std::max(std::max(cpu[3], cpu[4]), std::max(cpu[5], cpu[6]));
++    return field(lineFor(text, "d0 "), "busy_pm") == max0 &&
++           field(lineFor(text, "d1 "), "busy_pm") == max1 &&
++           field(lineFor(text, "d2 "), "busy_pm") == cpu[7];
++}
++static void checkBounds() {
++    char untouched[12];
++    std::memset(untouched, 0x5a, sizeof untouched);
++    CHECK(sheng_cpufreq_snapshot_text(nullptr, 8) == 0);
++    CHECK(sheng_cpufreq_snapshot_text(untouched + 2, 0) == 0);
++    CHECK(untouched[0] == 0x5a && untouched[1] == 0x5a && untouched[2] == 0x5a);
++    CHECK(sheng_cpufreq_snapshot_text(untouched + 2, 1) == 1);
++    CHECK(untouched[2] == '\0' && untouched[1] == 0x5a && untouched[3] == 0x5a);
++    CHECK(sheng_cpufreq_snapshot_text(untouched + 2, 7) == 7);
++    CHECK(untouched[8] == '\0' && untouched[1] == 0x5a && untouched[9] == 0x5a);
++    char full[SHENG_CPUFREQ_SNAPSHOT_TEXT];
++    const size_t length = sheng_cpufreq_snapshot_text(full, sizeof full);
++    CHECK(length > 1 && full[length - 1] == '\0' && std::strlen(full) + 1 == length);
++}
++static void checkLutCopyBounds() {
++    sheng_cpufreq_lut_snapshot lut{};
++    CHECK(sheng_cpufreq_lut_snapshot_copy(nullptr, sizeof lut) == 0);
++    CHECK(sheng_cpufreq_lut_snapshot_copy(&lut, sizeof lut - 1) == 0);
++    CHECK(sheng_cpufreq_lut_snapshot_copy(&lut, sizeof lut) == sizeof lut);
++    CHECK(lut.version == SHENG_CPUFREQ_LUT_VERSION && lut.byte_size == sizeof lut);
++}
++static void cleanup() {
++    for (IOMemoryMap *map : gMaps) delete map;
++    gMaps.clear();
++    if (gLock) { delete gLock; gLock = nullptr; }
++    for (unsigned i = 0; i < 4; ++i) { std::free(gWindows[i]); gWindows[i] = nullptr; }
++}
++static void checkNoMmioRead() {
++    // Poison the live register virtual addresses; any attempted rd32/wr32 in either cached read path faults.
++    uintptr_t saved[3];
++    for (unsigned d = 0; d < 3; ++d) { saved[d] = gDomain[d].va; gDomain[d].va = 1; }
++    const uintptr_t savedL3 = gL3.va;
++    gL3.va = 1;
++    const unsigned mappings = gMapAttempts;
++    CHECK(coherentSnapshot(snapshot()));
++    CHECK(host_sysctl_test() == 0);
++    CHECK(host_sysctl_lut_test() == 0);
++    checkLutCopyBounds();
++    CHECK(gMapAttempts == mappings && native_cpufreq_count == 0 && native_cpufreq_ring == nullptr);
++    for (unsigned d = 0; d < 3; ++d) gDomain[d].va = saved[d];
++    gL3.va = savedL3;
++}
++
++static int disabledTest() {
++    initWindows();
++    configure(0);
++    sheng_cpufreq_probe();
++    sheng_cpufreq_poll();
++    CHECK(gMapAttempts == 0 && gLockAllocations == 0 && !gSnapshotLock);
++    const std::string text = snapshot();
++    CHECK(text.find("available=0 sequence=0") != std::string::npos);
++    CHECK(text.find("mode=0 busy_valid=0") != std::string::npos);
++    const auto lut = lutSnapshot();
++    CHECK(lut.domain_count == 3 && lut.entries_per_domain == SHENG_CPUFREQ_LUT_ENTRIES);
++    for (const auto &domain : lut.domain) {
++        CHECK(domain.flags == 0 && domain.row_count == 0);
++        CHECK(domain.duplicate_frequency_index == SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX);
++    }
++    checkBounds();
++    cleanup();
++    return 0;
++}
++static int lockFailureTest() {
++    initWindows();
++    configure(4);
++    gFailLockAllocation = true;
++    sheng_cpufreq_probe();
++    sheng_cpufreq_poll();
++    CHECK(gLockAllocations == 1 && gMapAttempts == 0 && !gSnapshotLock);
++    CHECK(snapshot().find("available=0 sequence=0") != std::string::npos);
++    cleanup();
++    return 0;
++}
++static int mode1Test() {
++    initWindows();
++    configure(1);
++    gWindows[1][0] = 0;
++    gCanMap[2] = false;
++    sheng_cpufreq_probe();
++    std::string text = snapshot();
++    CHECK(text.find("available=1 sequence=1") != std::string::npos);
++    CHECK(text.find("mode=1 busy_valid=0") != std::string::npos);
++    const std::string d0 = lineFor(text, "d0 "), d1 = lineFor(text, "d1 "), d2 = lineFor(text, "d2 ");
++    CHECK(field(d0, "mapped") == 1 && field(d0, "enabled") == 1 && field(d0, "ready") == 0);
++    CHECK(field(d1, "mapped") == 1 && field(d1, "enabled") == 0 && field(d1, "ready") == 0);
++    CHECK(field(d2, "mapped") == 0 && field(d2, "enabled") == 0 && field(d2, "ready") == 0);
++    CHECK(field(d0, "lut_min_khz") == 300000 && field(d0, "lut_max_khz") == 768000);
++    CHECK(field(d1, "lut_min_khz") == 0 && field(d2, "lut_max_khz") == 0);
++    const auto lut = lutSnapshot();
++    CHECK(lut.domain[0].flags == (SHENG_CPUFREQ_LUT_FLAG_CAPTURED | SHENG_CPUFREQ_LUT_FLAG_ENABLED | SHENG_CPUFREQ_LUT_FLAG_DUPLICATE_FREQUENCY));
++    CHECK(lut.domain[0].first_cpu == 0 && lut.domain[0].cpu_count == 3 && lut.domain[0].register_base == kBases[0]);
++    CHECK(lut.domain[0].row_count == SHENG_CPUFREQ_LUT_ENTRIES && lut.domain[0].duplicate_frequency_index == 5);
++    CHECK(lut.domain[0].row[4] == gWindows[0][0x100 / 4 + 4]);
++    CHECK(lut.domain[0].row[5] == gWindows[0][0x100 / 4 + 5]);
++    CHECK(lut.domain[0].row[39] == gWindows[0][0x100 / 4 + 39]);
++    CHECK(lut.domain[1].flags == 0 && lut.domain[2].flags == 0);
++    CHECK(lut.domain[1].duplicate_frequency_index == SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX);
++    CHECK(lut.domain[2].duplicate_frequency_index == SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX);
++    const std::string l3 = lineFor(text, "l3 ");
++    CHECK(field(l3, "mapped") == 1 && field(l3, "enabled") == 1 && field(l3, "vote_valid") == 0);
++    CHECK(field(l3, "lut_min_khz") == 300000 && field(l3, "lut_max_khz") == 960000);
++    CHECK(gWindows[0][0x320 / 4] == 0 && gWindows[1][0x320 / 4] == 0 && gWindows[3][0x90 / 4] == 0);
++    CHECK(gMapAttempts == 4 && gMapSuccesses == 3);
++    const uint64_t first = wideField(lineFor(text, "version="), "sequence");
++    gAbsTime.fetch_add(rawForNs(777), std::memory_order_relaxed);
++    sheng_cpufreq_poll();
++    text = snapshot();
++    CHECK(wideField(lineFor(text, "version="), "sequence") == first + 1);
++    CHECK(field(lineFor(text, "d0 "), "ready") == 0);
++    checkBounds();
++    cleanup();
++    return 0;
++}
++static int mode2Test() {
++    initWindows();
++    configure(2, 600);
++    sheng_cpufreq_probe();
++    const std::string text = snapshot();
++    CHECK(text.find("mode=2 busy_valid=0") != std::string::npos);
++    CHECK(field(lineFor(text, "d0 "), "vote_valid") == 1 && field(lineFor(text, "d0 "), "vote_khz") == 576000);
++    CHECK(field(lineFor(text, "d1 "), "vote_valid") == 0 && field(lineFor(text, "d2 "), "vote_valid") == 0);
++    CHECK(gWindows[0][0x320 / 4] == 2 && gWindows[0][0x324 / 4] == 2 && gWindows[0][0x328 / 4] == 2);
++    CHECK(gWindows[1][0x320 / 4] == 0 && gWindows[2][0x320 / 4] == 0);
++    CHECK(gWindows[3][0x90 / 4] == 0 && gMapAttempts == 4);
++    CHECK(field(lineFor(text, "d0 "), "lut_min_khz") == 300000 && field(lineFor(text, "d0 "), "lut_max_khz") == 768000);
++    CHECK(field(lineFor(text, "d0 "), "min_khz") == 0 && field(lineFor(text, "d0 "), "max_khz") == 0);
++    sheng_cpufreq_poll();
++    CHECK(gWindows[0][0x320 / 4] == 2);
++    checkBounds();
++    cleanup();
++    return 0;
++}
++static int mode3Test() {
++    initWindows();
++    configure(3);
++    sheng_cpufreq_probe();
++    const std::string text = snapshot();
++    CHECK(text.find("mode=3 busy_valid=0") != std::string::npos);
++    for (unsigned d = 0; d < 3; ++d) {
++        const std::string line = lineFor(text, "d" + std::to_string(d) + " ");
++        CHECK(field(line, "mapped") == 1 && field(line, "enabled") == 1 && field(line, "ready") == 0);
++        CHECK(field(line, "vote_valid") == 1 && field(line, "vote_khz") == 768000);
++        CHECK(field(line, "lut_min_khz") == 300000 && field(line, "lut_max_khz") == 768000);
++        CHECK(gWindows[d][0x320 / 4] == 3);
++    }
++    CHECK(gWindows[0][0x324 / 4] == 3 && gWindows[0][0x328 / 4] == 3);
++    CHECK(gWindows[1][0x324 / 4] == 3 && gWindows[1][0x32c / 4] == 3);
++    CHECK(gWindows[3][0x90 / 4] == 4); // L3 includes the turbo row; CPU domains do not.
++    const std::string l3 = lineFor(text, "l3 ");
++    CHECK(field(l3, "mapped") == 1 && field(l3, "enabled") == 1 && field(l3, "vote_valid") == 1 && field(l3, "vote_khz") == 960000);
++    const auto lut = lutSnapshot();
++    for (unsigned d = 0; d < 3; ++d) {
++        CHECK(lut.domain[d].flags == (SHENG_CPUFREQ_LUT_FLAG_CAPTURED | SHENG_CPUFREQ_LUT_FLAG_ENABLED | SHENG_CPUFREQ_LUT_FLAG_DUPLICATE_FREQUENCY));
++        CHECK(lut.domain[d].row_count == SHENG_CPUFREQ_LUT_ENTRIES && lut.domain[d].duplicate_frequency_index == 5);
++        CHECK(lut.domain[d].row[4] == gWindows[d][0x100 / 4 + 4]);
++        CHECK(lut.domain[d].row[5] == gWindows[d][0x100 / 4 + 5]);
++        CHECK(lut.domain[d].row[39] == gWindows[d][0x100 / 4 + 39]);
++    }
++    CHECK(gMapAttempts == 4 && gMapSuccesses == 4);
++    checkBounds();
++    cleanup();
++    return 0;
++}
++static int noThreadTest() {
++    initWindows();
++    configure(4, 600, 500);
++    gFailThreadStart = true;
++    sheng_cpufreq_probe();
++    CHECK(gThreadStarts == 1 && gThreadDeallocations == 0 && gSnapshotLock == gLock);
++    const std::string first = snapshot();
++    CHECK(first.find("mode=4 busy_valid=0") != std::string::npos);
++    const uint64_t sequence = wideField(lineFor(first, "version="), "sequence");
++    const uint64_t sample = wideField(lineFor(first, "version="), "sample_ns");
++    gAbsTime.store(rawForNs(sample + 9000000), std::memory_order_relaxed);
++    sheng_cpufreq_poll();
++    const std::string stale = snapshot();
++    CHECK(wideField(lineFor(stale, "version="), "sequence") == sequence);
++    CHECK(wideField(lineFor(stale, "version="), "age_ns") == 9000000);
++    CHECK(field(lineFor(stale, "d0 "), "ready") == 0);
++    gAbsTime.store(rawForNs(sample - 3), std::memory_order_relaxed);
++    CHECK(wideField(lineFor(snapshot(), "version="), "age_ns") == 0);
++    checkBounds();
++    cleanup();
++    return 0;
++}
++static int mode4Test() {
++    initWindows();
++    configure(4, 600, 500);
++    sheng_cpufreq_probe();
++    CHECK(gThreadStarts == 1 && gThreadDeallocations == 1 && gSnapshotLock == gLock);
++    CHECK(gMapAttempts == 5 && gMapSuccesses == 4);
++    std::string text = snapshot();
++    CHECK(text.find("mode=4 busy_valid=0") != std::string::npos);
++    CHECK(field(lineFor(text, "d0 "), "vote_valid") == 0 && field(lineFor(text, "d0 "), "vote_khz") == 0);
++    CHECK(field(lineFor(text, "d0 "), "lut_min_khz") == 300000 && field(lineFor(text, "d0 "), "lut_max_khz") == 768000);
++    const auto initialLut = lutSnapshot();
++    for (unsigned d = 0; d < SHENG_CPUFREQ_LUT_DOMAINS; ++d) {
++        const auto &domain = initialLut.domain[d];
++        CHECK(domain.flags == (SHENG_CPUFREQ_LUT_FLAG_CAPTURED | SHENG_CPUFREQ_LUT_FLAG_ENABLED | SHENG_CPUFREQ_LUT_FLAG_DUPLICATE_FREQUENCY));
++        CHECK(domain.row_count == SHENG_CPUFREQ_LUT_ENTRIES && domain.duplicate_frequency_index == 5);
++        CHECK(domain.row[39] == gWindows[d][0x100 / 4 + 39]);
++    }
++
++    const std::array<uint32_t, 8> wantedBusy = {100, 300, 200, 400, 600, 800, 0, 500};
++    gBusySchedule = {wantedBusy};
++    gSleepCalls = 0;
++    try { governorThread(nullptr, 0); CHECK(false); }
++    catch (const StopSampler &) {}
++    text = snapshot();
++    CHECK(text.find("mode=4 busy_valid=1") != std::string::npos);
++    CHECK(wideField(lineFor(text, "version="), "sequence") == 2);
++    CHECK(wideField(lineFor(text, "version="), "interval_ns") == nsForRaw(rawForNs(16000000)));
++    CHECK(wideField(lineFor(text, "version="), "sample_ns") == nsForRaw(gAbsTime.load()));
++    CHECK(cpuFields(text) == wantedBusy);
++    CHECK(coherentSnapshot(text));
++    for (unsigned d = 0; d < 3; ++d) {
++        const std::string line = lineFor(text, "d" + std::to_string(d) + " ");
++        CHECK(field(line, "ready") == 1 && field(line, "vote_valid") == 1);
++        CHECK(field(line, "lut_min_khz") == 300000 && field(line, "lut_max_khz") == 768000);
++        CHECK(field(line, "min_khz") == 576000 && field(line, "max_khz") == 576000);
++        CHECK(field(line, "state_khz") == 384000 && field(line, "vote_khz") == 576000);
++        CHECK(gWindows[d][0x320 / 4] == 2);
++    }
++    CHECK(field(lineFor(text, "d0 "), "busy_pm") == 300);
++    CHECK(field(lineFor(text, "d1 "), "busy_pm") == 800);
++    CHECK(field(lineFor(text, "d2 "), "busy_pm") == 500);
++    CHECK(native_cpufreq_ring == nullptr && native_cpufreq_count == 0);
++
++    const uint64_t sample = wideField(lineFor(text, "version="), "sample_ns");
++    gAbsTime.store(rawForNs(sample + 1234566), std::memory_order_relaxed);
++    CHECK(wideField(lineFor(snapshot(), "version="), "age_ns") == 1234566);
++    gWindows[1][0x20 / 4] = 1; // hardware changes after sampling; mode-4 poll must not replace the cached sample.
++    gAbsTime.store(rawForNs(sample + 7654320), std::memory_order_relaxed);
++    sheng_cpufreq_poll();
++    const std::string afterPoll = snapshot();
++    CHECK(wideField(lineFor(afterPoll, "version="), "sequence") == 2);
++    CHECK(wideField(lineFor(afterPoll, "version="), "sample_ns") == sample);
++    CHECK(wideField(lineFor(afterPoll, "version="), "age_ns") == 7654320);
++    CHECK(field(lineFor(afterPoll, "d1 "), "state_khz") == 384000);
++    CHECK(cpuFields(afterPoll) == wantedBusy && coherentSnapshot(afterPoll));
++
++    checkBounds();
++    checkNoMmioRead();
++
++    // Exercise the real governor loop with concurrent cached readers. Every returned record must be one coherent sample.
++    gSleepGated = true;
++    gSleepWaiting = false;
++    gSleepPermits = 0;
++    gSleepCalls = 0;
++    gBusySchedule.clear();
++    for (unsigned step = 0; step < 32; ++step) {
++        std::array<uint32_t, 8> pattern{};
++        for (unsigned c = 0; c < 8; ++c) pattern[c] = ((step * 137 + c * 211) % 10) * 100;
++        gBusySchedule.push_back(pattern);
++    }
++    std::atomic<bool> keepReading{true};
++    std::atomic<unsigned> reads{0}, failures{0};
++    std::vector<std::thread> readers;
++    std::thread writer([] { try { governorThread(nullptr, 0); } catch (const StopSampler &) {} });
++    {
++        std::unique_lock<std::mutex> guard(gSleepMutex);
++        gSleepCv.wait(guard, [] { return gSleepWaiting; });
++    }
++    for (unsigned i = 0; i < 3; ++i) readers.emplace_back([&] {
++        while (keepReading.load(std::memory_order_relaxed)) {
++            char buffer[SHENG_CPUFREQ_SNAPSHOT_TEXT];
++            const size_t length = sheng_cpufreq_snapshot_text(buffer, sizeof buffer);
++            if (!length || length > sizeof buffer || buffer[length - 1] != '\0' ||
++                (std::string(buffer).find("busy_valid=1") != std::string::npos && !coherentSnapshot(buffer)))
++                failures.fetch_add(1, std::memory_order_relaxed);
++            reads.fetch_add(1, std::memory_order_relaxed);
++        }
++    });
++    for (unsigned step = 0; step < 32; ++step) {
++        {
++            std::lock_guard<std::mutex> guard(gSleepMutex);
++            CHECK(gSleepWaiting);
++            ++gSleepPermits;
++            gSleepCv.notify_all();
++        }
++        if (step + 1 < 32) {
++            std::unique_lock<std::mutex> guard(gSleepMutex);
++            gSleepCv.wait(guard, [&] { return gSleepCalls >= step + 2 && gSleepWaiting; });
++        }
++    }
++    writer.join();
++    keepReading.store(false, std::memory_order_relaxed);
++    for (auto &reader : readers) reader.join();
++    gSleepGated = false;
++    CHECK(reads.load() > 0 && failures.load() == 0);
++    CHECK(wideField(lineFor(snapshot(), "version="), "sequence") == 34);
++    CHECK(native_cpufreq_count == 0 && native_cpufreq_ring == nullptr);
++    cleanup();
++    return 0;
++}
++
++static int fullLutPreservedTest() {
++    initWindows();
++    for (unsigned d = 0; d < 3; ++d) {
++        gWindows[d][0x100 / 4 + 0] = lutRow(0, 2, 0);
++        gWindows[d][0x100 / 4 + 1] = lutRow(0, 2, 0);
++        for (unsigned i = 2; i < SHENG_CPUFREQ_LUT_ENTRIES; ++i)
++            gWindows[d][0x100 / 4 + i] = lutRow(i + 1, 2, 1);
++    }
++    configure(3);
++    sheng_cpufreq_probe();
++    const auto lut = lutSnapshot();
++    for (const auto &domain : lut.domain) {
++        CHECK(domain.flags == (SHENG_CPUFREQ_LUT_FLAG_CAPTURED | SHENG_CPUFREQ_LUT_FLAG_ENABLED | SHENG_CPUFREQ_LUT_FLAG_DUPLICATE_FREQUENCY));
++        CHECK(domain.row_count == SHENG_CPUFREQ_LUT_ENTRIES);
++        CHECK(domain.duplicate_frequency_index == 1);
++        CHECK(domain.row[0] == lutRow(0, 2, 0) && domain.row[1] == lutRow(0, 2, 0));
++        CHECK(domain.row[2] == lutRow(3, 2, 1) && domain.row[39] == lutRow(40, 2, 1));
++    }
++    cleanup();
++    return 0;
++}
++
++static int boostDefaultOffTest() {
++    initWindows();
++    configure(4);
++    std::memset((void *)native_thermal_over, 0, sizeof native_thermal_over);
++    std::memset((void *)native_thermal_lmh, 0, sizeof native_thermal_lmh);
++    native_thermal_info[0] = 2;
++    for (unsigned g = 0; g < 8; ++g) native_thermal_now[g] = 40000;
++    sheng_cpufreq_probe();
++    native_hid_input_events[6] = 1;
++    gBusySchedule = {{1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000}};
++    gSleepCalls = 0;
++    try { governorThread(nullptr, 0); CHECK(false); }
++    catch (const StopSampler &) {}
++    const std::string text = snapshot();
++    CHECK(field(lineFor(text, "version="), "boost_enabled") == 0);
++    for (unsigned d = 0; d < 3; ++d) {
++        const std::string line = lineFor(text, "d" + std::to_string(d) + " ");
++        CHECK(field(line, "boost_khz") == 960000);
++        CHECK(field(line, "boost_active") == 0);
++        CHECK(field(line, "vote_khz") == 768000);
++    }
++    cleanup();
++    return 0;
++}
++
++static int boostThermalGateTest() {
++    initWindows();
++    gWindows[2][0x20 / 4] = 40; // 768 MHz running state (unthrottled)
++    configure(4, 0, 0, 1, 85, 78);
++    std::memset((void *)native_thermal_info, 0, sizeof native_thermal_info);
++    std::memset((void *)native_thermal_over, 0, sizeof native_thermal_over);
++    std::memset((void *)native_thermal_lmh, 0, sizeof native_thermal_lmh);
++    for (unsigned g = 0; g < 8; ++g) native_thermal_now[g] = kThermalNone;
++    sheng_cpufreq_probe();
++
++    auto runOne = [&](std::array<uint32_t, 8> busy) {
++        gBusySchedule = {busy};
++        gSleepCalls = 0;
++        try { governorThread(nullptr, 0); CHECK(false); }
++        catch (const StopSampler &) {}
++        return snapshot();
++    };
++
++    // 1. Unknown thermal state -> refuse boost even at 100% busy.
++    std::string text = runOne({100, 100, 100, 100, 100, 100, 100, 1000});
++    CHECK(field(lineFor(text, "version="), "boost_enabled") == 1);
++    CHECK(field(lineFor(text, "d2 "), "boost_khz") == 960000);
++    CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
++    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 768000);
++
++    // 2. Valid thermal (60C), but touch boost at 50% busy -> non-turbo max only.
++    native_thermal_info[0] = 2;
++    for (unsigned g = 0; g < 8; ++g) native_thermal_now[g] = 60000;
++    native_hid_input_events[6] = 2;
++    text = runOne({100, 100, 100, 100, 100, 100, 100, 500});
++    CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
++    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 768000);
++
++    // 3. >= 90% busy at 60C -> enters 960 MHz turbo boost.
++    text = runOne({100, 100, 100, 100, 100, 100, 100, 950});
++    CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);
++    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 960000);
++    CHECK(gWindows[2][0x320 / 4] == 4);
++    gWindows[2][0x20 / 4] = 50; // 960 MHz running state
++
++    // 4. Hits 85C -> immediate drop to 768 MHz (no 4-window delay).
++    native_thermal_now[2] = 85000;
++    text = runOne({100, 100, 100, 100, 100, 100, 100, 950});
++    CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
++    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 768000);
++    gWindows[2][0x20 / 4] = 40; // 768 MHz running state
++
++    // 5. Cools to 80C (> 78C resume) -> stays latched out.
++    native_thermal_now[2] = 80000;
++    text = runOne({100, 100, 100, 100, 100, 100, 100, 950});
++    CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
++    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 768000);
++
++    // 6. Cools to 78C -> hysteresis clears, re-enters boost.
++    native_thermal_now[2] = 78000;
++    text = runOne({100, 100, 100, 100, 100, 100, 100, 950});
++    CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);
++    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 960000);
++    gWindows[2][0x20 / 4] = 50;
++
++    // 7. LMh interrupt pending -> immediate drop even at 70C and clear EPSS REG_INTR_CLR (0x308).
++    native_thermal_now[2] = 70000;
++    native_thermal_lmh[2][7] = 1;
++    gWindows[2][0x308 / 4] = 0;
++    text = runOne({100, 100, 100, 100, 100, 100, 100, 950});
++    CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
++    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 768000);
++    CHECK(gWindows[2][0x308 / 4] == 4);
++    gWindows[2][0x20 / 4] = 40;
++
++    // 8. LMh clears at 70C -> re-enters boost.
++    native_thermal_lmh[2][7] = 0;
++    text = runOne({100, 100, 100, 100, 100, 100, 100, 950});
++    CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);
++    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 960000);
++    gWindows[2][0x20 / 4] = 50;
++
++    // 9. Over-temp status bit -> immediate drop. The over-temp cap is urgent (75 % at any temperature), so it bypasses the
++    //    64 ms down-hold and lands on 576 MHz in this very window instead of waiting.
++    native_thermal_over[0] = 1;
++    text = runOne({100, 100, 100, 100, 100, 100, 100, 950});
++    CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
++    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 576000);
++
++    // 10. Over-temp clears -> re-enters boost, then hardware state throttles (<80% of vote) -> immediate drop.
++    native_thermal_over[0] = 0;
++    gWindows[2][0x20 / 4] = 40;
++    text = runOne({100, 100, 100, 100, 100, 100, 100, 950});
++    CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);
++    gWindows[2][0x20 / 4] = 20; // 384 MHz < 80% of 960 MHz
++    text = runOne({100, 100, 100, 100, 100, 100, 100, 950});
++    CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
++    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 768000);
++
++    // 11. P2 regression: LMh status unknown (2 = GIC distributor unmapped) -> refuse boost without clearing 0x308.
++    gWindows[2][0x20 / 4] = 40;
++    gWindows[2][0x308 / 4] = 0;
++    native_thermal_now[2] = 70000;
++    native_thermal_lmh[2][7] = 2;
++    text = runOne({100, 100, 100, 100, 100, 100, 100, 950});
++    CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
++    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 768000);
++    CHECK(gWindows[2][0x308 / 4] == 0);
++
++    // Recover when LMh status becomes explicitly clear (0).
++    native_thermal_lmh[2][7] = 0;
++    text = runOne({100, 100, 100, 100, 100, 100, 100, 950});
++    CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);
++    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 960000);
++
++    // 12. P2 regression: Stale thermal snapshot (> 1000 ms old when sampler stops) -> refuse boost.
++    gWindows[2][0x20 / 4] = 50;
++    uint64_t frozenNs = 0;
++    absolutetime_to_nanoseconds(mach_absolute_time(), &frozenNs);
++    gThermalSampleNsOverride = frozenNs;
++    gThermalFreezeSampleNs = true;
++    gAbsTime.fetch_add(rawForNs(1100000000ull), std::memory_order_relaxed);
++    text = runOne({100, 100, 100, 100, 100, 100, 100, 950});
++    CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
++    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 768000);
++
++    // Fresh thermal sample resumes -> re-enters boost.
++    gThermalFreezeSampleNs = false;
++    gWindows[2][0x20 / 4] = 40;
++    text = runOne({100, 100, 100, 100, 100, 100, 100, 950});
++    CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);
++    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 960000);
++
++    cleanup();
++    return 0;
++}
++
++// ----------------------------------------------------------------------------------------------------------------------------
++// Scenario helpers: run the real governor loop over an explicit busy schedule, one window at a time.
++
++static std::vector<std::string> gFrames;
++
++// gFrames[k] is the state the governor published from window k (its schedule row k), and the last entry is the state after the
++// final window. The loop ends by throwing StopSampler out of the last IOSleep().
++static void driveGovernor(const std::vector<std::array<uint32_t, 8>> &windows,
++                          const std::function<void(size_t)> &hook = std::function<void(size_t)>()) {
++    gFrames.clear();
++    gBusySchedule = windows;
++    gSleepCalls = 0;
++    gSleepHook = [&](size_t step) {
++        if (step) gFrames.push_back(snapshot());
++        if (hook) hook(step);
++    };
++    try { governorThread(nullptr, 0); CHECK(false); }
++    catch (const StopSampler &) {}
++    if (gFrames.size() <= windows.size()) gFrames.push_back(snapshot());
++    gSleepHook = nullptr;
++    gSleepMsOverride = 0;
++}
++
++static uint32_t afterWindow(size_t window, const char *prefix, const char *name) {
++    CHECK(window < gFrames.size());
++    return field(lineFor(gFrames[window], prefix), name);
++}
++
++static size_t firstWindowAtLeast(size_t from, const char *prefix, const char *name, uint32_t value) {
++    for (size_t k = from; k < gFrames.size(); ++k)
++        if (afterWindow(k, prefix, name) >= value) return k;
++    return gFrames.size();
++}
++
++static size_t firstWindowWhere(size_t from, const char *prefix, const char *name, uint32_t value) {
++    for (size_t k = from; k < gFrames.size(); ++k)
++        if (afterWindow(k, prefix, name) == value) return k;
++    return gFrames.size();
++}
++
++// The published window time accumulated from frame `from` through frame `to`. Holds are compared against this instead of a
++// frame count, so a test never depends on whether the fixture ran a 16 ms or an 8 ms window first.
++static uint64_t frameTimeNs(size_t from, size_t to) {
++    uint64_t total = 0;
++    for (size_t k = from; k <= to && k < gFrames.size(); ++k)
++        total += field(lineFor(gFrames[k], "version="), "interval_ns");
++    return total;
++}
++
++// A hold of `holdNs` must expire inside one polling window of that length: the published interval is a truncated fixed-point
++// conversion, so an exact equality on the boundary is not meaningful.
++static void checkHoldWindow(size_t from, size_t drop, uint64_t holdNs) {
++    const uint64_t at = frameTimeNs(from, drop);
++    CHECK(at + 8000000ull >= holdNs && at <= holdNs + 8000000ull);
++}
++
++static std::vector<std::array<uint32_t, 8>> repeatedWindows(size_t count, const std::array<uint32_t, 8> &row) {
++    return std::vector<std::array<uint32_t, 8>>(count, row);
++}
++
++static void thermalSet(int32_t d0, int32_t d1, int32_t d2, bool overAny = false) {
++    std::memset((void *)native_thermal_lmh, 0, sizeof native_thermal_lmh);
++    std::memset((void *)native_thermal_info, 0, sizeof native_thermal_info);
++    native_thermal_info[0] = 2; // ThermalProbe registered
++    native_thermal_over[0] = overAny ? 1u : 0u;
++    native_thermal_over[1] = 0;
++    native_thermal_over[2] = 0;
++    native_thermal_now[0] = d0;
++    native_thermal_now[1] = d1;
++    native_thermal_now[2] = d2;
++    for (unsigned g = 3; g < 8; ++g) native_thermal_now[g] = d2;
++    gThermalFreezeSampleNs = false;
++}
++
++static void rearmProbe() {
++    // A scenario may probe twice with different boot arguments (the register windows stay mapped).
++    gSnapshotLock = nullptr;
++    delete gLock;
++    gLock = nullptr;
++    gMode = 0;
++}
++
++// The three domains' allocation, the demand arithmetic and the per-domain behaviour it drives: touch floors, quiet floors,
++// the asymmetric EWMA and d1's multi-core margin.
++static int domainAllocPolicyTest() {
++    using namespace sheng_cpufreq_policy;
++    initWindows();
++    configure(4);
++    thermalSet(60000, 60000, 60000);
++    sheng_cpufreq_probe();
++    CHECK(gEFloorKHz == 768000 && gHidBoost && gL3DynEnabled);
++    CHECK(field(lineFor(snapshot(), "version="), "mode") == 4);
++
++    // The table the governor reads.
++    CHECK(kAlloc[0].marginPct == 125 && kAlloc[0].hispeedPm == 850 && kAlloc[0].downHoldNs == 64000000u);
++    CHECK(kAlloc[1].marginPct == 130 && kAlloc[1].hispeedPm == 800 && kAlloc[1].downHoldNs == 48000000u);
++    CHECK(kAlloc[2].marginPct == 140 && kAlloc[2].hispeedPm == 750 && kAlloc[2].downHoldNs == 64000000u);
++    CHECK(kAlloc[0].boostFloorPct == 0u && kAlloc[0].quietFloorPct == 0u && kAlloc[0].quietHoldNs == 0u);
++    CHECK(kAlloc[1].boostFloorPct == 75u && kAlloc[1].quietFloorPct == 40u && kAlloc[1].quietHoldNs == 128000000u);
++    CHECK(kAlloc[2].boostFloorPct == 100u && kAlloc[2].quietFloorPct == 50u && kAlloc[2].quietHoldNs == 192000000u);
++
++    // demandLevel() on the host LUT: 300 / 384 / 576 / 768 kHz, ceiling = 768.
++    const uint32_t khz[4] = {300000, 384000, 576000, 768000};
++    CHECK(demandLevel(khz, 4, 3, 768000, 799, kAlloc[1], 130) == 3);   // 797 kHz of demand still needs the ceiling
++    CHECK(demandLevel(khz, 4, 3, 768000, 700, kAlloc[1], 130) == 3);   // 698 kHz
++    CHECK(demandLevel(khz, 4, 3, 768000, 600, kAlloc[1], 130) == 3);   // 599 kHz: 576 is not enough
++    CHECK(demandLevel(khz, 4, 3, 768000, 600, kAlloc[1], 115) == 2);   // the multi-core margin picks 576
++    CHECK(demandLevel(khz, 4, 3, 768000, 500, kAlloc[1], 130) == 2);   // 499 kHz
++    CHECK(demandLevel(khz, 4, 3, 768000, 500, kAlloc[2], 140) == 2);   // 537 kHz
++    CHECK(demandLevel(khz, 4, 3, 300000, 200, kAlloc[2], 140) == 0);   // 84 kHz
++
++    // effectiveMarginPct(): d1 only relaxes with >= 3 of its 4 CPUs hot at >= 80 C; d0 has 3 CPUs and never qualifies.
++    LoadWindow load;
++    CHECK(effectiveMarginPct(kAlloc[1], kDomainCpus[1], load, 82000) == 130);   // no load
++    load.add(600); load.add(600); load.add(600);
++    CHECK(load.activeCpus == 3 && load.sumBusyPm == 1800);
++    CHECK(effectiveMarginPct(kAlloc[1], kDomainCpus[1], load, 82000) == 115);
++    CHECK(effectiveMarginPct(kAlloc[1], kDomainCpus[1], load, 80000) == 115);
++    CHECK(effectiveMarginPct(kAlloc[1], kDomainCpus[1], load, 79999) == 130);   // cool enough: full margin
++    CHECK(effectiveMarginPct(kAlloc[1], kDomainCpus[1], load, kThermalNoneMc) == 130);
++    CHECK(effectiveMarginPct(kAlloc[0], kDomainCpus[0], load, 99000) == 125);   // d0 keeps its own margin
++
++    // (a) Touch floors: d2 to its full non-turbo level, d1 to 75 %, d0 not floored at all, no turbo with cpufreq-boost=0.
++    {
++        std::vector<std::array<uint32_t, 8>> busy = repeatedWindows(12, {50, 50, 50, 50, 50, 50, 50, 50});
++        for (size_t k = 8; k < 12; ++k) busy[k] = {50, 50, 50, 950, 950, 950, 0, 950};
++        const uint32_t boostsBefore = native_cpufreq_boosts;
++        gWindows[0][0x20 / 4] = gWindows[1][0x20 / 4] = gWindows[2][0x20 / 4] = 40; // hardware runs at 768 MHz
++        driveGovernor(busy, [](size_t step) {
++            if (step == 1) native_hid_input_events[6] = native_hid_input_events[6] + 1;
++        });
++        CHECK(native_cpufreq_boosts == boostsBefore + 1);
++        CHECK(field(lineFor(gFrames[12], "version="), "touch_boost") == 1);
++        for (size_t k = 0; k < 12; ++k) {
++            CHECK(afterWindow(k, "d2 ", "vote_khz") == 768000);   // 100 % floor, never the 960 MHz turbo level
++            CHECK(afterWindow(k, "d2 ", "boost_active") == 0);
++        }
++        // A lower floor is still a drop: d1 waits out its 48 ms down-hold, then holds 75 % until the load is back.
++        const size_t d1Touch = firstWindowWhere(0, "d1 ", "vote_khz", 576000);
++        CHECK(d1Touch + 1 < gFrames.size());
++        checkHoldWindow(0, d1Touch, kAlloc[1].downHoldNs);
++        const size_t d1Hot = firstWindowWhere(0, "d1 ", "busy_pm", 950);
++        CHECK(d1Hot > d1Touch && d1Hot < 12);
++        for (size_t k = d1Touch; k < d1Hot; ++k) CHECK(afterWindow(k, "d1 ", "vote_khz") == 576000);
++        for (size_t k = d1Hot; k < 12; ++k) CHECK(afterWindow(k, "d1 ", "vote_khz") == 768000);  // the load still reaches the top
++        // d0 has no touch floor at all: it only waits out its own 64 ms down-hold on the way to the demand level.
++        const size_t d0Drop = firstWindowWhere(0, "d0 ", "vote_khz", 300000);
++        CHECK(d0Drop + 1 < gFrames.size());
++        checkHoldWindow(0, d0Drop, kAlloc[0].downHoldNs);
++        for (size_t k = d0Drop; k < 12; ++k) CHECK(afterWindow(k, "d0 ", "vote_khz") == 300000);
++    }
++
++    // (b) Quiet floors: d1 holds 40 % of 768 for 128 ms, d2 holds 50 % for 192 ms, then both fall to the minimum.
++    {
++        driveGovernor(repeatedWindows(20, {50, 50, 50, 50, 50, 50, 50, 50}));
++        for (size_t k = 0; k < gFrames.size(); ++k) {
++            if (frameTimeNs(0, k) < kAlloc[1].quietHoldNs) CHECK(afterWindow(k, "d1 ", "vote_khz") >= 384000);
++            if (frameTimeNs(0, k) < kAlloc[2].quietHoldNs) CHECK(afterWindow(k, "d2 ", "vote_khz") >= 384000);
++        }
++        const size_t d1Floor = firstWindowWhere(0, "d1 ", "vote_khz", 300000);
++        const size_t d2Floor = firstWindowWhere(0, "d2 ", "vote_khz", 300000);
++        CHECK(d1Floor + 1 < gFrames.size() && d2Floor + 1 < gFrames.size());
++        // The floor gives way only after the quiet hold and then d1's own 48 ms / d2's 64 ms down-hold.
++        CHECK(frameTimeNs(0, d1Floor) <= kAlloc[1].quietHoldNs + kAlloc[1].downHoldNs + 16000000ull);
++        CHECK(frameTimeNs(0, d2Floor) <= kAlloc[2].quietHoldNs + kAlloc[2].downHoldNs + 16000000ull);
++        CHECK(afterWindow(19, "d0 ", "vote_khz") == 300000);
++        CHECK(afterWindow(19, "d1 ", "vote_khz") == 300000);
++        CHECK(afterWindow(19, "d2 ", "vote_khz") == 300000);
++    }
++
++    // (c) BusyAverage: a rising share is used at once, a falling one is damped 4:1 while the snapshot stays raw.
++    {
++        BusyAverage avg;
++        CHECK(avg.update(800) == 800);
++        CHECK(avg.update(0) == 600);
++        CHECK(avg.update(0) == 450);
++        CHECK(avg.update(0) == 337);
++        CHECK(avg.update(1000) == 1000);
++        CHECK(avg.update(400) == 850);
++        avg.reset();
++        CHECK(avg.update(0) == 0 && avg.update(250) == 250);
++
++        std::vector<std::array<uint32_t, 8>> busy = repeatedWindows(26, {50, 50, 50, 50, 50, 50, 50, 50});
++        busy[0] = {50, 50, 50, 50, 50, 50, 50, 800};
++        for (size_t k = 1; k <= 3; ++k) busy[k] = {50, 50, 50, 50, 50, 50, 50, 200};
++        gWindows[2][0x20 / 4] = 40;
++        driveGovernor(busy);
++        const size_t d2Peak = firstWindowWhere(0, "d2 ", "busy_pm", 800);
++        CHECK(d2Peak < gFrames.size());
++        CHECK(afterWindow(d2Peak, "d2 ", "vote_khz") == 768000);
++        const size_t d2Raw = firstWindowWhere(d2Peak + 1, "d2 ", "busy_pm", 200);
++        CHECK(d2Raw < gFrames.size());
++        CHECK(afterWindow(d2Raw, "d2 ", "vote_khz") == 768000);   // published raw 200, but the damped target still asks for the top
++        const size_t d2Down = firstWindowWhere(d2Raw + 1, "d2 ", "vote_khz", 300000);
++        CHECK(d2Down < gFrames.size());
++        CHECK(afterWindow(25, "d2 ", "vote_khz") == 300000);     // the decay, the 192 ms quiet hold and the down-hold ran out
++        for (size_t k = 0; k < gFrames.size(); ++k) CHECK(coherentSnapshot(gFrames[k]));
++    }
++
++    // (d) d1's multi-core margin: 3 of 4 CPUs at >= 600 per mille and >= 80 C relax 1.30x to 1.15x.
++    {
++        const std::array<uint32_t, 8> threeCores = {50, 50, 50, 600, 600, 600, 0, 50};
++        const std::array<uint32_t, 8> twoCores = {50, 50, 50, 600, 600, 0, 0, 50};
++        native_thermal_now[0] = 60000;
++        native_thermal_now[2] = 60000;
++        native_thermal_now[1] = 82000;
++        driveGovernor(repeatedWindows(12, threeCores));
++        const size_t d1Margin = firstWindowWhere(0, "d1 ", "vote_khz", 576000);
++        CHECK(d1Margin + 1 < gFrames.size());
++        checkHoldWindow(0, d1Margin, kAlloc[1].downHoldNs);
++        for (size_t k = 0; k < d1Margin; ++k) CHECK(afterWindow(k, "d1 ", "vote_khz") == 768000);
++        for (size_t k = d1Margin; k < 12; ++k) CHECK(afterWindow(k, "d1 ", "vote_khz") == 576000);
++        native_thermal_now[1] = 70000;
++        driveGovernor(repeatedWindows(12, threeCores));
++        for (size_t k = 0; k < 12; ++k) CHECK(afterWindow(k, "d1 ", "vote_khz") == 768000);   // cool: 1.30x
++        native_thermal_now[1] = 82000;
++        driveGovernor(repeatedWindows(12, twoCores));
++        for (size_t k = 0; k < 12; ++k) CHECK(afterWindow(k, "d1 ", "vote_khz") == 768000);   // two cores: 1.30x
++    }
++
++    cleanup();
++    return 0;
++}
++
++// The 85 C pre-cap and its 82..85 C hysteresis, the 90 C latch, the over-temp urgency that must bypass the down-hold, the
++// fail-safe retention on a stale sample and the LMh closed loop's one-level-per-256 ms recovery.
++static int thermalHysteresisLmhTest() {
++    using namespace sheng_cpufreq_policy;
++
++    // The ramp and the latch arithmetic, straight from the policy.
++    ThermalCap cap;
++    CHECK(cap.update(84000, 100u) && cap.pct == 100u && !cap.preLatched && !cap.urgent);
++    CHECK(cap.update(85000, 100u) && cap.pct == 100u && cap.preLatched && !cap.urgent);   // 85 C itself only opens the band
++    CHECK(cap.update(86000, 100u) && cap.pct == 93u && cap.urgent);
++    CHECK(cap.update(89999, 100u) && cap.pct == 86u);
++    CHECK(cap.update(90000, thermalRawPercent(90000, false)) && cap.pct == 75u && cap.hotLatched);
++    CHECK(cap.update(92500, thermalRawPercent(92500, false)) && cap.pct == 63u);
++    CHECK(cap.update(95000, 50u) && cap.pct == 50u);
++    CHECK(cap.update(88000, 100u) && cap.pct == 75u && cap.hotLatched);    // the 90 C latch holds 75 % down to 87 C
++    CHECK(cap.update(86900, 100u) && cap.pct == 92u && !cap.hotLatched);   // 86.9 C leaves it, back to the ramp
++    CHECK(cap.update(83000, 100u) && cap.pct == 95u && cap.preLatched);    // the 82..85 C band keeps 95 %
++    CHECK(cap.update(81999, 100u) && cap.pct == 100u && !cap.preLatched);  // below 82 C releases
++
++    // The over-temp cap (75 %) composes with the pre-cap by taking the tighter one, and stays urgent at any temperature.
++    ThermalCap over;
++    CHECK(over.update(86000, 100u) && over.pct == 93u);
++    CHECK(over.update(86000, 75u) && over.pct == 75u && over.urgent);   // never relaxed back to 93 %
++    CHECK(over.update(70000, 75u) && over.pct == 75u && over.urgent && !over.preLatched);
++    CHECK(!over.update(kThermalNoneMc, 100u) && over.pct == 75u && over.urgent);   // a stale reading keeps both
++    over.reset();
++    CHECK(over.pct == 100u && !over.urgent && !over.preLatched && !over.hotLatched);
++
++    initWindows();
++    configure(4);
++    thermalSet(60000, 60000, 60000);
++    sheng_cpufreq_probe();
++
++    // 1. The ramp through the governor: 93 % -> 85 % keeps the X3 at 576 MHz, 90+ C drops it, 88 C still holds 75 %,
++    //    83.999 C returns to the 95 % band and 81.999 C releases to the full non-turbo level.
++    {
++        static const int32_t mc[7] = {86000, 89999, 92000, 95000, 88000, 83999, 81999};
++        gWindows[2][0x20 / 4] = 40;   // the hardware runs at 768 MHz
++        driveGovernor(repeatedWindows(7, {50, 50, 50, 50, 50, 50, 50, 950}), [](size_t step) {
++            native_thermal_now[2] = mc[step < 7 ? step : 6];
++        });
++        CHECK(afterWindow(0, "d2 ", "vote_khz") == 576000);   // 93 % of 768 MHz
++        CHECK(afterWindow(1, "d2 ", "vote_khz") == 576000);   // 85 % of 768 MHz is still above 576
++        CHECK(afterWindow(2, "d2 ", "vote_khz") == 384000);   // 65 %
++        CHECK(afterWindow(3, "d2 ", "vote_khz") == 384000);   // 50 %
++        CHECK(afterWindow(4, "d2 ", "vote_khz") == 576000);   // 88 C: the 90 C latch holds 75 %
++        CHECK(afterWindow(5, "d2 ", "vote_khz") == 576000);   // 83.999 C: the 82..85 C band holds 95 %
++        CHECK(afterWindow(6, "d2 ", "vote_khz") == 768000);   // 81.999 C: released
++    }
++
++    // 2. A 70 C over-temp event composes with the pre-cap and is urgent: it must not wait for the 64 ms down-hold.
++    {
++        native_thermal_now[2] = 70000;
++        native_thermal_over[0] = 1;
++        driveGovernor(repeatedWindows(1, {50, 50, 50, 50, 50, 50, 50, 950}));
++        CHECK(afterWindow(0, "d2 ", "vote_khz") == 576000);   // 75 % in the very first window
++        native_thermal_over[0] = 0;
++        driveGovernor(repeatedWindows(1, {50, 50, 50, 50, 50, 50, 50, 950}));
++        CHECK(afterWindow(0, "d2 ", "vote_khz") == 768000);
++    }
++
++    // 3. A stalled thermal snapshot (> 2 s) keeps the last cap instead of releasing a hot cluster to 100 %.
++    {
++        thermalSet(92000, 92000, 92000);
++        uint64_t sampleNs = 0;
++        absolutetime_to_nanoseconds(mach_absolute_time(), &sampleNs);
++        gThermalSampleNsOverride = sampleNs;
++        gThermalFreezeSampleNs = true;
++        driveGovernor(repeatedWindows(7, {50, 50, 50, 50, 50, 50, 50, 950}), [](size_t step) {
++            if (step >= 1 && step <= 3) gSleepMsOverride = 900;   // age the frozen sample past the 2 s cap window
++            if (step == 5) {
++                gThermalFreezeSampleNs = false;
++                native_thermal_now[0] = 60000;
++                native_thermal_now[1] = 60000;
++                native_thermal_now[2] = 60000;
++            }
++        });
++        for (size_t k = 0; k <= 4; ++k) CHECK(afterWindow(k, "d2 ", "vote_khz") == 384000);   // 65 %, then retained
++        CHECK(afterWindow(5, "d2 ", "vote_khz") == 768000);   // a fresh 60 C reading releases
++    }
++
++    // 4. LMh with cpufreq-boost=0: the latch is still cleared and counted, and after the clamp the vote recovers one level
++    //    per 256 ms instead of bouncing back to 768 MHz on the next 8 ms window.
++    {
++        thermalSet(70000, 70000, 70000);
++        gWindows[2][0x20 / 4] = 20;   // the limiter holds the hardware at 384 MHz
++        gWindows[2][0x308 / 4] = 0;
++        gWindows[2][0x320 / 4] = 0;
++        native_thermal_lmh[2][7] = 1;
++        const uint32_t lmhBefore = native_cpufreq_lmh[2];
++        driveGovernor(repeatedWindows(100, {50, 50, 50, 50, 50, 50, 50, 950}), [](size_t step) {
++            if (step == 1) native_thermal_lmh[2][7] = 0;   // the governor already cleared the latch in window 0
++            if (step >= 1) {
++                // The hardware follows the vote again, so the closed loop sees tracking and may step up.
++                const uint32_t voted = field(lineFor(snapshot(), "d2 "), "vote_khz");
++                gWindows[2][0x20 / 4] = voted / kXoKHz;
++            }
++        });
++        CHECK(gWindows[2][0x308 / 4] == kIntrClrLmh);
++        CHECK(native_cpufreq_lmh[2] == lmhBefore + 1);
++        CHECK(gWindows[2][0x320 / 4] == 3);
++        const size_t step1 = firstWindowAtLeast(2, "d2 ", "vote_khz", 500000);
++        CHECK(step1 >= 30 && step1 <= 36);   // 256 ms of 8 ms windows
++        for (size_t k = 0; k < step1; ++k) CHECK(afterWindow(k, "d2 ", "vote_khz") == 384000);  // no 8 ms bounce
++        CHECK(afterWindow(step1, "d2 ", "vote_khz") == 576000);
++        const size_t step2 = firstWindowAtLeast(step1 + 1, "d2 ", "vote_khz", 700000);
++        CHECK(step2 >= step1 + 31 && step2 <= step1 + 33);
++        CHECK(afterWindow(step2, "d2 ", "vote_khz") == 768000);
++        CHECK(afterWindow(99, "d2 ", "vote_khz") == 768000);
++    }
++
++    cleanup();
++    return 0;
++}
++
++// Mode 4's L3 follows the domain demand and the thermal caps unless cpufreq-l3-dyn=0 pins it to the static top vote.
++static int dynamicL3ScalingTest() {
++    // 0. With no cpufreq-l3-dyn argument the production default is 0, so a default boot keeps the static highest L3 vote.
++    initWindows();
++    configure(4);
++    gBootArgs[9] = 0;
++    gBootArgPresent[9] = false;
++    thermalSet(60000, 60000, 60000);
++    sheng_cpufreq_probe();
++    CHECK(!gL3DynEnabled);
++    CHECK(field(lineFor(snapshot(), "l3 "), "vote_khz") == 960000);
++    rearmProbe();
++
++    // 1. cpufreq-l3-dyn=0 explicitly: mode 4 keeps the static highest L3 vote (960 MHz) whatever the domains do.
++    configure(4, 0, 0, 0, 0, 0, /*l3Dyn*/ 0, /*eMin*/ 900, /*hidBoost*/ 0);
++    thermalSet(60000, 60000, 60000);
++    sheng_cpufreq_probe();
++    CHECK(!gL3DynEnabled && !gHidBoost && gEFloorKHz == 900000);
++    CHECK(gWindows[3][0x90 / 4] == 4);
++    CHECK(field(lineFor(snapshot(), "l3 "), "vote_khz") == 960000);
++    driveGovernor(repeatedWindows(12, {0, 0, 0, 0, 0, 0, 0, 0}));
++    for (size_t k = 0; k < 12; ++k) {
++        CHECK(afterWindow(k, "l3 ", "vote_khz") == 960000);
++        CHECK(afterWindow(k, "l3 ", "vote_valid") == 1);
++    }
++
++    // 2. cpufreq-l3-dyn=1 explicitly: the L3 drops once the domains are all idle for 128 ms, follows them down, rises in the
++    //    same window when the X3 goes hot, and follows a thermal cap without waiting for the 128 ms hold.
++    rearmProbe();
++    configure(4, 0, 0, 0, 0, 0, /*l3Dyn*/ 1);
++    thermalSet(60000, 60000, 60000);
++    sheng_cpufreq_probe();
++    CHECK(gL3DynEnabled && gHidBoost && gEFloorKHz == 768000);
++    CHECK(field(lineFor(snapshot(), "l3 "), "vote_khz") == 960000);
++    {
++        std::vector<std::array<uint32_t, 8>> busy = repeatedWindows(30, {0, 0, 0, 0, 0, 0, 0, 0});
++        for (size_t k = 26; k < 30; ++k) busy[k] = {0, 0, 0, 0, 0, 0, 0, 950};
++        driveGovernor(busy);
++        CHECK(afterWindow(0, "l3 ", "vote_khz") == 960000);
++        CHECK(afterWindow(7, "l3 ", "vote_khz") == 960000);   // the 128 ms idle hold has not run out yet
++        CHECK(afterWindow(8, "l3 ", "vote_khz") == 384000);   // dynamic: dropped with the domains
++        CHECK(afterWindow(23, "l3 ", "vote_khz") == 384000);
++        CHECK(afterWindow(24, "l3 ", "vote_khz") == 300000);  // a second 128 ms hold, then the minimum
++        CHECK(afterWindow(26, "l3 ", "vote_khz") == 960000);   // the X3 is hot: raised in this same window
++        CHECK(afterWindow(29, "l3 ", "vote_khz") == 960000);
++    }
++    {
++        gWindows[2][0x20 / 4] = 40;   // the X3 runs at 768 MHz, so the LMh loop sees tracking and leaves the cap to decide
++        driveGovernor(repeatedWindows(6, {50, 50, 50, 50, 50, 50, 50, 950}), [](size_t step) {
++            if (step == 3) native_thermal_now[2] = 90000;   // 75 % cap on the X3
++        });
++        const size_t d2Cap = firstWindowWhere(0, "d2 ", "vote_khz", 576000);
++        CHECK(d2Cap < gFrames.size());
++        for (size_t k = 0; k < d2Cap; ++k) CHECK(afterWindow(k, "l3 ", "vote_khz") == 960000);
++        CHECK(afterWindow(d2Cap, "d2 ", "vote_khz") == 576000);   // 75 % of the 768 MHz ceiling
++        CHECK(afterWindow(d2Cap, "l3 ", "vote_khz") == 576000);   // thermal: no 128 ms hold
++    }
++
++    cleanup();
++    return 0;
++}
++
++// Hot-plug, idle-counter rollback, suspend resynchronisation, cluster re-enable and the MemBCM in-flight timeout.
++static int offlineSuspendRecoveryTest() {
++    initWindows();
++    configure(4);
++    thermalSet(60000, 60000, 60000);
++    sheng_cpufreq_probe();
++
++    // 1. An offline CPU reads as 0 % busy (even though its idle counter is not advancing) and never pins d1; the first
++    //    window after it comes back derives no interval and is not reported as 100 % busy.
++    {
++        gOfflineMask = 1u << 5;
++        for (unsigned c = 0; c < 8; ++c) gIdle[c].store(rawForNs(10000000000ull), std::memory_order_relaxed);
++        driveGovernor(repeatedWindows(12, {50, 50, 50, 330, 330, 330, 330, 50}), [](size_t step) {
++            if (step == 8) gOfflineMask = 0;   // CPU 5 comes back for window 8
++        });
++        for (size_t k = 0; k <= 8; ++k) CHECK(cpuFields(gFrames[k])[5] == 0);
++        CHECK(cpuFields(gFrames[9])[5] == 330);   // the first window back has a real interval, and it is not 100 %
++        CHECK(afterWindow(0, "d1 ", "busy_pm") == 330);
++        for (size_t k = 0; k <= 2; ++k) CHECK(afterWindow(k, "d1 ", "vote_khz") == 768000);   // 48 ms down-hold
++        for (size_t k = 3; k < 12; ++k) CHECK(afterWindow(k, "d1 ", "vote_khz") == 384000);     // the domain is not pinned
++        CHECK(afterWindow(9, "d1 ", "vote_khz") == 384000);
++        gOfflineMask = 0;
++    }
++
++    // 2. A counter that went backwards is 0 % busy for that window, not 100 %.
++    {
++        for (unsigned c = 0; c < 8; ++c) gIdle[c].store(rawForNs(10000000000ull), std::memory_order_relaxed);
++        driveGovernor(repeatedWindows(8, {50, 50, 50, 50, 50, 50, 50, 50}), [](size_t step) {
++            if (step == 4) gIdleRewind[3] = rawForNs(20000000ull);   // 20 ms back: more than one window's idle advance
++        });
++        CHECK(cpuFields(gFrames[3])[3] == 50);
++        CHECK(cpuFields(gFrames[4])[3] == 0);    // the rolled-back window is 0 %, not 100 %
++        CHECK(cpuFields(gFrames[5])[3] == 50);   // resynchronised
++        CHECK(afterWindow(4, "d1 ", "busy_pm") == 50);
++        CHECK(afterWindow(5, "d1 ", "vote_khz") == 384000);
++    }
++
++    gWindows[1][0x20 / 4] = 40;   // the M cluster runs at 768 MHz, so the LMh loop sees tracking and does not clamp
++    // 3. A suspend-sized window (> 1 s) derives no busy share, publishes nothing and drops every vote; the next normal
++    //    window re-votes cleanly from the top level.
++    {
++        driveGovernor(repeatedWindows(8, {950, 950, 950, 950, 950, 950, 950, 950}), [](size_t step) {
++            if (step == 4) gSleepMsOverride = 1500;
++        });
++        CHECK(afterWindow(3, "d1 ", "vote_khz") == 768000);
++        // The >1 s window published nothing: the sequence stands still while it is resynchronised.
++        CHECK(field(lineFor(gFrames[4], "version="), "sequence") == field(lineFor(gFrames[3], "version="), "sequence"));
++        CHECK(field(lineFor(gFrames[5], "version="), "sequence") == field(lineFor(gFrames[4], "version="), "sequence") + 1);
++        CHECK(afterWindow(5, "d1 ", "vote_khz") == 768000);   // clean re-vote from the top level
++        CHECK(afterWindow(5, "l3 ", "vote_khz") == 960000);
++        for (size_t k = 5; k < gFrames.size(); ++k) CHECK(afterWindow(k, "d1 ", "vote_khz") == 768000);
++        CHECK(gWindows[1][0x320 / 4] == 3);
++    }
++
++    // 4. A cluster that reads enable 0 loses its state and is rebuilt on enable 1.
++    {
++        driveGovernor(repeatedWindows(6, {50, 50, 50, 50, 50, 50, 50, 50}), [](size_t step) {
++            if (step == 2) gWindows[1][0x0 / 4] = 0;
++            if (step == 4) gWindows[1][0x0 / 4] = 1;
++        });
++        CHECK(afterWindow(1, "d1 ", "enabled") == 1 && afterWindow(1, "d1 ", "vote_valid") == 1);
++        CHECK(afterWindow(2, "d1 ", "enabled") == 0 && afterWindow(2, "d1 ", "vote_valid") == 0);
++        CHECK(afterWindow(3, "d1 ", "enabled") == 0 && afterWindow(3, "d1 ", "vote_valid") == 0);
++        CHECK(afterWindow(4, "d1 ", "enabled") == 1 && afterWindow(4, "d1 ", "vote_valid") == 1);
++        CHECK(afterWindow(4, "d1 ", "vote_khz") == 768000);
++        CHECK(afterWindow(5, "d1 ", "vote_khz") == 768000);
++        CHECK(gWindows[1][0x320 / 4] == 3);
++    }
++
++    // 5. The MemBCM in-flight TCS is held while the hardware still has time (400 ms) and forced out past 500 ms, releasing
++    //    the shared TCS and the AppsSMMU lock, without publishing a vote.
++    {
++        std::vector<uint32_t> rsc(kRscSize / 4, 0);
++        rsc[0] = 3u << 16;
++        gMemBcm = {};
++        gMemBcm.rscVa = reinterpret_cast<uintptr_t>(rsc.data());
++        gMemBcm.layout = qcom_rsc_layout(rsc[0]);
++        gMemBcm.sh0 = {0x10000u, 4200000u, 8, 0, true};
++        gMemBcm.mc0 = {0x20000u, 4200000u, 8, 1, true};
++        gMemBcm.ready = true;
++        const uint32_t tcsBase = kRscTcsOffset + gMemBcm.layout.tcs_stride * kRscSharedTcs;
++        const uint32_t cmdEnableIdx = (tcsBase + gMemBcm.layout.cmd_enable) / 4;
++        rsc[cmdEnableIdx] = 3u;
++        CHECK(sm8550_apps_smmu_lock());
++        gMemBcm.inFlight = true;
++        gMemBcm.inFlightCmds = 2;
++        gMemBcm.tier = 0;
++        gMemBcm.inFlightStartNs = machNowNs() - 400000000ull;
++        const unsigned sends = gMemBcm.sends;
++        driveGovernor(repeatedWindows(8, {0, 0, 0, 0, 0, 0, 0, 0}), [](size_t step) {
++            if (step == 6) {
++                CHECK(gMemBcm.inFlight && hostSharedHeld && gMemBcm.sends == 0);
++                gMemBcm.inFlightStartNs = machNowNs() - 520000000ull;
++            }
++        });
++        CHECK(!gMemBcm.inFlight && !gMemBcm.inFlightCmds && !hostSharedHeld);
++        CHECK(gMemBcm.sends == sends);   // a forced cleanup publishes nothing
++        CHECK(rsc[cmdEnableIdx] == 0u);
++        gMemBcm = {};
++    }
++
++    cleanup();
++    return 0;
++}
++
++static int memBcmCompletionTest() {
++    initWindows();
++    // Allocate a fake RSC v3 register window (0x10000 bytes).
++    std::vector<uint32_t> rsc(kRscSize / 4, 0);
++    rsc[0] = 3u << 16; // RSC major version 3
++    gMemBcm = {};
++    gMemBcm.rscVa = reinterpret_cast<uintptr_t>(rsc.data());
++    gMemBcm.layout = qcom_rsc_layout(rsc[0]);
++    gMemBcm.sh0 = {0x10000u, 4200000u, 8, 0, true};
++    gMemBcm.mc0 = {0x20000u, 4200000u, 8, 1, true};
++    gMemBcm.ready = true;
++
++    const uint32_t tcsBase = kRscTcsOffset + gMemBcm.layout.tcs_stride * kRscSharedTcs;
++    const uint32_t statusIdx = (tcsBase + gMemBcm.layout.status) / 4;
++    const uint32_t cmdEnableIdx = (tcsBase + gMemBcm.layout.cmd_enable) / 4;
++    const uint32_t ctrlIdx = (tcsBase + gMemBcm.layout.control) / 4;
++    const uint32_t cmd0StatusIdx = (tcsBase + gMemBcm.layout.cmd_data + 4u) / 4;
++    const uint32_t cmd1StatusIdx = (tcsBase + gMemBcm.layout.cmd_stride + gMemBcm.layout.cmd_data + 4u) / 4;
++    const uint32_t irqStatusIdx = (kRscTcsOffset + gMemBcm.layout.irq_status) / 4;
++
++    // 1. Hardware busy (irq_status=0, status=0): must time out after 10 sleeps, leave inFlight=true and TCS untouched.
++    gBusySchedule.assign(20, {0, 0, 0, 0, 0, 0, 0, 0});
++    gSleepCalls = 0;
++    CHECK(!applyMemBcmTier(2));
++    CHECK(gSleepCalls == 10);
++    CHECK(gMemBcm.inFlight && gMemBcm.inFlightCmds == 2);
++    CHECK(hostSharedHeld && !sm8550_apps_smmu_lock());
++    CHECK(gMemBcm.tier == 0 && gMemBcm.sends == 0);
++    CHECK(rsc[cmdEnableIdx] == 3u);
++
++    // 2. Controller idle bit set, but only 1 of 2 commands has CMD_STATUS_COMPL -> still incomplete.
++    rsc[statusIdx] = 1u;
++    rsc[cmd0StatusIdx] = 1u << 16;
++    rsc[cmd1StatusIdx] = 0u;
++    reclaimMemBcmInFlight();
++    CHECK(gMemBcm.inFlight && rsc[cmdEnableIdx] == 3u);
++    CHECK(!applyMemBcmTier(2));
++    CHECK(gMemBcm.inFlight && gMemBcm.sends == 0);
++
++    // 3. Both commands report CMD_STATUS_COMPL with irq_status still 0 (IRQ_ENABLE bit 2 off on SM8550) -> reclaim succeeds.
++    rsc[cmd1StatusIdx] = 1u << 16;
++    reclaimMemBcmInFlight();
++    CHECK(!gMemBcm.inFlight && gMemBcm.inFlightCmds == 0);
++    CHECK(!hostSharedHeld && gMemBcm.tier == 2 && gMemBcm.sends == 1);
++    CHECK(rsc[cmdEnableIdx] == 0u && rsc[ctrlIdx] == 0u);
++
++    // 4. Subsequent tier 2 vote completes via status + CMD_STATUS_COMPL (irq_status=0) with 0 sleeps.
++    gSleepCalls = 0;
++    CHECK(applyMemBcmTier(2));
++    CHECK(gSleepCalls == 0);
++    CHECK(!gMemBcm.inFlight && gMemBcm.tier == 2 && gMemBcm.sends == 2);
++    CHECK(gMemBcm.mc0Vote == 16381u && gMemBcm.sh0Vote == 16381u);
++    CHECK(rsc[cmdEnableIdx] == 0u && rsc[ctrlIdx] == 0u);
++
++    // 5. Completion via irq_status bit 2 still succeeds even when status/cmd_status are 0.
++    rsc[statusIdx] = 0u;
++    rsc[cmd0StatusIdx] = 0u;
++    rsc[cmd1StatusIdx] = 0u;
++    rsc[irqStatusIdx] = 1u << kRscSharedTcs;
++    CHECK(applyMemBcmTier(1));
++    CHECK(!gMemBcm.inFlight && gMemBcm.tier == 1 && gMemBcm.sends == 3);
++    CHECK(gMemBcm.mc0Vote == 8191u && gMemBcm.sh0Vote == 8191u);
++    // 5b. With SM8550 ACV BCM present, tier 2 votes ACV perfmode=8 (BIT(3)) and tier 0 clears it.
++    gMemBcm.acv = {0x30000u, 1u, 1, 2, true};
++    CHECK(applyMemBcmTier(2));
++    CHECK(!gMemBcm.inFlight && gMemBcm.tier == 2 && gMemBcm.acvVote == 8u);
++    CHECK(applyMemBcmTier(0));
++    CHECK(!gMemBcm.inFlight && gMemBcm.tier == 0 && gMemBcm.acvVote == 0u);
++    gMemBcm.acv = {};
++    // 5c. Monotonic thermalCapPercent boundary checks (89999/90000/90001/92500/95000).
++    CHECK(thermalCapPercent(89999, false) == 100u);
++    CHECK(thermalCapPercent(89999, true) == 75u);
++    CHECK(thermalCapPercent(90000, false) == 75u);
++    CHECK(thermalCapPercent(90001, false) == 75u);
++    CHECK(thermalCapPercent(92500, false) == 63u);
++    CHECK(thermalCapPercent(95000, false) == 50u);
++    CHECK(thermalCapPercent(99000, false) == 50u);
++    CHECK(thermalCapPercent(90000, false) >= thermalCapPercent(90001, false));
++    CHECK(thermalCapPercent(90001, false) >= thermalCapPercent(92500, false));
++    CHECK(thermalCapPercent(92500, false) >= thermalCapPercent(95000, false));
++
++    CHECK(applyMemBcmTier(0));
++    CHECK(gMemBcm.tier == 0 && gMemBcm.mc0Vote == 0 && gMemBcm.sh0Vote == 0);
++    CHECK(!hostSharedHeld);
++    gMemBcm = {};
++    cleanup();
++    return 0;
++}
++
++int main(int argc, char **argv) {
++    if (argc != 2) return 2;
++    const std::string scenario(argv[1]);
++    int result = 1;
++    if (scenario == "disabled") result = disabledTest();
++    else if (scenario == "lock-failure") result = lockFailureTest();
++    else if (scenario == "mode1") result = mode1Test();
++    else if (scenario == "mode2") result = mode2Test();
++    else if (scenario == "mode3") result = mode3Test();
++    else if (scenario == "no-thread") result = noThreadTest();
++    else if (scenario == "mode4") result = mode4Test();
++    else if (scenario == "lut-full-preserved") result = fullLutPreservedTest();
++    else if (scenario == "boost-default-off") result = boostDefaultOffTest();
++    else if (scenario == "boost-thermal-gate") result = boostThermalGateTest();
++    else if (scenario == "mem-bcm-completion") result = memBcmCompletionTest();
++    else if (scenario == "domain-alloc-policy") result = domainAllocPolicyTest();
++    else if (scenario == "thermal-hysteresis-lmh") result = thermalHysteresisLmhTest();
++    else if (scenario == "dynamic-l3-scaling") result = dynamicL3ScalingTest();
++    else if (scenario == "offline-suspend-recovery") result = offlineSuspendRecoveryTest();
++    else { std::fprintf(stderr, "unknown scenario: %s\n", argv[1]); return 2; }
++    std::printf("PASS cpufreq snapshot %s: %u checks\n", scenario.c_str(), checks.load(std::memory_order_relaxed));
++    return result;
++}
+diff --git a/patches/xnu-12377/zzye-sheng-cpu-idle.patch b/patches/xnu-12377/zzye-sheng-cpu-idle.patch
+index 8fcfe19..984cb58 100644
+--- a/patches/xnu-12377/zzye-sheng-cpu-idle.patch
++++ b/patches/xnu-12377/zzye-sheng-cpu-idle.patch
+@@ -1,8 +1,8 @@
+ diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+-index 3e35085f..30cf9666 100644
++index 3e35085f..fbb7b97a 100644
+ --- a/osfmk/kern/processor.c
+ +++ b/osfmk/kern/processor.c
+-@@ -2032,3 +2032,21 @@ sched_perfcontrol_inherit_recommendation_from_tg(__unused perfcontrol_class_t pe
++@@ -2032,3 +2032,43 @@ sched_perfcontrol_inherit_recommendation_from_tg(__unused perfcontrol_class_t pe
+  }
+  
+  #endif /* defined(__arm64__) */
+@@ -24,3 +24,25 @@ index 3e35085f..30cf9666 100644
+ +	recount_processor_usage(&p->pr_recount, &usage, &idle);
+ +	return idle;
+ +}
+++
+++/*
+++ * Board CPU governor helper: whether a CPU is online (started and schedulable), for board code that cannot
+++ * see struct processor.  An off-line, not-yet-started or going-off-line CPU is not online, as is a CPU
+++ * number without a processor, so a caller can tell a CPU whose idle time is not being accounted from a busy one.
+++ */
+++int sheng_cpu_is_online(int cpu);
+++int
+++sheng_cpu_is_online(int cpu)
+++{
+++	if (cpu < 0 || cpu >= MAX_CPUS) {
+++		return 0;
+++	}
+++	processor_t p = processor_array[cpu];
+++	if (p == PROCESSOR_NULL) {
+++		return 0;
+++	}
+++	/* PROCESSOR_SHUTDOWN (1) no longer exists in this XNU; only these three states are schedulable. */
+++	processor_state_t state = p->state;
+++	return state == PROCESSOR_IDLE || state == PROCESSOR_DISPATCHING ||
+++	       state == PROCESSOR_RUNNING;
+++}
+diff --git a/scripts/build-gop-legacy-display-27.py b/scripts/build-gop-legacy-display-27.py
+index 882ce52..0169296 100644
+--- a/scripts/build-gop-legacy-display-27.py
++++ b/scripts/build-gop-legacy-display-27.py
+@@ -894,6 +894,7 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
+            ROOT / 'drivers/GopFramebuffer/NativeTimedPresent.h', source,
+            ROOT / 'scripts' / ABI_PATH.name, keystore_source, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
+            ROOT / f'scripts/hid-device-{BUILD}.json', hid_probe]
++sources += [KITS / name for name in ('CpuFreqPolicy.h', 'CpuFreqProbe.cpp', 'CpuFreqSnapshot.h')]
+ sources += [KITS / name for name in ('BluetoothProbe.cpp', 'BluetoothFirmware.h', 'BluetoothHciTrace.h', 'WcnPower.h')]
+ sources += [ROOT / 'scripts/build-qca-bluetooth.py', BLUETOOTH / 'tools/source-lock.json']
+ sources += [Path(name) for name in json.loads((board_dir / 'qca-bluetooth/report.json').read_text())['source']]
+diff --git a/scripts/check-cpufreq-snapshot-host.py b/scripts/check-cpufreq-snapshot-host.py
+new file mode 100644
+index 0000000..b4d006e
+--- /dev/null
++++ b/scripts/check-cpufreq-snapshot-host.py
+@@ -0,0 +1,201 @@
++#!/usr/bin/env python3
++"""Compile and run host tests against the production CPU-frequency snapshot code."""
++import os
++import importlib.util
++import shutil
++import struct
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++PACKAGE = ROOT / 'package'
++FIXTURE = PACKAGE / 'tests/cpufreq_snapshot_host.cpp'
++EXPORT = PACKAGE / 'BootDiagExport.c'
++
++
++def run(command, **kwargs):
++    result = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, **kwargs)
++    if result.returncode:
++        if result.stdout:
++            print(result.stdout, end='')
++        if result.stderr:
++            print(result.stderr, end='', file=__import__('sys').stderr)
++        raise SystemExit('FAIL: command exited {}'.format(result.returncode))
++    if result.stdout:
++        print(result.stdout, end='')
++    if result.stderr:
++        print(result.stderr, end='', file=__import__('sys').stderr)
++    return result
++
++
++def pick_compiler(variable, preferred, fallback):
++    """CC/CXX when set; clang first, then gcc on Linux."""
++    override = os.environ.get(variable)
++    if override:
++        return override
++    found = shutil.which(preferred)
++    if found:
++        return found
++    found = shutil.which(fallback)
++    if found:
++        return found
++    raise SystemExit('FAIL: neither {} nor {} found; set {}'.format(preferred, fallback, variable))
++
++
++def is_gcc(compiler):
++    try:
++        out = subprocess.run([compiler, '--version'], text=True, stdout=subprocess.PIPE,
++                             stderr=subprocess.PIPE, timeout=10).stdout.lower()
++    except OSError:
++        return False
++    return 'clang' not in out and ('gcc' in out or 'g++' in out)
++
++
++def sysctl_fixture():
++    source = EXPORT.read_text()
++    start = source.index('// The cached CPU sampler is independent of diagnostic export;')
++    lut_decl = source.index('SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq_lut,', start)
++    end = source.index(';\n', lut_decl) + 2
++    production = source[start:end]
++    prefix = r'''#include <errno.h>
++#include <stddef.h>
++#include <string.h>
++struct sysctl_oid { int unused; };
++struct sysctl_req { const void *data; size_t length; };
++#define CTLTYPE_STRING 1u
++#define CTLTYPE_OPAQUE 8u
++#define CTLFLAG_RD 2u
++#define CTLFLAG_LOCKED 4u
++#define OID_AUTO 0
++#define SYSCTL_HANDLER_ARGS (struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++static char host_output[2048];
++static size_t host_length;
++static int host_sysctl_out(struct sysctl_req *req, const void *data, size_t length) {
++  if (length > sizeof host_output) return EOVERFLOW;
++  memcpy(host_output, data, length);
++  host_length = length;
++  req->data = host_output;
++  req->length = length;
++  return 0;
++}
++#define SYSCTL_OUT(req, data, length) host_sysctl_out((req), (data), (length))
++#define HOST_JOIN_INNER(a, b) a##b
++#define HOST_JOIN(a, b) HOST_JOIN_INNER(a, b)
++#define SYSCTL_PROC(_a,_b,_c,flags,_e,_f,handler,_g,_h) \
++  static int (*const HOST_JOIN(host_handler_, _c))(struct sysctl_oid *, void *, int, struct sysctl_req *) = handler; \
++  static const unsigned HOST_JOIN(host_flags_, _c) = (flags)
++'''
++    suffix = r'''
++int host_sysctl_test(void) {
++  if (host_flags_unixnu_cpufreq != (CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED)) return 1;
++  struct sysctl_req req = {0};
++  if (host_handler_unixnu_cpufreq(0, 0, 0, &req)) return 2;
++  if (req.data != host_output || req.length != host_length || !host_length) return 3;
++  if (host_output[host_length - 1] != '\0') return 4;
++  if (strlen(host_output) + 1 != host_length) return 5;
++  return 0;
++}
++int host_sysctl_lut_test(void) {
++  if (host_flags_unixnu_cpufreq_lut != (CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED)) return 1;
++  struct sysctl_req req = {0};
++  if (host_handler_unixnu_cpufreq_lut(0, 0, 0, &req)) return 2;
++  if (req.data != host_output || req.length != sizeof(sheng_cpufreq_lut_snapshot)) return 3;
++  sheng_cpufreq_lut_snapshot snapshot;
++  memcpy(&snapshot, req.data, sizeof snapshot);
++  if (snapshot.version != SHENG_CPUFREQ_LUT_VERSION || snapshot.byte_size != sizeof snapshot) return 4;
++  return 0;
++}
++'''
++    return prefix + production + suffix
++
++
++def check_decoder():
++    decoder_path = ROOT / 'scripts/decode-cpufreq-lut.py'
++    spec = importlib.util.spec_from_file_location('decode_cpufreq_lut', decoder_path)
++    decoder = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(decoder)
++    rows_with_candidate = [0, 0] + [((1 << 30) | (2 << 16) | i) for i in range(3, 41)]
++    rows_without_candidate = [((1 << 30) | (2 << 16) | i) for i in range(1, 41)]
++    packed_domains = [
++        decoder.DOMAIN.pack(7, 40, 0, 3, 0x17D91000, 123456, 1, *rows_with_candidate),
++        decoder.DOMAIN.pack(3, 40, 3, 4, 0x17D92000, 123457, decoder.NO_DUPLICATE_INDEX, *rows_without_candidate),
++        decoder.DOMAIN.pack(0, 0, 0, 0, 0, 0, decoder.NO_DUPLICATE_INDEX, *([0] * 40)),
++    ]
++    size = decoder.HEADER.size + decoder.DOMAINS * decoder.DOMAIN.size
++    data = decoder.HEADER.pack(decoder.VERSION, size, decoder.DOMAINS, decoder.ENTRIES) + b''.join(packed_domains)
++    parsed = decoder.parse(data)
++    assert len(parsed[0]['rows']) == 40 and parsed[0]['duplicate_frequency_index'] == 1
++    assert parsed[0]['rows'][0] == parsed[0]['rows'][1] == 0
++    assert decoder.frequency_khz(parsed[0]['rows'][0]) == 300_000
++    assert parsed[1]['duplicate_frequency_index'] is None and len(parsed[1]['rows']) == 40
++    assert not parsed[2]['rows'] and parsed[2]['duplicate_frequency_index'] is None
++    with tempfile.TemporaryDirectory(prefix='cpufreq-lut-decode-') as temp:
++        snapshot_path = Path(temp) / 'snapshot.bin'
++        snapshot_path.write_bytes(data)
++        decoded = subprocess.run([sys.executable, str(decoder_path), str(snapshot_path)],
++                                 text=True, capture_output=True, timeout=10)
++        if decoded.returncode:
++            raise SystemExit('FAIL: LUT decoder CLI: ' + decoded.stderr.strip())
++        assert 'version=2 domains=3 entries_per_domain=40' in decoded.stdout
++        assert 'duplicate_frequency_index=1' in decoded.stdout
++        assert '0 39 40020028' in decoded.stdout
++    bad = decoder.DOMAIN.pack(7, 40, 0, 3, 0x17D91000, 123456, 40, *rows_with_candidate)
++    try:
++        decoder.parse(decoder.HEADER.pack(decoder.VERSION, size, decoder.DOMAINS, decoder.ENTRIES) + bad + b''.join(packed_domains[1:]))
++    except ValueError:
++        pass
++    else:
++        raise SystemExit('FAIL: decoder accepted an out-of-range duplicate-frequency candidate')
++    print('PASS: LUT decoder ABI v2, complete rows, candidate marker and malformed-index rejection')
++
++
++with tempfile.TemporaryDirectory(prefix='cpufreq-snapshot-host-') as temp:
++    temp = Path(temp)
++    fake = temp / 'fake'
++    for header in ('IOKit/IOService.h', 'IOKit/IOLib.h', 'IOKit/IOMemoryDescriptor.h',
++                   'pexpert/pexpert.h', 'kern/thread.h', 'mach/mach_time.h'):
++        path = fake / header
++        path.parent.mkdir(parents=True, exist_ok=True)
++        path.write_text('#pragma once\n')
++
++    c_source = temp / 'sysctl_host.c'
++    c_object = temp / 'sysctl_host.o'
++    rpmh_object = temp / 'qcom_rpmh.o'
++    c_source.write_text(sysctl_fixture())
++    exe = temp / 'cpufreq-snapshot-host'
++    cc = pick_compiler('CC', 'clang', 'gcc')
++    cxx = pick_compiler('CXX', 'clang++', 'g++')
++    sanitizers = ['-fsanitize=address,undefined']
++    common = ['-Wall', '-Wextra', '-Werror', '-O1', '-g'] + sanitizers
++    # The extracted Darwin handler is C written for clang: GCC ignores weak_import, warns about the fixture's #pragma unused
++    # and folds the checked addresses. QcomRpmh.c stays strict.
++    darwin_quiet = ['-Wno-attributes', '-Wno-unknown-pragmas', '-Wno-address', '-Wno-unused-parameter'] if is_gcc(cc) else []
++    run([cc, '-std=c11'] + common + darwin_quiet + ['-I', str(PACKAGE), '-c', str(c_source), '-o', str(c_object)])
++    run([cc, '-std=c11'] + common + ['-I', str(PACKAGE), '-c', str(PACKAGE / 'QcomRpmh.c'), '-o', str(rpmh_object)])
++    # GCC has no weak_import: the production weak symbols become plain externs, so "&symbol is always true" is noise, not a bug.
++    cxx_quiet = ['-Wno-attributes', '-Wno-address'] if is_gcc(cxx) else []
++    run([cxx, '-std=gnu++2b'] + common + ['-Wno-unused-parameter'] + cxx_quiet + ['-pthread', '-I', str(fake),
++         '-I', str(PACKAGE), str(FIXTURE), str(c_object), str(rpmh_object), '-o', str(exe)])
++
++    scenarios = ('disabled', 'lock-failure', 'mode1', 'mode2', 'mode3', 'no-thread', 'mode4',
++                 'lut-full-preserved', 'boost-default-off', 'boost-thermal-gate', 'mem-bcm-completion',
++                 'domain-alloc-policy', 'thermal-hysteresis-lmh', 'dynamic-l3-scaling', 'offline-suspend-recovery')
++    for scenario in scenarios:
++        run([str(exe), scenario])
++
++    # The 10 s governor line needs the kernel headers, so BootLog.c is not compiled here: keep its two new fields and
++    # their exported providers from silently disappearing instead.
++    bootlog = (PACKAGE / 'BootLog.c').read_text()
++    probe = (PACKAGE / 'CpuFreqProbe.cpp').read_text()
++    for field in ('lmh=%u/%u/%u', 'cap=%u/%u/%u'):
++        assert field in bootlog, 'BootLog.c lost the governor field ' + field
++    for symbol in ('native_cpufreq_lmh', 'native_cpufreq_cap'):
++        assert 'extern volatile uint32_t ' + symbol + '[3]' in bootlog, 'BootLog.c lost ' + symbol
++        assert '\nvolatile uint32_t ' + symbol + '[3];' in probe, 'CpuFreqProbe.cpp lost ' + symbol
++    print('PASS: the governor line publishes lmh= and cap= from exported counters')
++
++check_decoder()
++
++print('PASS: production CPU frequency snapshot host suite')
