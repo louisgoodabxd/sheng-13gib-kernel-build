@@ -220,6 +220,35 @@ jobs:
           ls out/sheng/*/*/tree/package/UniXNUPkg | head -5
           ls out/sheng/*/*/tree/drivers/DarwinBoot/DarwinBootPkg | head -5
 
+      - name: Raise the DarwinBoot window bound and the high-bank descriptor to 16 GiB
+        run: |
+          set -euxo pipefail
+          git -C core submodule update --init -- drivers/DarwinBoot
+          python3 - <<'PY'
+          from pathlib import Path
+          ws = Path.cwd()
+
+          # (a) ADT window parser bound: 8 GiB -> 16 GiB (2 MiB alignment unchanged).
+          w = ws / 'core/drivers/DarwinBoot/DarwinBootPkg/Driver/WindowSize.h'
+          t = w.read_text(encoding='utf-8')
+          old = 'size <= 0x200000000ULL'
+          new = 'size <= 0x400000000ULL'
+          assert old in t, 'WindowSize anchor missing'
+          w.write_text(t.replace(old, new), encoding='utf-8', newline='')
+
+          # (b) one conventional run that can hold the 13 GiB window:
+          #     0x8C0000000 + 0x340000000 ends at uefi_high_ram_max_end 0xC00000000.
+          m = ws / 'uefi-sheng/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c'
+          t = m.read_text(encoding='utf-8')
+          old = ('{"DRAM bank 1 high", 0x8C0000000, 0x140000000, AddMem, SYS_MEM, '
+                 'SYS_MEM_CAP, Conv, WRITE_BACK_XN},')
+          new = ('{"DRAM bank 1 high", 0x8C0000000, 0x340000000, AddMem, SYS_MEM, '
+                 'SYS_MEM_CAP, Conv, WRITE_BACK_XN},')
+          assert old in t, 'MemoryMapLib anchor missing'
+          m.write_text(t.replace(old, new), encoding='utf-8', newline='')
+          print('PASS 16 GiB window + high bank')
+          PY
+
       - name: Build SILICIUM_UEFI.fd
         working-directory: tool
         env:
