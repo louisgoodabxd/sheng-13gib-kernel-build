@@ -35,6 +35,20 @@ jobs:
           ref: 137740473de6ce9026484f69eb3c5d1703cf77ee
           path: UniXNU
           submodules: recursive
+      - name: Apply the APFS TRIM patch (opt-in, data-trim=1)
+        run: |
+          set -euo pipefail
+          p="$PWD/build/device-patches/apfs-trim"
+          git -C UniXNU/drivers/RamBlock apply --check "$p/apfs-trim-ramblock.patch"
+          git -C device/drivers/ShengUfs apply --check "$p/apfs-trim-shengufs.patch"
+          git -C device apply --check "$p/apfs-trim-device.patch"
+          git -C UniXNU/drivers/RamBlock apply "$p/apfs-trim-ramblock.patch"
+          git -C UniXNU/drivers/RamBlock apply --check "$p/apfs-trim-default-off.patch"
+          git -C UniXNU/drivers/RamBlock apply "$p/apfs-trim-default-off.patch"
+          git -C device/drivers/ShengUfs apply "$p/apfs-trim-shengufs.patch"
+          git -C device apply "$p/apfs-trim-device.patch"
+          git -C device apply --check --reverse "$p/apfs-trim-device.patch"
+          git -C UniXNU/drivers/RamBlock apply --check --reverse "$p/apfs-trim-default-off.patch"
       - name: Select the macos GPT partition
         run: |
           python3 - <<'PYTHON'

@@ -1,0 +1,24 @@
+diff --git a/NativeRamBlock.cpp b/NativeRamBlock.cpp
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -431,10 +431,10 @@
+   }
+   OSSafeReleaseNULL(medium);
+   OSSafeReleaseNULL(characteristics);
+-  // TRIM is opt-in for the first hardware run: data-trim=1 advertises Unmap. The boot-time free-space trim a fresh mount may send
++  // TRIM is opt-in: data-trim=1 advertises Unmap. The boot-time free-space trim a fresh mount may send
+   // is unbounded, and UNMAP has not been exercised on this controller yet, so the default stays off; data-trim=0 forces it off.
+   uint32_t trim = 0;
+-  const bool trimEnabled = !PE_parse_boot_argn("data-trim", &trim, sizeof trim) || trim != 0;
++  const bool trimEnabled = PE_parse_boot_argn("data-trim", &trim, sizeof trim) && trim != 0;
+   const unsigned storeMode = &native_ufs_store_mode ? native_ufs_store_mode() : 0;
+   if (trimEnabled && storeMode == 2) {
+     OSDictionary *features = OSDictionary::withCapacity(1);
+@@ -443,6 +443,7 @@
+       setProperty(kIOStorageFeaturesKey, features);
+     }
+     OSSafeReleaseNULL(features);
++    IOLog("NativeRamBlock: Data disk advertises Unmap (data-trim=1, data-persist=2)\n");
+   }
+   online = true;
+   native_ram_block_ready = 1;

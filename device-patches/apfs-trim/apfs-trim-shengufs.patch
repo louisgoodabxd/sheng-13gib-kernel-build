@@ -1,0 +1,73 @@
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index 4560ea76f4cec44c824deda974e05d5f42669ffc..c3e49b7ebb97ba827eab14fd60b4db246d034a80 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -1601,7 +1601,8 @@ extern "C" int native_ufs_store_open (uint64_t blocks, uint64_t *firstLba, const
+ // Store window commands, in mach_absolute_time ticks: count and time of reads, writes and cache flushes, and the longest single call.
+ extern "C" volatile uint64_t native_ufs_store_rd_ops = 0, native_ufs_store_rd_ticks = 0, native_ufs_store_wr_ops = 0,
+                              native_ufs_store_wr_ticks = 0, native_ufs_store_sync_ops = 0, native_ufs_store_sync_ticks = 0,
+-                             native_ufs_store_max_ticks = 0;
++                             native_ufs_store_unmap_ops = 0, native_ufs_store_unmap_blocks = 0, native_ufs_store_unmap_ticks = 0,
++                             native_ufs_store_unmap_errors = 0, native_ufs_store_max_ticks = 0;
+ // What the longest call was, for the log: 'r' read, 'w' write, 's' cache flush, and its blocks. Written without a lock right after the
+ // longest time, so under a race the pair may name a call of almost the same length.
+ static volatile uint32_t gStoreMaxKind = 0, gStoreMaxBlocks = 0;
+@@ -1667,6 +1668,18 @@ extern "C" int native_ufs_store_write_cached (uint64_t rel, uint32_t blocks, con
+   return storeWrite (rel, blocks, src, false);
+ }
+ 
++extern "C" int native_ufs_store_unmap (uint64_t rel, uint32_t blocks)
++{
++  if (storeMode () != 2 || !gStoreRegionBlocks || !blocks || rel >= gStoreRegionBlocks ||
++      blocks > gStoreRegionBlocks - rel) return 0;
++  const uint64_t t0 = mach_absolute_time ();
++  const int ok = hostUnmapStore4k (0, gStoreRegionFirst + rel, blocks) == kIOReturnSuccess;
++  storeAccount (&native_ufs_store_unmap_ops, &native_ufs_store_unmap_ticks, t0, 'u', blocks);
++  if (!ok) __atomic_fetch_add (&native_ufs_store_unmap_errors, 1, __ATOMIC_RELAXED);
++  else __atomic_fetch_add (&native_ufs_store_unmap_blocks, blocks, __ATOMIC_RELAXED);
++  return ok;
++}
++
+ extern "C" int native_ufs_store_sync (void)
+ {
+   if (storeMode () != 2 || !gStoreRegionBlocks) return 0;
+diff --git a/RootCommands.h b/RootCommands.h
+index 3115036eaa59745bbc2d158e0b0ae6b1a0f62fc5..3899cf4aacbe0c9a6728d20b656e345c38d9e610 100644
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -583,6 +583,35 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
+   return status;
+ }
+ 
++// UNMAP(10) for a contiguous run of 4096-byte store blocks. The parameter list is one 16-byte descriptor preceded by the
++// 8-byte header; unlike hostInWindow, this check deliberately excludes the diagnostic log window.
++static IOReturn hostUnmapStore4k (uint8_t lun, uint64_t lba, uint32_t blocks)
++{
++  if (!gHost.ready || lun != 0 || !blocks || !gStoreOpen || lba < gStoreFirst ||
++      lba - gStoreFirst >= gStoreBlocks || blocks > gStoreBlocks - (lba - gStoreFirst)) return kIOReturnBadArgument;
++  constexpr uint32_t listBytes = 24;
++  bool pooled;
++  const UfsSlot slot = hostSlotTake (&pooled);
++  uint8_t *list = slot.data;
++  for (uint32_t i = 0; i < listBytes; ++i) list[i] = 0;
++  list[0] = uint8_t ((listBytes - 2) >> 8); list[1] = uint8_t (listBytes - 2);
++  list[2] = uint8_t ((listBytes - 8) >> 8); list[3] = uint8_t (listBytes - 8);
++  for (unsigned i = 0; i < 8; ++i) list[8 + i] = uint8_t (lba >> (56 - 8 * i));
++  list[16] = uint8_t (blocks >> 24); list[17] = uint8_t (blocks >> 16);
++  list[18] = uint8_t (blocks >> 8); list[19] = uint8_t (blocks);
++  gRootDiagnostic.lba = lba;
++  __atomic_fetch_add (&gStagedCommands, 1, __ATOMIC_RELAXED);
++  uint8_t cdb[10] = { 0x42, 0, 0, 0, 0, 0, 0, uint8_t (listBytes >> 8), uint8_t (listBytes), 0 };
++  uint32_t scsi = 0;
++  IOReturn status;
++  for (unsigned attempt = 0;; ++attempt) {
++    status = hostScsiDir (slot, 0, cdb, 10, 1, listBytes, 10000000, &scsi);
++    if (!hostRetryable (status, scsi, attempt)) break;
++  }
++  hostSlotGive (slot, pooled);
++  return status;
++}
++
+ // SYNCHRONIZE CACHE(10) for the whole LUN: every write that completed before this call is on the medium when it returns.
+ static IOReturn hostSyncCache (void)
+ {
