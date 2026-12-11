@@ -1,0 +1,226 @@
+diff --git a/hal/ShengAudioPlugIn.c b/hal/ShengAudioPlugIn.c
+index 7a89db6..452c692 100644
+--- a/hal/ShengAudioPlugIn.c
++++ b/hal/ShengAudioPlugIn.c
+@@ -121,7 +121,12 @@ static AudioStreamBasicDescription format(UInt32 channels) {
+ }
+ #define REPLY(type, value) do { if (inDataSize < sizeof(type)) return kAudioHardwareBadPropertySizeError; *(type *)outData = (value); *outDataSize = sizeof(type); return 0; } while (0)
+ #define REPLY_STR(text) REPLY(CFStringRef, CFSTR(text))
+-static UInt32 latencyFrames(void) {return gControl ? gControl->lead_frames : 2 * SHENG_AUDIO_PERIOD_FRAMES;}
++// Latency is the hardware pipeline (2 periods = 20 ms); SafetyOffset is the service lead_frames.
++// Separating them eliminates the 2x write-ahead double-counting while honoring audio-lead-ms=60..500 (default 300 ms).
++static UInt32 latencyFrames(void) {return 2 * SHENG_AUDIO_PERIOD_FRAMES;}
++static UInt32 safetyOffsetFrames(void) {
++    return gControl ? gControl->lead_frames : SHENG_AUDIO_LEAD_DEFAULT_MS * (SHENG_AUDIO_RATE / 1000u);
++}
+ 
+ // ---- IUnknown --------------------------------------------------------------------------------------------------------------------
+ static HRESULT QueryInterface(void *self, REFIID uuid, LPVOID *out);
+@@ -327,9 +332,8 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
+         case kAudioDevicePropertyDeviceCanBeDefaultDevice: REPLY(UInt32, 1);
+         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: REPLY(UInt32, 1);
+         case kAudioDevicePropertyLatency: REPLY(UInt32, latencyFrames());
+-        // The service takes a period lead_frames before it plays (its own queue and the DSP's); the service measures and publishes it, so
+-        // the audio server writes each frame at least that early.
+-        case kAudioDevicePropertySafetyOffset: REPLY(UInt32, latencyFrames() + 2 * SHENG_AUDIO_PERIOD_FRAMES);
++        // The service consumes frames lead_frames ahead of the play position (which already includes DSP buffering + margin).
++        case kAudioDevicePropertySafetyOffset: REPLY(UInt32, safetyOffsetFrames());
+         case kAudioDevicePropertyNominalSampleRate: REPLY(Float64, kRate);
+         case kAudioDevicePropertyAvailableNominalSampleRates: REPLY(AudioValueRange, ((AudioValueRange){kRate, kRate}));
+         case kAudioDevicePropertyIsHidden: REPLY(UInt32, 0);
+diff --git a/package/AudioProbe.cpp b/package/AudioProbe.cpp
+index 43e65d4..a2cdbdb 100644
+--- a/package/AudioProbe.cpp
++++ b/package/AudioProbe.cpp
+@@ -65,6 +65,8 @@ extern "C" {volatile int32_t native_mic_stats[16];}
+ // SoundWire clock pin configuration, the slew register
+ extern "C" {volatile uint32_t native_mic_regs[16];}
+ extern "C" {volatile uint64_t native_audio_pa;}   // the DSP period buffer
++// [0] configured audio-lead-ms (300 baseline default or 60..500 override), [1] active floor in frames.
++extern "C" {volatile uint32_t native_audio_lead_cfg[2] = {SHENG_AUDIO_LEAD_DEFAULT_MS, SHENG_AUDIO_LEAD_DEFAULT_MS * (SHENG_AUDIO_RATE / 1000u)};}
+ 
+ namespace {
+ constexpr uint32_t kIntentSize = 512, kIntentCount = 20, kRing = 16, kMessage = 128;
+@@ -75,6 +77,21 @@ constexpr uint32_t kPeriodBytes = kPeriodFrames * kChannels * 2, kSlots = 8, kBu
+ // late (i539: write-ahead -734..6738 frames with a 120 ms safety offset), and each late cycle was a gap; a run raises it when the DSP's
+ // queue needs more (syncPlayback).
+ constexpr uint32_t kInFlight = 4, kLeadFrames = 30 * kPeriodFrames, kKeepMs = 5000;
++// audio-lead-ms=60..500: opt-in playback lead floor (default 300 ms keeps baseline safety margin).
++static uint32_t gLeadMsParsed, gLeadFloor, gLeadCap;
++static void initLeadConfig() {
++    if (gLeadFloor) return;
++    uint32_t ms = 0;
++    if (PE_parse_boot_argn("audio-lead-ms", &ms, sizeof ms) && ms >= SHENG_AUDIO_LEAD_MIN_MS && ms <= SHENG_AUDIO_LEAD_MAX_MS)
++        gLeadMsParsed = ms;
++    else gLeadMsParsed = 0;
++    gLeadFloor = sheng_audio_lead_floor(gLeadMsParsed);
++    gLeadCap = sheng_audio_lead_cap(gLeadMsParsed);
++    native_audio_lead_cfg[0] = gLeadMsParsed ? gLeadMsParsed : SHENG_AUDIO_LEAD_DEFAULT_MS;
++    native_audio_lead_cfg[1] = gLeadFloor;
++}
++static uint32_t leadFloor() {initLeadConfig(); return gLeadFloor;}
++static uint32_t leadCap() {initLeadConfig(); return gLeadCap;}
+ // Capture periods (mono) live in the second half of the DSP buffer; the microphone graphs start in this order and stop in reverse.
+ constexpr uint32_t kCapBytes = kPeriodFrames * 2, kCapOffset = 32 * 1024, kCapSlots = 8;
+ const uint32_t kMicUp[2] = {AR_SG_MIC, AR_SG_CAPTURE}, kMicDown[2] = {AR_SG_CAPTURE, AR_SG_MIC};
+@@ -157,6 +174,8 @@ struct Audio {
+     volatile uint32_t want;            // ShengAudioOutputRunning / ShengAudioInputRunning as the plug-in asks
+     volatile uint32_t serving;         // the service accepts requests
+     bool running, statusRead, tone;
++    uint8_t statusAmp;                 // next CS35L43 amp to poll (staggered >= 20 ms apart in serve())
++    uint64_t nextAmpPollPeriod;        // minimum playback periods completed before the next amp I2C status poll
+     uint64_t next, done, first;        // playback periods: next to send, returned so far, the first of this run (all absolute)
+     uint64_t stopAsked;                // ms when the plug-in stopped output; the path stays up kKeepMs longer
+     uint32_t inFlight;
+@@ -402,21 +421,22 @@ bool setupAmps() {
+     return found != 0;
+ }
+ 
+-void readAmpStatus() {
++void pollOneAmpStatus(unsigned amp) {
++    if (amp >= CS35_AMPS || !(native_audio_stats[6] & (1 << amp))) return;
+     Cs35Step steps[CS35_MAX_STEPS];
+     Cs35Run run;
+-    int32_t locked = 0, errors = 0;
+-    for (unsigned amp = 0; amp < CS35_AMPS; ++amp) {
+-        if (!(native_audio_stats[6] & (1 << amp))) continue;
+-        const unsigned n = cs35_status_program(steps);
+-        if (!runProgram(amp, steps, n, run)) continue;
+-        native_audio_amps[amp][2] = run.reads[0];
+-        native_audio_amps[amp][3] = run.reads[1];
+-        if (run.reads[1] & CS35_EINT2_PLL_LOCK) locked |= 1 << amp;
+-        if (run.reads[0] & CS35_EINT1_ERRORS) errors |= 1 << amp;
++    const int32_t bit = 1 << amp;
++    const unsigned n = cs35_status_program(steps);
++    if (!runProgram(amp, steps, n, run)) {
++        native_audio_stats[7] = native_audio_stats[7] & ~bit;
++        return;
+     }
+-    native_audio_stats[7] = locked;
+-    native_audio_stats[8] = errors;
++    native_audio_amps[amp][2] = run.reads[0];
++    native_audio_amps[amp][3] = run.reads[1];
++    if (run.reads[1] & CS35_EINT2_PLL_LOCK) native_audio_stats[7] = native_audio_stats[7] | bit;
++    else native_audio_stats[7] = native_audio_stats[7] & ~bit;
++    if (run.reads[0] & CS35_EINT1_ERRORS) native_audio_stats[8] = native_audio_stats[8] | bit;
++    else native_audio_stats[8] = native_audio_stats[8] & ~bit;
+ }
+ 
+ void powerDownAmps() {
+@@ -475,7 +495,7 @@ bool setupShared() {
+     clock_timebase_info(&tb);
+     ShengAudioControl *c = gAudio.ctl;
+     c->rate = kRate; c->out_channels = SHENG_AUDIO_OUT_CHANNELS; c->in_channels = SHENG_AUDIO_IN_CHANNELS;
+-    c->period_frames = kPeriodFrames; c->ring_frames = kRingFrames; c->lead_frames = kLeadFrames;
++    c->period_frames = kPeriodFrames; c->ring_frames = kRingFrames; c->lead_frames = leadFloor();
+     // 128-bit: with the 19.2 MHz timer (timebase 625/12) 1e9 * 12 << 32 overflows 64 bits, which made the shared timeline run 3.5 times
+     // too fast for the plug-in and the audio server (113.7 ticks per frame instead of 400): choppy playback and capture until i535.
+     c->ticks_per_frame_q32 = (uint64_t)(((__uint128_t)1000000000ULL * tb.denom << 32) / ((uint64_t)kRate * tb.numer));
+@@ -520,8 +540,7 @@ void syncPlayback() {
+         // plus two periods (i537: with a fixed 3360-frame safety offset 2233 periods were taken before they were written).
+         gBaseLead = lead;
+         native_audio_sync[4] = (int32_t)lead;
+-        const int64_t want = lead + 2 * (int64_t)kPeriodFrames;
+-        gAudio.ctl->lead_frames = (uint32_t)(want < (int64_t)kLeadFrames ? kLeadFrames : want > 24000 ? 24000 : want);
++        gAudio.ctl->lead_frames = sheng_audio_clamp_lead(lead, leadFloor(), leadCap());
+         return;
+     }
+     const int64_t drift = lead - gBaseLead;
+@@ -612,6 +631,10 @@ void startOutput() {
+     c->out_frames = 0;
+     gAudio.inFlight = 0;
+     gAudio.statusRead = false;
++    gAudio.statusAmp = 0;
++    gAudio.nextAmpPollPeriod = SHENG_AUDIO_AMP_POLL_START;
++    native_audio_stats[7] = 0;
++    native_audio_stats[8] = 0;
+     gAudio.running = true;
+     while (gAudio.inFlight < kInFlight && submit(gAudio.next)) gAudio.next++;
+     __atomic_or_fetch(&c->state, ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
+@@ -698,7 +721,6 @@ void handle(const ArAnswer &a) {
+             if (!gAudio.tone) syncPlayback();
+             while (gAudio.inFlight < kInFlight && submit(gAudio.next)) gAudio.next++;
+         }
+-        if (gAudio.running && !gAudio.statusRead && gAudio.done - gAudio.first == 10) {readAmpStatus(); gAudio.statusRead = true;}
+     } else if (a.opcode == AR_OP_READ_DONE) {
+         captured(a);
+     } else if (a.opcode == GPR_OP_BASIC_RESULT && a.status) {
+@@ -721,6 +743,22 @@ void serve(uint32_t ms) {
+         }
+         ArAnswer a;
+         if (nextAnswer(a, gAudio.running || gAudio.capturing ? 100 : 1000)) handle(a);
++        // Poll at most one present CS35L43 amp per SHENG_AUDIO_AMP_POLL_STRIDE playback periods (>=20 ms),
++        // riding existing DSP answers so no extra timer wakeups or multi-amp I2C stalls interrupt low-lead playback.
++        if (!ms && gAudio.running && !gAudio.statusRead && gAudio.done >= gAudio.first) {
++            const uint64_t played = gAudio.done - gAudio.first;
++            if (sheng_audio_amp_poll_due(played, gAudio.nextAmpPollPeriod, gAudio.statusAmp, CS35_AMPS)) {
++                const uint32_t amp = sheng_audio_next_amp((uint32_t)native_audio_stats[6], gAudio.statusAmp, CS35_AMPS);
++                if (amp < CS35_AMPS) {
++                    pollOneAmpStatus(amp);
++                    gAudio.statusAmp = (uint8_t)(amp + 1);
++                    gAudio.nextAmpPollPeriod = played + SHENG_AUDIO_AMP_POLL_STRIDE;
++                } else {
++                    gAudio.statusAmp = CS35_AMPS;
++                }
++                if (gAudio.statusAmp >= CS35_AMPS) gAudio.statusRead = true;
++            }
++        }
+         if (end && nowMs() >= end) return;
+     }
+ }
+diff --git a/package/ShengAudioAbi.h b/package/ShengAudioAbi.h
+index 2f90c9d..b9f2322 100644
+--- a/package/ShengAudioAbi.h
++++ b/package/ShengAudioAbi.h
+@@ -20,6 +20,13 @@
+ #define SHENG_AUDIO_IN_CHANNELS 1u
+ #define SHENG_AUDIO_PERIOD_FRAMES 480u        /* 10 ms */
+ #define SHENG_AUDIO_RING_FRAMES 65536u        /* 1.37 s: room for the 300 ms lead and the audio server's late IO cycles */
++#define SHENG_AUDIO_LEAD_DEFAULT_MS 300u      /* safe baseline default; override via audio-lead-ms=60..500 */
++#define SHENG_AUDIO_LEAD_MIN_MS 60u
++#define SHENG_AUDIO_LEAD_MAX_MS 500u
++#define SHENG_AUDIO_LEAD_CAP_DEFAULT 24000u   /* 500 ms */
++#define SHENG_AUDIO_LEAD_CAP_MAX 32768u       /* <= half of SHENG_AUDIO_RING_FRAMES */
++#define SHENG_AUDIO_AMP_POLL_START 10u        /* first playback period eligible for staggered CS35L43 status poll */
++#define SHENG_AUDIO_AMP_POLL_STRIDE 2u        /* >= 2 periods (20 ms) between consecutive amp I2C status polls */
+ 
+ enum {ShengAudioMemoryControl = 0, ShengAudioMemoryOutput = 1, ShengAudioMemoryInput = 2};
+ enum {ShengAudioStartOutput = 0, ShengAudioStopOutput = 1, ShengAudioStartInput = 2, ShengAudioStopInput = 3};
+@@ -85,4 +92,37 @@ typedef struct {
+     volatile uint32_t entry[SHENG_AUDIO_TRACE_SLOTS][2];
+ } ShengAudioTrace;
+ 
++/* Pure audio lead and amp-poll stagger helpers (host-tested). */
++static inline uint32_t sheng_audio_lead_floor(uint32_t boot_ms)
++{
++    if (boot_ms >= SHENG_AUDIO_LEAD_MIN_MS && boot_ms <= SHENG_AUDIO_LEAD_MAX_MS)
++        return boot_ms * (SHENG_AUDIO_RATE / 1000u);
++    return SHENG_AUDIO_LEAD_DEFAULT_MS * (SHENG_AUDIO_RATE / 1000u);
++}
++static inline uint32_t sheng_audio_lead_cap(uint32_t boot_ms)
++{
++    if (boot_ms >= SHENG_AUDIO_LEAD_MIN_MS && boot_ms <= SHENG_AUDIO_LEAD_MAX_MS) {
++        const uint32_t cap = sheng_audio_lead_floor(boot_ms) + 4u * SHENG_AUDIO_PERIOD_FRAMES;
++        return cap > SHENG_AUDIO_LEAD_CAP_MAX ? SHENG_AUDIO_LEAD_CAP_MAX : cap;
++    }
++    return SHENG_AUDIO_LEAD_CAP_DEFAULT;
++}
++static inline uint32_t sheng_audio_clamp_lead(int64_t measured_lead, uint32_t floor_frames, uint32_t cap_frames)
++{
++    const int64_t want = measured_lead + 2 * (int64_t)SHENG_AUDIO_PERIOD_FRAMES;
++    if (want < (int64_t)floor_frames) return floor_frames;
++    if (want > (int64_t)cap_frames) return cap_frames;
++    return (uint32_t)want;
++}
++static inline uint32_t sheng_audio_next_amp(uint32_t present_mask, uint32_t from_amp, uint32_t max_amps)
++{
++    for (uint32_t amp = from_amp; amp < max_amps; ++amp)
++        if (present_mask & (1u << amp)) return amp;
++    return max_amps;
++}
++static inline int sheng_audio_amp_poll_due(uint64_t played, uint64_t next_period, uint32_t amp, uint32_t max_amps)
++{
++    return amp < max_amps && played >= next_period;
++}
++
+ #endif

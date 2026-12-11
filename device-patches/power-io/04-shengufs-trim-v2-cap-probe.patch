@@ -1,0 +1,306 @@
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index eb796ee..448c1bb 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -46,6 +46,7 @@ extern "C" {
+ #include "TransferPoll.h"
+ #include "CompletionWait.h"
+ #include "SmmuTakeover.h"
++#include "UnmapCap.h"
+ 
+ static UfsRootDiagnostics gRootDiagnostic;
+ static bool gRootDiagnosticEnabled;
+@@ -1560,7 +1561,12 @@ extern "C" int native_ufs_store_open (uint64_t blocks, uint64_t *firstLba, const
+ // Store window commands, in mach_absolute_time ticks: count and time of reads, writes and cache flushes, and the longest single call.
+ extern "C" volatile uint64_t native_ufs_store_rd_ops = 0, native_ufs_store_rd_ticks = 0, native_ufs_store_wr_ops = 0,
+                              native_ufs_store_wr_ticks = 0, native_ufs_store_sync_ops = 0, native_ufs_store_sync_ticks = 0,
+-                             native_ufs_store_max_ticks = 0;
++                             native_ufs_store_unmap_ops = 0, native_ufs_store_unmap_blocks = 0, native_ufs_store_unmap_ticks = 0,
++                             native_ufs_store_unmap_errors = 0, native_ufs_store_max_ticks = 0;
++extern "C" volatile uint32_t native_ufs_unmap_cap = 0;
++static UfsUnmapCap gUnmapCap;
++static volatile uint32_t gUnmapProbed = 0;
++static volatile bool gUnmapRuntimeDisabled = false;
+ // What the longest call was, for the log: 'r' read, 'w' write, 's' cache flush, and its blocks. Written without a lock right after the
+ // longest time, so under a race the pair may name a call of almost the same length.
+ static volatile uint32_t gStoreMaxKind = 0, gStoreMaxBlocks = 0;
+@@ -1626,6 +1632,47 @@ extern "C" int native_ufs_store_write_cached (uint64_t rel, uint32_t blocks, con
+   return storeWrite (rel, blocks, src, false);
+ }
+ 
++// Probe LUN 0 Unit Descriptor (IDN 0x02) and Geometry Descriptor (IDN 0x07) once to verify UFS UNMAP support.
++extern "C" int native_ufs_store_unmap_capable (void)
++{
++  if (storeMode () != 2 || !gHost.ready || gHost.poisoned || __atomic_load_n (&gUnmapRuntimeDisabled, __ATOMIC_ACQUIRE)) return 0;
++  if (!__atomic_load_n (&gUnmapProbed, __ATOMIC_ACQUIRE)) {
++    uint8_t unit[64] = {}, geom[96] = {};
++    uint32_t unitLen = 0, geomLen = 0;
++    const bool uOk = hostQueryReadDesc (0x02, 0, unit, sizeof (unit), &unitLen) == kIOReturnSuccess;
++    const bool gOk = uOk && hostQueryReadDesc (0x07, 0, geom, sizeof (geom), &geomLen) == kIOReturnSuccess;
++    gUnmapCap = ufsParseUnmapCap (uOk ? unit : nullptr, unitLen, gOk ? geom : nullptr, geomLen);
++    native_ufs_unmap_cap = ufsEncodeUnmapCapWord (gUnmapCap, false);
++    __atomic_store_n (&gUnmapProbed, 1u, __ATOMIC_RELEASE);
++    IOLog ("NativeUfs: UNMAP cap=%u prov=0x%02x minblk=%u seg=%u reject=%u\n",
++           gUnmapCap.capable ? 1u : 0u, gUnmapCap.provisioningType, gUnmapCap.minAddrBlkSize,
++           gUnmapCap.segmentSize, gUnmapCap.rejectCode);
++  }
++  return gUnmapCap.capable && !__atomic_load_n (&gUnmapRuntimeDisabled, __ATOMIC_ACQUIRE) ? 1 : 0;
++}
++
++extern "C" int native_ufs_store_unmap (uint64_t rel, uint32_t blocks)
++{
++  if (!native_ufs_store_unmap_capable () || !gStoreRegionBlocks || !blocks || rel >= gStoreRegionBlocks ||
++      blocks > gStoreRegionBlocks - rel) return 0;
++  const uint64_t t0 = mach_absolute_time ();
++  uint32_t scsi = 0, sense = 0;
++  const IOReturn status = hostUnmapStore4k (0, gStoreRegionFirst + rel, blocks, &scsi, &sense);
++  const int ok = status == kIOReturnSuccess;
++  storeAccount (&native_ufs_store_unmap_ops, &native_ufs_store_unmap_ticks, t0, 'u', blocks);
++  if (!ok) {
++    __atomic_fetch_add (&native_ufs_store_unmap_errors, 1, __ATOMIC_RELAXED);
++    if (status == kIOReturnNotReady && ufsSenseIllegalRequest (scsi, sense)) {
++      __atomic_store_n (&gUnmapRuntimeDisabled, true, __ATOMIC_RELEASE);
++      native_ufs_unmap_cap = ufsEncodeUnmapCapWord (gUnmapCap, true);
++      IOLog ("NativeUfs: UNMAP returned ILLEGAL REQUEST (sense %06x); disabling UNMAP for this boot\n", sense);
++    }
++  } else {
++    __atomic_fetch_add (&native_ufs_store_unmap_blocks, blocks, __ATOMIC_RELAXED);
++  }
++  return ok;
++}
++
+ extern "C" int native_ufs_store_sync (void)
+ {
+   if (storeMode () != 2 || !gStoreRegionBlocks) return 0;
+diff --git a/RootCommands.h b/RootCommands.h
+index 3115036..c856dbf 100644
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -583,6 +583,40 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
+   return status;
+ }
+ 
++// UNMAP(10) for a contiguous run of 4096-byte store blocks. The parameter list is one 16-byte descriptor preceded by the
++// 8-byte header; unlike hostInWindow, this check strictly excludes the diagnostic log and export windows.
++static IOReturn hostUnmapStore4k (uint8_t lun, uint64_t lba, uint32_t blocks, uint32_t *scsiStatusOut = nullptr,
++                                  uint32_t *senseOut = nullptr)
++{
++  if (scsiStatusOut) *scsiStatusOut = 0xffff;
++  if (senseOut) *senseOut = 0;
++  if (!gHost.ready || lun != 0 || !blocks || !gStoreOpen || lba < gStoreFirst ||
++      lba - gStoreFirst >= gStoreBlocks || blocks > gStoreBlocks - (lba - gStoreFirst)) return kIOReturnBadArgument;
++  constexpr uint32_t listBytes = 24;
++  bool pooled;
++  const UfsSlot slot = hostSlotTake (&pooled);
++  uint8_t *list = slot.data;
++  for (uint32_t i = 0; i < listBytes; ++i) list[i] = 0;
++  list[0] = uint8_t ((listBytes - 2) >> 8); list[1] = uint8_t (listBytes - 2);
++  list[2] = uint8_t ((listBytes - 8) >> 8); list[3] = uint8_t (listBytes - 8);
++  for (unsigned i = 0; i < 8; ++i) list[8 + i] = uint8_t (lba >> (56 - 8 * i));
++  list[16] = uint8_t (blocks >> 24); list[17] = uint8_t (blocks >> 16);
++  list[18] = uint8_t (blocks >> 8); list[19] = uint8_t (blocks);
++  gRootDiagnostic.lba = lba;
++  __atomic_fetch_add (&gStagedCommands, 1, __ATOMIC_RELAXED);
++  uint8_t cdb[10] = { 0x42, 0, 0, 0, 0, 0, 0, uint8_t (listBytes >> 8), uint8_t (listBytes), 0 };
++  uint32_t scsi = 0;
++  IOReturn status;
++  for (unsigned attempt = 0;; ++attempt) {
++    status = hostScsiDir (slot, 0, cdb, 10, 1, listBytes, 10000000, &scsi);
++    if (!hostRetryable (status, scsi, attempt)) break;
++  }
++  if (scsiStatusOut) *scsiStatusOut = scsi;
++  if (senseOut) *senseOut = gRootDiagnostic.sense;
++  hostSlotGive (slot, pooled);
++  return status;
++}
++
+ // SYNCHRONIZE CACHE(10) for the whole LUN: every write that completed before this call is on the medium when it returns.
+ static IOReturn hostSyncCache (void)
+ {
+diff --git a/UnmapCap.h b/UnmapCap.h
+new file mode 100644
+index 0000000..1f04cb1
+--- /dev/null
++++ b/UnmapCap.h
+@@ -0,0 +1,76 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++// Pure JEDEC JESD220 UFS Unit (IDN 0x02) and Geometry (IDN 0x07) descriptor parser for LUN 0 UNMAP capability.
++// Host-tested by tests/RootCommands.cpp.
++#include <stddef.h>
++#include <stdint.h>
++
++struct UfsUnmapCap {
++  bool unitOk = false;
++  bool geomOk = false;
++  bool capable = false;
++  uint8_t provisioningType = 0;   // Unit Desc offset 0x17: 0x02 (TPRZ=0) or 0x03 (TPRZ=1)
++  uint8_t minAddrBlkSize = 0;     // Geometry Desc offset 0x0C: 512 B units, must divide 8 (4 KiB)
++  uint32_t segmentSize = 0;       // Geometry Desc offset 0x0D..0x10 (BE32): 512 B units, >= 8
++  uint32_t eraseBlockSize = 0;    // Unit Desc offset 0x13..0x16 (BE32)
++  uint8_t rejectCode = 0;         // 0 ok, 1 unit short/idn, 2 lu disabled/blksize, 3 prov off, 4 geom short/idn, 5 bad gran/seg
++};
++
++static inline uint32_t ufsCapBe32(const uint8_t *p)
++{
++  return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
++}
++
++static inline UfsUnmapCap ufsParseUnmapCap(const uint8_t *unit, size_t unitLen, const uint8_t *geom, size_t geomLen)
++{
++  UfsUnmapCap cap;
++  if (!unit || unitLen < 0x18 || unit[0] < 0x18 || unit[1] != 0x02) {
++    cap.rejectCode = 1;
++    return cap;
++  }
++  const uint8_t luEnable = unit[0x03];
++  const uint8_t logicalBlockSize = unit[0x0a];
++  cap.eraseBlockSize = ufsCapBe32(unit + 0x13);
++  cap.provisioningType = unit[0x17];
++  if (luEnable != 0x01 || logicalBlockSize != 0x0c) {
++    cap.rejectCode = 2;
++    return cap;
++  }
++  if (cap.provisioningType != 0x02 && cap.provisioningType != 0x03) {
++    cap.rejectCode = 3;
++    return cap;
++  }
++  cap.unitOk = true;
++
++  if (!geom || geomLen < 0x12 || geom[0] < 0x12 || geom[1] != 0x07) {
++    cap.rejectCode = 4;
++    return cap;
++  }
++  cap.minAddrBlkSize = geom[0x0c];
++  cap.segmentSize = ufsCapBe32(geom + 0x0d);
++  const uint8_t allocUnitSize = geom[0x11];
++  const bool validGran = cap.minAddrBlkSize == 1 || cap.minAddrBlkSize == 2 ||
++                         cap.minAddrBlkSize == 4 || cap.minAddrBlkSize == 8;
++  if (!validGran || cap.segmentSize < 8 || allocUnitSize == 0) {
++    cap.rejectCode = 5;
++    return cap;
++  }
++  cap.geomOk = true;
++  cap.capable = true;
++  return cap;
++}
++
++static inline uint32_t ufsEncodeUnmapCapWord(const UfsUnmapCap &cap, bool runtimeDisabled)
++{
++  return 1u | (cap.unitOk ? 2u : 0u) | (cap.geomOk ? 4u : 0u) |
++         ((cap.capable && !runtimeDisabled) ? 8u : 0u) |
++         (runtimeDisabled ? 16u : 0u) |
++         (uint32_t(cap.provisioningType) << 8) |
++         (uint32_t(cap.minAddrBlkSize) << 16) |
++         (uint32_t(cap.rejectCode) << 24);
++}
++
++static inline bool ufsSenseIllegalRequest(uint32_t scsiStatus, uint32_t sense)
++{
++  return (scsiStatus & 0xffu) == 0x02u && ((sense >> 16) & 0x0fu) == 0x05u;
++}
+diff --git a/tests/RootCommands.cpp b/tests/RootCommands.cpp
+index 7ed12ba..c6232c7 100644
+--- a/tests/RootCommands.cpp
++++ b/tests/RootCommands.cpp
+@@ -1,15 +1,16 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Real production commands with a deterministic DMA/HC fault fixture.
+ #include "RootCommandsBridge.cpp"
++#include "../UnmapCap.h"
+ #include <array>
+ #include <algorithm>
+ #include <string>
+ #include <vector>
+ enum class Fault { None, Empty, Type, Tag, Lun, Query, Residual, Underflow,
+-  Oversize, SenseLength, CheckCondition, Timeout, Fatal, Stop, Start, HighBase, Busy, TaskSetFull };
++  Oversize, SenseLength, CheckCondition, IllegalRequest, Timeout, Fatal, Stop, Start, HighBase, Busy, TaskSetFull };
+ static unsigned busyLeft;      // Busy/TaskSetFull: commands answered with that status before the device accepts again
+ static unsigned lastSlot;      // the slot of the last command rung
+-static std::vector<uint8_t> written;   // the data of the last WRITE(10)
++static std::vector<uint8_t> written;   // the data of the last WRITE(10) or UNMAP(10)
+ static Fault fault;
+ static std::array<uint8_t,kDmaBytes> device;
+ static std::array<uint32_t,64> registers;
+@@ -47,8 +48,11 @@ static uint64_t io(unsigned op,uint64_t address,uint64_t value,void *bytes)
+       if (cmd[0]==1 && cmd[16]==0x2a) {                 // WRITE(10): keep what the data area held
+         const uint32_t n=uint32_t(cmd[23])<<8|cmd[24];
+         written.assign(device.data()+ufsSlotDataOffset(slot),device.data()+ufsSlotDataOffset(slot)+n*4096);
++      } else if (cmd[0]==1 && cmd[16]==0x42) {          // UNMAP(10): capture 24-byte parameter list
++        const uint32_t n=uint32_t(cmd[23])<<8|cmd[24];
++        written.assign(device.data()+ufsSlotDataOffset(slot),device.data()+ufsSlotDataOffset(slot)+n);
+       }
+-      if (!(cmd[0]==1 && cmd[16]==0x2a)) memset(device.data()+ufsSlotDataOffset(slot),0x7b+slot,kDataMax);   // a write leaves its buffer
++      if (!(cmd[0]==1 && (cmd[16]==0x2a || cmd[16]==0x42))) memset(device.data()+ufsSlotDataOffset(slot),0x7b+slot,kDataMax);
+       *reinterpret_cast<uint32_t *>(device.data()+ufsSlotUtrdOffset(slot)+8)=0;
+       if (fault==Fault::Empty) return 0;
+       memcpy(rsp,cmd,32); rsp[0]=cmd[0]+0x20; rsp[1]=0;
+@@ -67,6 +71,10 @@ static uint64_t io(unsigned op,uint64_t address,uint64_t value,void *bytes)
+         rsp[7]=2; rsp[11]=20; rsp[33]=18; rsp[34]=0x70;
+         rsp[36]=6; rsp[46]=0x29; rsp[47]=0;
+       }
++      if (fault==Fault::IllegalRequest) {
++        rsp[7]=2; rsp[11]=20; rsp[33]=18; rsp[34]=0x70;
++        rsp[36]=5; rsp[46]=0x20; rsp[47]=0;
++      }
+     }
+   }
+   if (op==2 || op==3) {
+@@ -173,5 +181,35 @@ int main()
+   assert(ufs_test_read(0,1,1,out.data())==0 && lastSlot==0 && ufs_test_free_slots()==1);
+   ufs_test_panic(); assert(ufs_test_read(0,1,1,out.data())==0 && lastSlot==0);
+   puts("PASS: command slots: per-slot entry, descriptor, tag and data; pool; busy and task-set-full retries; panic slot; one-slot fallback");
+-  puts("PASS: actual command/queue path; malformed DMA responses, bounds, short reads, sense, quarantine, queue refusal and full-width DMA");
++  // UNMAP(10): store-only bounds (excludes log window), 24-byte parameter list, BUSY retry, ILLEGAL REQUEST non-poisoning.
++  reset(); assert(ufs_test_store_open(100,64)==1 && ufs_test_log_open(200,32)==1);
++  uint32_t uScsi=0, uSense=0;
++  assert(ufs_test_unmap(0,110,8,&uScsi,&uSense)==0 && uScsi==0 && written.size()==24);
++  assert(written[0]==0 && written[1]==22 && written[2]==0 && written[3]==16);
++  assert(written[15]==110 && written[19]==8);
++  assert(ufs_test_unmap(0,200,4,&uScsi,&uSense)==kIOReturnBadArgument);   // log window strictly refused
++  assert(ufs_test_unmap(0,99,2,&uScsi,&uSense)==kIOReturnBadArgument);    // below store refused
++  assert(ufs_test_unmap(0,160,5,&uScsi,&uSense)==kIOReturnBadArgument);   // past store end refused
++  assert(ufs_test_unmap(1,110,4,&uScsi,&uSense)==kIOReturnBadArgument);   // non-zero LUN refused
++  reset(Fault::Busy); busyLeft=2; assert(ufs_test_store_open(100,64)==1);
++  assert(ufs_test_unmap(0,100,4,&uScsi,&uSense)==0 && !gHost.poisoned);
++  reset(Fault::IllegalRequest); assert(ufs_test_store_open(100,64)==1);
++  assert(ufs_test_unmap(0,100,4,&uScsi,&uSense)==kIOReturnNotReady && !gHost.poisoned);
++  assert(ufsSenseIllegalRequest(uScsi,uSense));
++  // JEDEC Unit+Geometry descriptor UNMAP capability parser.
++  { uint8_t unit[0x2d]={}, geom[0x48]={};
++    unit[0]=0x2d; unit[1]=0x02; unit[0x03]=1; unit[0x0a]=12; unit[0x16]=8; unit[0x17]=0x02;
++    geom[0]=0x48; geom[1]=0x07; geom[0x0c]=8; geom[0x10]=8; geom[0x11]=1;
++    auto ok=ufsParseUnmapCap(unit,sizeof(unit),geom,sizeof(geom));
++    assert(ok.capable && ok.unitOk && ok.geomOk && ok.rejectCode==0);
++    assert((ufsEncodeUnmapCapWord(ok,false) & 0x1fu)==0x0fu);
++    assert((ufsEncodeUnmapCapWord(ok,true) & 0x1fu)==0x17u);
++    unit[0x17]=0x03; assert(ufsParseUnmapCap(unit,sizeof(unit),geom,sizeof(geom)).capable);
++    unit[0x17]=0x00; assert(!ufsParseUnmapCap(unit,sizeof(unit),geom,sizeof(geom)).capable);
++    unit[0x17]=0x02; unit[0x0a]=9; assert(ufsParseUnmapCap(unit,sizeof(unit),geom,sizeof(geom)).rejectCode==2);
++    unit[0x0a]=12; geom[0x0c]=16; assert(ufsParseUnmapCap(unit,sizeof(unit),geom,sizeof(geom)).rejectCode==5);
++    geom[0x0c]=8; geom[0x10]=4; assert(ufsParseUnmapCap(unit,sizeof(unit),geom,sizeof(geom)).rejectCode==5);
++    assert(ufsParseUnmapCap(unit,10,geom,sizeof(geom)).rejectCode==1);
++  }
++  puts("PASS: actual command/queue path; malformed DMA responses, bounds, short reads, sense, quarantine, queue refusal, full-width DMA, UNMAP(10) and JEDEC UNMAP cap probe");
+ }
+diff --git a/tests/RootCommandsBridge.cpp b/tests/RootCommandsBridge.cpp
+index b8d2b6b..7e00076 100644
+--- a/tests/RootCommandsBridge.cpp
++++ b/tests/RootCommandsBridge.cpp
+@@ -9,7 +9,7 @@
+ #include "../TransferPoll.h"
+ using IOReturn = uint32_t;
+ constexpr IOReturn kIOReturnSuccess=0, kIOReturnError=0xe00002bc,
+-  kIOReturnBadArgument=0xe00002c2, kIOReturnIOError=0xe00002ca,
++  kIOReturnBadArgument=0xe00002c2, kIOReturnUnsupported=0xe00002c7, kIOReturnIOError=0xe00002ca,
+   kIOReturnBusy=0xe00002d5, kIOReturnTimeout=0xe00002d6, kIOReturnNotReady=0xe00002d8;
+ #include "../RootTransportLayout.h"
+ constexpr unsigned kMicrosecondScale=1;
+@@ -81,6 +81,7 @@ uint32_t ufs_test_read(uint8_t lun,uint64_t lba,uint32_t blocks,void *out) { ret
+ uint32_t ufs_test_store_open(uint64_t first,uint64_t blocks) { return hostStoreOpen(first,blocks) ? 1 : 0; }
+ uint32_t ufs_test_log_open(uint64_t first,uint64_t blocks) { return hostLogOpen(first,blocks) ? 1 : 0; }
+ uint32_t ufs_test_write(uint8_t lun,uint64_t lba,uint32_t blocks,const void *src) { return hostWrite4k(lun,lba,blocks,src); }
++uint32_t ufs_test_unmap(uint8_t lun,uint64_t lba,uint32_t blocks,uint32_t *scsi,uint32_t *sense) { return hostUnmapStore4k(lun,lba,blocks,scsi,sense); }
+ uint32_t ufs_test_sync() { return hostSyncCache(); }
+ uint32_t ufs_test_nop() {
+   return hostNop();

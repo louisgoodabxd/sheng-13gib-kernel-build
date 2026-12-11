@@ -1,0 +1,17 @@
+diff --git a/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c b/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c
+index 974e1bb..9a4baf8 100644
+--- a/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c
++++ b/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c
+@@ -64,9 +64,9 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
+   // 0x880000000 + 1 GiB and 0x8C0000000 + 5 GiB, category SDRAM). DxeCore got a synchronous external abort
+   // clearing memory at 0x8BB300000 (8 GiB) / 0x8B9D00000 (12 GiB), so the NULL-FDT static fallback caps below both.
+   {"DRAM bank 1 low", 0x880000000, 0x39000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+-  // Full five-GiB extent reported by the hardware SMEM partition table.
+-  // First four GiB reached userland; the added last GiB needs hardware validation.
+-  {"DRAM bank 1 high", 0x8C0000000, 0x140000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
++  // 13 GiB contiguous high DRAM bank (0x8C0000000..0xC00000000) for 16 GiB sheng.
++  // Static NULL-FDT fallback matching ShengPrepareMemoryMap() dynamic FDT high bank.
++  {"DRAM bank 1 high", 0x8C0000000, 0x340000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+   {"IMEM Base", 0x14680000, 0x0002A000, NoHob, MMAP_IO, INITIALIZED, Conv, NS_DEVICE},
+   {"IMEM Cookie Base", 0x146AA000, 0x00016000, AddDev, MMAP_IO, INITIALIZED, Conv, NS_DEVICE},
+   {"IPC_ROUTER_TOP", 0x00400000, 0x00100000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},

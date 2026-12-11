@@ -1,0 +1,1475 @@
+diff --git a/package/GpuDcvsPolicy.h b/package/GpuDcvsPolicy.h
+new file mode 100644
+--- /dev/null
++++ b/package/GpuDcvsPolicy.h
+@@ -0,0 +1,444 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// GPU DCVS level decision and GMU GX idle OOB state machine, kept free of MMIO, floating-point,
++// and Mach types so the exact shipped logic runs in both GpuPowerProbe.cpp and gpu_dcvs_host.c.
++#ifndef GPU_DCVS_POLICY_H
++#define GPU_DCVS_POLICY_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    SHENG_GPU_DCVS_BUSY_TOP_PCT = 85,
++    SHENG_GPU_DCVS_RUN_TOP_NS = 50000000,
++    SHENG_GPU_DCVS_UP_HEADROOM_PCT = 110,
++    SHENG_GPU_DCVS_DOWN_HEADROOM_PCT = 80,
++    SHENG_GPU_DCVS_DOWN_WINDOWS = 4,
++    SHENG_GPU_DCVS_IDLE_NS = 400000000,
++};
++
++enum {
++    SHENG_GPU_GX_DEFAULT_IDLE_MS = 500,
++    SHENG_GPU_GX_MIN_IDLE_MS = 400,
++    SHENG_GPU_GX_MAX_IDLE_MS = 5000,
++    SHENG_GPU_GX_RELEASE_GRACE_NS = 32000000,
++    SHENG_GPU_GX_MAX_CONSEC_FAILS = 3,
++};
++
++enum sheng_gpu_gx_pin_result {
++    SHENG_GPU_GX_PIN_BYPASS = 0,
++    SHENG_GPU_GX_PIN_HELD = 1,
++    SHENG_GPU_GX_PIN_NEED_ACQUIRE = 2,
++    SHENG_GPU_GX_PIN_DENIED = 3,
++};
++
++struct sheng_gpu_dcvs_decision {
++    unsigned want;
++    unsigned reason;
++    unsigned down;
++    int rested;
++};
++
++struct sheng_gpu_gx_state {
++    uint32_t enabled;
++    uint32_t max_consec_fails;
++    uint64_t release_idle_ns;
++    uint64_t release_grace_ns;
++
++    uint32_t bringup_done;
++    uint32_t oob_held;
++    uint32_t releasing;
++    uint32_t disarmed;
++    uint32_t active_refs;
++    uint32_t irq_active;
++    uint32_t irq_seen_during_release;
++    uint32_t consec_ack_fails;
++    uint32_t consec_release_fails;
++    uint64_t last_activity_ns;
++
++    // Telemetry exported to native_gpu_oob[12]:
++    // [0] enabled, [1] acquire_ok, [2] acquire_fail, [3] release_attempts,
++    // [4] release_ok, [5] release_fail, [6] guarded, [7] held,
++    // [8] disarmed, [9] gx_off_samples, [10] gx_samples, [11] release_aborts
++    uint32_t acquire_ok;
++    uint32_t acquire_fail;
++    uint32_t release_attempts;
++    uint32_t release_ok;
++    uint32_t release_fail;
++    uint32_t guarded;
++    uint32_t gx_off_samples;
++    uint32_t gx_samples;
++    uint32_t release_aborts;
++    uint32_t irq_guarded;
++};
++
++static inline unsigned sheng_gpu_dcvs_level_for_mhz(const uint32_t *mhz_table, unsigned top_level, uint64_t mhz)
++{
++    unsigned level = 1;
++    if (top_level < 1) return 1;
++    while (level < top_level && mhz_table[level] < mhz) ++level;
++    return level;
++}
++
++// `display_bound` is an opt-in compatibility policy, not part of the default governor. The old
++// unconditional use of the last display wait turned every wallpaper/compositing window with at
++// least 3% GPU activity into an immediate 680 MHz vote. Quiet windows below SHENG_GPU_DCVS_IDLE_NS
++// also step down via the standard 4-window ladder so sparse (<3 Hz) UI ticks cannot pin 680 MHz.
++static inline struct sheng_gpu_dcvs_decision sheng_gpu_dcvs_decide(
++    const uint32_t *mhz_table,
++    unsigned top_level,
++    unsigned cur,
++    unsigned floor,
++    unsigned active_floor,
++    unsigned down,
++    unsigned hold,
++    uint64_t sum_busy,
++    uint64_t sum_ns,
++    uint64_t run_ns,
++    uint64_t need,
++    uint64_t peak,
++    uint64_t quiet_ns,
++    int light_active,
++    int span_active,
++    int display_bound,
++    int touch_boost,
++    int wake_boost)
++{
++    struct sheng_gpu_dcvs_decision out;
++    if (top_level < 1) top_level = 1;
++    if (floor < 1) floor = 1;
++    if (floor > top_level) floor = top_level;
++    if (active_floor < floor) active_floor = floor;
++    if (active_floor > top_level) active_floor = top_level;
++    if (cur < 1) cur = 1;
++    if (cur > top_level) cur = top_level;
++
++    out.want = cur;
++    out.reason = 0;
++    out.down = down;
++    out.rested = 0;
++
++    if (sum_ns && (sum_busy * 100 > sum_ns * SHENG_GPU_DCVS_BUSY_TOP_PCT ||
++                   run_ns >= SHENG_GPU_DCVS_RUN_TOP_NS || display_bound)) {
++        out.want = top_level;
++        out.reason = 1;
++        out.down = 0;
++    } else {
++        const unsigned need_level = sheng_gpu_dcvs_level_for_mhz(
++            mhz_table, top_level, need * SHENG_GPU_DCVS_UP_HEADROOM_PCT / 100);
++        if (need_level > cur) {
++            out.want = need_level;
++            out.reason = 2;
++            out.down = 0;
++        } else if (light_active || span_active) {
++            const unsigned min_active = light_active ? active_floor : floor;
++            if (cur < min_active) {
++                out.want = min_active;
++                out.reason = 2;
++                out.down = 0;
++            } else if (cur > min_active &&
++                       peak * 100 <= (uint64_t)mhz_table[cur - 1] * SHENG_GPU_DCVS_DOWN_HEADROOM_PCT) {
++                out.down = down + 1;
++                if (out.down >= SHENG_GPU_DCVS_DOWN_WINDOWS + hold) {
++                    out.want = cur - 1;
++                    out.reason = 3;
++                }
++            } else {
++                out.down = 0;
++            }
++        } else if (quiet_ns >= SHENG_GPU_DCVS_IDLE_NS) {
++            out.want = floor;
++            out.reason = 4;
++            out.down = 0;
++            out.rested = 1;
++        } else if (cur > floor &&
++                   peak * 100 <= (uint64_t)mhz_table[cur - 1] * SHENG_GPU_DCVS_DOWN_HEADROOM_PCT) {
++            // Walk down during pre-rest quiet windows so intermittent <3 Hz ticks cannot pin top OPP.
++            out.down = down + 1;
++            if (out.down >= SHENG_GPU_DCVS_DOWN_WINDOWS + hold) {
++                out.want = cur - 1;
++                out.reason = 3;
++            }
++        } else {
++            out.down = 0;
++        }
++    }
++
++    if (touch_boost) {
++        out.want = top_level;
++        out.reason = 5;
++        out.down = 0;
++        out.rested = 0;
++    } else if (wake_boost) {
++        const uint64_t wake_mhz = (uint64_t)mhz_table[cur] * 2 > 578 ? (uint64_t)mhz_table[cur] * 2 : 578;
++        const unsigned wake = sheng_gpu_dcvs_level_for_mhz(mhz_table, top_level, wake_mhz);
++        if (out.want < wake) {
++            out.want = wake;
++            out.reason = 6;
++        }
++        out.down = 0;
++        out.rested = 0;
++    }
++    if (out.want < floor) {
++        out.want = floor;
++        out.reason = 7;
++        out.down = 0;
++    }
++    return out;
++}
++
++static inline void sheng_gpu_gx_init(
++    struct sheng_gpu_gx_state *s,
++    int enabled,
++    uint64_t release_idle_ns,
++    uint64_t release_grace_ns)
++{
++    s->enabled = enabled ? 1u : 0u;
++    s->max_consec_fails = SHENG_GPU_GX_MAX_CONSEC_FAILS;
++    s->release_idle_ns = release_idle_ns < (uint64_t)SHENG_GPU_DCVS_IDLE_NS
++        ? (uint64_t)SHENG_GPU_DCVS_IDLE_NS : release_idle_ns;
++    s->release_grace_ns = release_grace_ns;
++    s->bringup_done = 0;
++    s->oob_held = 0;
++    s->releasing = 0;
++    s->disarmed = 0;
++    s->active_refs = 0;
++    s->irq_active = 0;
++    s->irq_seen_during_release = 0;
++    s->consec_ack_fails = 0;
++    s->consec_release_fails = 0;
++    s->last_activity_ns = 0;
++    s->acquire_ok = 0;
++    s->acquire_fail = 0;
++    s->release_attempts = 0;
++    s->release_ok = 0;
++    s->release_fail = 0;
++    s->guarded = 0;
++    s->gx_off_samples = 0;
++    s->gx_samples = 0;
++    s->release_aborts = 0;
++    s->irq_guarded = 0;
++}
++
++static inline void sheng_gpu_gx_mark_bringup_oob(
++    struct sheng_gpu_gx_state *s,
++    int ack_ok,
++    int gx_on,
++    uint64_t now_ns)
++{
++    s->last_activity_ns = now_ns;
++    if (ack_ok && gx_on) {
++        s->oob_held = 1u;
++        s->consec_ack_fails = 0;
++        if (s->enabled) s->acquire_ok++;
++    } else if (s->enabled) {
++        s->acquire_fail++;
++        s->consec_ack_fails++;
++        if (gx_on) s->oob_held = 1u;
++        if (s->consec_ack_fails >= s->max_consec_fails) s->disarmed = 1u;
++    } else if (gx_on) {
++        s->oob_held = 1u;
++    }
++}
++
++// Called under the IRQ-safe GX spinlock for active callers (ringWrite/ringRead/preemptWrite/timerRead/gpuRestart).
++static inline enum sheng_gpu_gx_pin_result sheng_gpu_gx_fast_pin(
++    struct sheng_gpu_gx_state *s,
++    int gx_on,
++    int can_block,
++    uint64_t now_ns)
++{
++    if (!s->enabled) return SHENG_GPU_GX_PIN_BYPASS;
++    if (s->disarmed) {
++        if (gx_on) return SHENG_GPU_GX_PIN_BYPASS;
++        if (can_block) return SHENG_GPU_GX_PIN_NEED_ACQUIRE;
++        s->guarded++;
++        return SHENG_GPU_GX_PIN_DENIED;
++    }
++    if (s->oob_held && !s->releasing) {
++        s->active_refs++;
++        s->last_activity_ns = now_ns;
++        return SHENG_GPU_GX_PIN_HELD;
++    }
++    if (can_block) return SHENG_GPU_GX_PIN_NEED_ACQUIRE;
++    // Non-blocking context cannot wait for OOB ack; allow only if GX is visibly on and not mid-release.
++    if (gx_on && !s->releasing) {
++        s->active_refs++;
++        s->last_activity_ns = now_ns;
++        return SHENG_GPU_GX_PIN_HELD;
++    }
++    s->guarded++;
++    return SHENG_GPU_GX_PIN_DENIED;
++}
++
++// Called under the IRQ-safe GX spinlock for passive observers (heartbeat, gpuPerfTick, DCVS ring poll).
++// Never wakes a collapsed GX domain; pins GX against collapse while the caller reads registers.
++static inline int sheng_gpu_gx_try_passive_pin(struct sheng_gpu_gx_state *s, int gx_on)
++{
++    if (!s->enabled) return gx_on ? 1 : 0;
++    if ((s->oob_held || s->disarmed) && !s->releasing && gx_on) {
++        s->active_refs++;
++        return 1;
++    }
++    return 0;
++}
++
++static inline void sheng_gpu_gx_unpin(struct sheng_gpu_gx_state *s, uint64_t now_ns)
++{
++    if (!s->enabled) return;
++    if (s->active_refs > 0) s->active_refs--;
++    if (now_ns > s->last_activity_ns) s->last_activity_ns = now_ns;
++}
++
++// Hard-IRQ context guard (called under IRQ-disabled spinlock). Never blocks or acquires OOB.
++static inline int sheng_gpu_gx_irq_enter(struct sheng_gpu_gx_state *s, int gx_on)
++{
++    if (!s->enabled) return 1;
++    if (!gx_on) {
++        s->guarded++;
++        s->irq_guarded++;
++        return 0;
++    }
++    if (s->releasing) s->irq_seen_during_release = 1u;
++    s->irq_active++;
++    return 1;
++}
++
++static inline void sheng_gpu_gx_irq_exit(struct sheng_gpu_gx_state *s, int had_status, uint64_t now_ns)
++{
++    if (!s->enabled) return;
++    if (s->irq_active > 0) s->irq_active--;
++    if (had_status && now_ns > s->last_activity_ns) s->last_activity_ns = now_ns;
++}
++
++// Called under spinlock (while caller holds the outer OOB mutex) after attempting H2G GPU_SET.
++// Returns 1 if GX is usable (and pins active_refs if pin_caller != 0), else 0.
++static inline int sheng_gpu_gx_complete_acquire(
++    struct sheng_gpu_gx_state *s,
++    int ack_ok,
++    int gx_on,
++    int pin_caller,
++    uint64_t now_ns)
++{
++    if (ack_ok && gx_on) {
++        s->oob_held = 1u;
++        s->consec_ack_fails = 0;
++        s->consec_release_fails = 0;
++        s->acquire_ok++;
++        s->last_activity_ns = now_ns;
++        if (pin_caller) s->active_refs++;
++        return 1;
++    }
++    s->acquire_fail++;
++    s->consec_ack_fails++;
++    if (s->consec_ack_fails >= s->max_consec_fails) {
++        // Sticky fallback to GX-always-on: stop all future releases instead of hanging the GPU.
++        s->disarmed = 1u;
++    }
++    if (gx_on) {
++        // GX is powered despite missing ack: keep vote held and let caller proceed safely.
++        s->oob_held = 1u;
++        s->last_activity_ns = now_ns;
++        if (pin_caller) s->active_refs++;
++        return 1;
++    }
++    s->guarded++;
++    return 0;
++}
++
++// Phase 1 of OOB release (under outer OOB mutex + inner spinlock): verify idle preconditions
++// and enter releasing state so new fast-path callers block on the OOB mutex.
++static inline int sheng_gpu_gx_begin_release(
++    struct sheng_gpu_gx_state *s,
++    int force_bringup,
++    int rested,
++    int at_floor,
++    uint64_t quiet_ns,
++    uint64_t now_ns)
++{
++    if (!s->enabled || s->disarmed || !s->oob_held || s->releasing) return 0;
++    if (!s->bringup_done) return 0;
++    if (s->active_refs != 0 || s->irq_active != 0) return 0;
++    if (!force_bringup) {
++        if (!rested || !at_floor || quiet_ns < s->release_idle_ns) return 0;
++        if (now_ns < s->last_activity_ns || now_ns - s->last_activity_ns < s->release_grace_ns) return 0;
++    }
++    s->releasing = 1u;
++    s->irq_seen_during_release = 0;
++    return 1;
++}
++
++// Phase 2 precondition check (under outer OOB mutex + inner spinlock, immediately before writing
++// H2G bit 31): ensures no active ref, IRQ, disarm, or ring submission arrived during ring check.
++static inline int sheng_gpu_gx_can_commit_release(
++    const struct sheng_gpu_gx_state *s,
++    int force_bringup,
++    int ring_empty,
++    int gx_on,
++    uint64_t now_ns)
++{
++    if (!s->releasing || !s->enabled || s->disarmed || !s->oob_held) return 0;
++    if (s->active_refs != 0 || s->irq_active != 0 || s->irq_seen_during_release) return 0;
++    if (!ring_empty || !gx_on) return 0;
++    if (!force_bringup && (now_ns < s->last_activity_ns || now_ns - s->last_activity_ns < s->release_grace_ns)) {
++        return 0;
++    }
++    return 1;
++}
++
++static inline void sheng_gpu_gx_abort_release(struct sheng_gpu_gx_state *s)
++{
++    if (s->releasing) {
++        s->releasing = 0;
++        s->release_aborts++;
++    }
++}
++
++// Phase 3 of OOB release (still under spinlock, right after single-write H2G bit 31 + barrier).
++static inline void sheng_gpu_gx_finish_release(struct sheng_gpu_gx_state *s, int write_ok)
++{
++    s->releasing = 0;
++    s->release_attempts++;
++    if (write_ok) {
++        s->oob_held = 0;
++        s->consec_release_fails = 0;
++        s->release_ok++;
++    } else {
++        s->release_fail++;
++        s->consec_release_fails++;
++        if (s->consec_release_fails >= s->max_consec_fails) {
++            s->disarmed = 1u;
++        }
++    }
++}
++
++static inline void sheng_gpu_gx_note_dcvs_sample(struct sheng_gpu_gx_state *s, int gx_on)
++{
++    if (!s->enabled) return;
++    s->gx_samples++;
++    if (!gx_on) s->gx_off_samples++;
++}
++
++static inline void sheng_gpu_gx_export_telemetry(const struct sheng_gpu_gx_state *s, volatile uint32_t out[12])
++{
++    out[0] = s->enabled;
++    out[1] = s->acquire_ok;
++    out[2] = s->acquire_fail;
++    out[3] = s->release_attempts;
++    out[4] = s->release_ok;
++    out[5] = s->release_fail;
++    out[6] = s->guarded;
++    out[7] = s->enabled ? s->oob_held : 0u;
++    out[8] = s->disarmed;
++    out[9] = s->gx_off_samples;
++    out[10] = s->gx_samples;
++    out[11] = s->release_aborts;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/package/GpuPowerProbe.cpp b/package/GpuPowerProbe.cpp
+--- a/package/GpuPowerProbe.cpp
++++ b/package/GpuPowerProbe.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #include "BootLatencyTrace.h"
++#include "GpuDcvsPolicy.h"
+ // Default-off, staged read-only observation of the Adreno power and clock state. `gpu-power=<n>`:
+ //   1  read GCC GPU branches, GPUCC gdscr/branches, GPU SMMU global space 0 and RBBM_STATUS, each only when the previous stage
+ //      showed its prerequisite on (GpuPowerBoard.h); no register is written
+@@ -50,6 +51,7 @@
+ // until a boot has shown it.
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <libkern/c++/OSSharedPtr.h>
+ #include <kern/thread.h>
+@@ -340,6 +342,9 @@
+ extern "C" {
+ uint32_t native_gpu_perf_vote[2];   // OPP and bandwidth index of the initial HFI vote
+ uint32_t native_gpu_gx[8];   // vote status, fw error, oob ack polls, gx before, gx after, gx gdscr, RBBM_STATUS, GBIF_HALT
++// [0] enabled, [1] acquire ok, [2] acquire fail, [3] release attempts, [4] release ok, [5] release fail,
++// [6] guarded skips, [7] held, [8] sticky disarmed, [9] gx-off samples, [10] gx samples, [11] release aborts
++volatile uint32_t native_gpu_oob[12];
+ }
+ int hfiWait(void *) {IODelay(100); return 0;}
+ // Mode 9. GPU register access through the cold-start GPU window (dword offsets), and the GMU core window.
+@@ -358,10 +363,229 @@
+     gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGxStatus, &v);
+     return !(v & 3);
+ }
++extern "C" int get_preemption_level(void);
++static inline uint64_t gpuGxNowNs() {
++    uint64_t ns = 0;
++    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++    return ns;
++}
++// Opt-in GMU OOB GPU_SET idle collapse (boot-arg gpu-gx-idle=1, default 0).
++// Lock hierarchy (strict DAG, deadlock-free):
++//   NativeAdrenoSubmit mutex (outer) -> gGpuOobLock (IOLock, serializes blocking H2G/G2H handshakes)
++//   -> gGpuGxSpinLock (IOSimpleLock, IRQ-disabled, protects O(1) refcount/state and single-write H2G clear).
++// Hard-IRQ context (gpuIrq) only touches gGpuGxSpinLock and never blocks on gGpuOobLock.
++static IOLock *gGpuOobLock;
++static IOSimpleLock *gGpuGxSpinLock;
++static bool gGpuGxIdle;
++static sheng_gpu_gx_state gGpuGx;
++
++static inline void gpuGxSyncTelemetryLocked() {
++    sheng_gpu_gx_export_telemetry(&gGpuGx, native_gpu_oob);
++}
++
++static bool gpuGxInitState(bool wantIdle, unsigned idleMs) {
++    if (idleMs < SHENG_GPU_GX_MIN_IDLE_MS) idleMs = SHENG_GPU_GX_MIN_IDLE_MS;
++    if (idleMs > SHENG_GPU_GX_MAX_IDLE_MS) idleMs = SHENG_GPU_GX_MAX_IDLE_MS;
++    if (wantIdle) {
++        if (!gGpuOobLock) gGpuOobLock = IOLockAlloc();
++        if (!gGpuGxSpinLock) gGpuGxSpinLock = IOSimpleLockAlloc();
++        if (!gGpuOobLock || !gGpuGxSpinLock) wantIdle = false;
++    }
++    gGpuGxIdle = wantIdle;
++    sheng_gpu_gx_init(&gGpuGx, wantIdle ? 1 : 0, uint64_t(idleMs) * 1000000ull, SHENG_GPU_GX_RELEASE_GRACE_NS);
++    gpuGxSyncTelemetryLocked();
++    return wantIdle;
++}
++
++// Performs the blocking H2G GPU_SET (bit 30) + G2H ack poll (bit 31, 10 ms budget) + G2H clear.
++// Caller must hold gGpuOobLock (or be single-threaded bring-up) and must NOT hold gGpuGxSpinLock.
++static bool gpuOobHardwareAcquire(unsigned *pollsOut) {
++    unsigned polls = 101;
++    if (gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kH2gSet, 1u << 30)) {
++        if (pollsOut) *pollsOut = polls;
++        return false;
++    }
++    gColdDevice.io.barrier(gColdDevice.io.cookie);
++    bool acknowledged = false;
++    for (unsigned i = 1; i <= 100; ++i) {
++        uint32_t info = 0;
++        if (gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kG2hInfo, &info)) break;
++        polls = i;
++        if (info & (1u << 31)) {acknowledged = true; break;}
++        IODelay(100);
++    }
++    (void)gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kG2hClr, 1u << 31);
++    gColdDevice.io.barrier(gColdDevice.io.cookie);
++    if (pollsOut) *pollsOut = polls;
++    return acknowledged;
++}
++
++static bool gpuOobAcquireBringup(unsigned *pollsOut = nullptr) {
++    unsigned polls = 101;
++    const bool ack = gpuOobHardwareAcquire(&polls);
++    const bool on = gxOn();
++    if (pollsOut) *pollsOut = polls;
++    const uint64_t now = gpuGxNowNs();
++    if (gGpuGxSpinLock) {
++        const IOInterruptState ist = IOSimpleLockLockDisableInterrupt(gGpuGxSpinLock);
++        sheng_gpu_gx_mark_bringup_oob(&gGpuGx, ack ? 1 : 0, on ? 1 : 0, now);
++        gpuGxSyncTelemetryLocked();
++        IOSimpleLockUnlockEnableInterrupt(gGpuGxSpinLock, ist);
++    } else {
++        sheng_gpu_gx_mark_bringup_oob(&gGpuGx, ack ? 1 : 0, on ? 1 : 0, now);
++        gpuGxSyncTelemetryLocked();
++    }
++    return ack && on;
++}
++
++// Active pin + on-demand OOB re-acquire RAII guard for ring/preempt/timer/restart paths.
++struct GpuGxGuard {
++    bool pinned = false;
++    bool usable = false;
++    explicit GpuGxGuard(bool allowAcquire, bool forceRestart = false) {
++        if (!gGpuGxIdle) {usable = true; return;}
++        const bool canBlock = allowAcquire && ml_get_interrupts_enabled() && !ml_at_interrupt_context() && get_preemption_level() == 0;
++        const uint64_t now = gpuGxNowNs();
++        IOInterruptState ist = IOSimpleLockLockDisableInterrupt(gGpuGxSpinLock);
++        const sheng_gpu_gx_pin_result fast = sheng_gpu_gx_fast_pin(&gGpuGx, gxOn() ? 1 : 0, canBlock ? 1 : 0, now);
++        gpuGxSyncTelemetryLocked();
++        IOSimpleLockUnlockEnableInterrupt(gGpuGxSpinLock, ist);
++        if (fast == SHENG_GPU_GX_PIN_BYPASS) {usable = true; return;}
++        if (fast == SHENG_GPU_GX_PIN_HELD) {pinned = true; usable = true; return;}
++        if (fast == SHENG_GPU_GX_PIN_DENIED) {usable = false; return;}
++
++        // Slow path: serialize OOB re-acquire against concurrent submissions and DCVS release.
++        IOLockLock(gGpuOobLock);
++        const uint64_t t2 = gpuGxNowNs();
++        ist = IOSimpleLockLockDisableInterrupt(gGpuGxSpinLock);
++        const bool alreadyOn = gxOn();
++        const sheng_gpu_gx_pin_result recheck = sheng_gpu_gx_fast_pin(&gGpuGx, alreadyOn ? 1 : 0, 1, t2);
++        if (recheck == SHENG_GPU_GX_PIN_BYPASS && (!forceRestart || alreadyOn)) {
++            gpuGxSyncTelemetryLocked();
++            IOSimpleLockUnlockEnableInterrupt(gGpuGxSpinLock, ist);
++            IOLockUnlock(gGpuOobLock);
++            usable = true;
++            return;
++        }
++        if (recheck == SHENG_GPU_GX_PIN_HELD) {
++            gpuGxSyncTelemetryLocked();
++            IOSimpleLockUnlockEnableInterrupt(gGpuGxSpinLock, ist);
++            IOLockUnlock(gGpuOobLock);
++            pinned = true;
++            usable = true;
++            return;
++        }
++        IOSimpleLockUnlockEnableInterrupt(gGpuGxSpinLock, ist);
++
++        const bool ack = gpuOobHardwareAcquire(nullptr);
++        const bool on = gxOn();
++        const uint64_t t3 = gpuGxNowNs();
++        ist = IOSimpleLockLockDisableInterrupt(gGpuGxSpinLock);
++        const int ok = sheng_gpu_gx_complete_acquire(&gGpuGx, ack ? 1 : 0, on ? 1 : 0, 1, t3);
++        gpuGxSyncTelemetryLocked();
++        IOSimpleLockUnlockEnableInterrupt(gGpuGxSpinLock, ist);
++        IOLockUnlock(gGpuOobLock);
++        if (ok) {pinned = true; usable = true;}
++    }
++    ~GpuGxGuard() {
++        if (!pinned) return;
++        const uint64_t now = gpuGxNowNs();
++        const IOInterruptState ist = IOSimpleLockLockDisableInterrupt(gGpuGxSpinLock);
++        sheng_gpu_gx_unpin(&gGpuGx, now);
++        gpuGxSyncTelemetryLocked();
++        IOSimpleLockUnlockEnableInterrupt(gGpuGxSpinLock, ist);
++    }
++    bool ok() const {return usable;}
++    GpuGxGuard(const GpuGxGuard &) = delete;
++    GpuGxGuard &operator=(const GpuGxGuard &) = delete;
++};
++
++// Non-waking RAII guard for passive observers (heartbeat, gpuPerfTick, DCVS ring poll).
++struct GpuGxTryPin {
++    bool pinned = false;
++    bool usable = false;
++    GpuGxTryPin() {
++        if (!gGpuGxIdle) {usable = gxOn(); return;}
++        const IOInterruptState ist = IOSimpleLockLockDisableInterrupt(gGpuGxSpinLock);
++        if (sheng_gpu_gx_try_passive_pin(&gGpuGx, gxOn() ? 1 : 0)) {
++            pinned = true;
++            usable = true;
++        }
++        IOSimpleLockUnlockEnableInterrupt(gGpuGxSpinLock, ist);
++    }
++    ~GpuGxTryPin() {
++        if (!pinned) return;
++        const IOInterruptState ist = IOSimpleLockLockDisableInterrupt(gGpuGxSpinLock);
++        if (gGpuGx.active_refs > 0) gGpuGx.active_refs--;
++        IOSimpleLockUnlockEnableInterrupt(gGpuGxSpinLock, ist);
++    }
++    bool ok() const {return usable;}
++    GpuGxTryPin(const GpuGxTryPin &) = delete;
++    GpuGxTryPin &operator=(const GpuGxTryPin &) = delete;
++};
++
++static inline bool gpuGxIrqEnter() {
++    if (!gGpuGxIdle) return true;
++    const IOInterruptState ist = IOSimpleLockLockDisableInterrupt(gGpuGxSpinLock);
++    const int allow = sheng_gpu_gx_irq_enter(&gGpuGx, gxOn() ? 1 : 0);
++    if (!allow) gpuGxSyncTelemetryLocked();
++    IOSimpleLockUnlockEnableInterrupt(gGpuGxSpinLock, ist);
++    return allow != 0;
++}
++
++static inline void gpuGxIrqExit(bool hadStatus) {
++    if (!gGpuGxIdle) return;
++    const uint64_t now = hadStatus ? gpuGxNowNs() : 0;
++    const IOInterruptState ist = IOSimpleLockLockDisableInterrupt(gGpuGxSpinLock);
++    sheng_gpu_gx_irq_exit(&gGpuGx, hadStatus ? 1 : 0, now);
++    IOSimpleLockUnlockEnableInterrupt(gGpuGxSpinLock, ist);
++}
++
++// Attempts a serialized OOB clear (H2G bit 31). Returns true if OOB was released or already released.
++static bool gpuOobTryRelease(bool forceBringup, bool rested, bool atFloor, uint64_t quietNs) {
++    if (!gGpuGxIdle) return true;
++    IOLockLock(gGpuOobLock);
++    const uint64_t now = gpuGxNowNs();
++    IOInterruptState ist = IOSimpleLockLockDisableInterrupt(gGpuGxSpinLock);
++    if (!sheng_gpu_gx_begin_release(&gGpuGx, forceBringup ? 1 : 0, rested ? 1 : 0, atFloor ? 1 : 0, quietNs, now)) {
++        const bool held = gGpuGx.oob_held != 0;
++        gpuGxSyncTelemetryLocked();
++        IOSimpleLockUnlockEnableInterrupt(gGpuGxSpinLock, ist);
++        IOLockUnlock(gGpuOobLock);
++        return !held;
++    }
++    IOSimpleLockUnlockEnableInterrupt(gGpuGxSpinLock, ist);
++
++    // Check ring empty while gGpuOobLock blocks new submissions from acquiring OOB.
++    const bool onBefore = gxOn();
++    const bool ringEmpty = onBefore && gpuRd(A740_CP_RB_RPTR) == gpuRd(A740_CP_RB_WPTR);
++    const uint64_t tCommit = gpuGxNowNs();
++
++    ist = IOSimpleLockLockDisableInterrupt(gGpuGxSpinLock);
++    bool released = false;
++    if (sheng_gpu_gx_can_commit_release(&gGpuGx, forceBringup ? 1 : 0, ringEmpty ? 1 : 0, gxOn() ? 1 : 0, tCommit)) {
++        // Single-write H2G bit 31 clear under IRQ-disabled spinlock so gpuIrq cannot race collapse.
++        const bool writeOk = gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kH2gSet, 1u << 31) == 0;
++        if (writeOk) gColdDevice.io.barrier(gColdDevice.io.cookie);
++        sheng_gpu_gx_finish_release(&gGpuGx, writeOk ? 1 : 0);
++        released = writeOk;
++    } else {
++        sheng_gpu_gx_abort_release(&gGpuGx);
++    }
++    gpuGxSyncTelemetryLocked();
++    IOSimpleLockUnlockEnableInterrupt(gGpuGxSpinLock, ist);
++    IOLockUnlock(gGpuOobLock);
++    return released;
++}
++
+ int ringWrite(void *, uint32_t reg, uint32_t value) {
++    GpuGxGuard guard(true);
++    if (!guard.ok()) return 1;
+     return gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuGpu, size_t(reg) * 4, value);
+ }
+ int ringRead(void *, uint32_t reg, uint32_t *value) {
++    GpuGxGuard guard(true);
++    if (!guard.ok()) return 1;
+     return gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuGpu, size_t(reg) * 4, value);
+ }
+ int ringBarrier(void *) {__asm__ volatile("dsb sy" ::: "memory"); return 0;}
+@@ -371,11 +595,13 @@
+ int gmuWrAt(void *, uint32_t dword, uint32_t value) {
+     return gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, size_t(kGmuReg(dword)), value);
+ }
+-// AHB fence bit 1 reports dropped context-switch register writes. The keepalive
+-// vote is already held; retry for at most 2 ms while the GPU domain wakes.
++// AHB fence bit 1 reports dropped context-switch register writes. Pin GX across the whole retry
++// loop so the domain cannot collapse mid-retry while waiting for the AHB fence to clear.
+ int preemptWrite(void *, uint32_t reg, uint32_t value) {
++    GpuGxGuard guard(true);
++    if (!guard.ok()) return 1;
+     for (unsigned attempt = 0; attempt < 200; ++attempt) {
+-        if (ringWrite(nullptr, reg, value)) return 1;
++        if (gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuGpu, size_t(reg) * 4, value)) return 1;
+         ringBarrier(nullptr);
+         uint32_t status = 0;
+         if (gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGmuReg(0x23b13), &status)) return 1;
+@@ -402,7 +628,6 @@
+ volatile uint32_t gIrqCount;
+ unsigned gPauseUs = 1000;
+ extern "C" {volatile uint64_t native_gpu_idle_sleeps, native_gpu_idle_spins, native_gpu_idle_timeouts;}
+-extern "C" int get_preemption_level(void);
+ int ringIdle(void *) {
+     if (gIrqAttached && ml_get_interrupts_enabled() && !ml_at_interrupt_context() && get_preemption_level() == 0) {
+         assert_wait_timeout(event_t(&gIrqCount), THREAD_UNINT, gPauseUs, NSEC_PER_USEC);
+@@ -718,6 +943,7 @@
+     // a6xx_irq: read RBBM_INT_0_STATUS and clear it through RBBM_INT_CLEAR_CMD before anything else, so the level line drops
+     // before the EOI. A storm (a line with no source to clear) masks the GPU interrupts instead of hanging the boot CPU; the
+     // fence interrupts of a running desktop are not one (the waiters then fall back to their 100 us timeout).
++    if (!gpuGxIrqEnter()) return;
+     const uint32_t status = gpuRd(A740_RBBM_INT_0_STATUS);
+     if (status) gpuWr(A740_RBBM_INT_CLEAR_CMD, status);
+     gIrqLast = status;
+@@ -725,6 +951,7 @@
+     gIrqCount = gIrqCount + 1;
+     gIrqEmpty = status ? 0 : gIrqEmpty + 1;
+     if (gIrqEmpty > 100000) gpuWr(A740_RBBM_INT_0_MASK, 0);
++    gpuGxIrqExit(status != 0);
+     // The CP finished a context switch (RBBM_INT_0_MASK bit 8, CP_SW, as a6xx_irq's a6xx_preempt_irq): the driver gives the ring the
+     // CP moved to its write pointer. Every other source keeps the fence waiters' own polling.
+     if (status & (1u << 8)) {
+@@ -1041,7 +1268,12 @@
+ // ADRENO_VM_START), set at publication from the GPU context's ias.
+ NativeAdrenoAbiDeviceInfo gDeviceInfo = {0x43050a01u, 3u << 20, 0x1000000ull, 0x1fffffffff000ull, GpuClientVaStart,
+                                          0, 16, 6, 1, 4, NativeAdrenoDeviceClientIova, 0};
+-int timerRead(void *, uint32_t reg, uint32_t *value) {*value = gpuRd(reg); return 0;}
++int timerRead(void *, uint32_t reg, uint32_t *value) {
++    GpuGxGuard guard(true);
++    if (!guard.ok()) {*value = 0; return 1;}
++    *value = gpuRd(reg);
++    return 0;
++}
+ const NativeAdrenoTimeIo gTimerIo{nullptr, timerRead};
+ IOReturn wcall(IOUserClient *uc, uint32_t method, const void *in, void *out) {
+     char mark[64];
+@@ -1587,6 +1819,7 @@
+ }
+ void startHeartbeatThread();
+ void startGpuDcvs();
++unsigned bootArg(const char *name, unsigned fallback);
+ // hw_init (a6xx_gpu.c), A740 branches only, up to CP_SQE_INSTR_BASE; OOB GPU_SET is already held (mode 8). The restart after a hang runs
+ // it again, as a6xx_recover's msm_gpu_hw_init does.
+ void gpuHwInit() {
+@@ -1654,6 +1887,8 @@
+     r[0] = r[0] + 1;
+     auto fail = [&](uint32_t step, IOReturn status) {r[1] = step; r[2] = uint32_t(status); return status ? status : kIOReturnIOError;};
+     if (!ring) return fail(1, kIOReturnBadArgument);
++    GpuGxGuard gxGuard(true, true);
++    if (gGpuGxIdle && (!gxGuard.ok() || !gxOn())) return fail(2, kIOReturnIOError);
+     if (gxOn()) gpuWr(A740_CP_SQE_CNTL, 3);
+     // spin_until is bounded by ADRENO_IDLE_TIMEOUT (1 s); a GBIF register read is well under a microsecond, so 1000000 reads stay inside it.
+     IOReturn status = ring->busHalt(true, 1000000);
+@@ -1798,6 +2033,12 @@
+         setRow(5, "P start");
+         if (native_adreno_set_restart) native_adreno_set_restart(gpuRestart, nullptr);
+         publishAndWrapperTest(selftest);
++        if (gGpuGxIdle && native_adreno_published_service && native_adreno_published_service()) {
++            const IOInterruptState ist = IOSimpleLockLockDisableInterrupt(gGpuGxSpinLock);
++            gGpuGx.bringup_done = 1u;
++            IOSimpleLockUnlockEnableInterrupt(gGpuGxSpinLock, ist);
++            if (!gpuOobTryRelease(true, false, false, 0)) setRow(5, "P published gx-held");
++        }
+         if (bootArg("gpu-metal", 0) == 1) publishMetal();
+         if (bootArg("gpu-dcvs", 0)) startGpuDcvs();
+     }
+@@ -1808,9 +2049,11 @@
+ // upthreshold 50). A window's work is its busy time times the frequency it ran at, so the sum holds across a level change. The
+ // governor goes up at once to the lowest level at or above 1.1 x of that frequency, to the top when the span was over 85 % busy or
+ // after 50 ms busy without a break; it goes down one level after 4 windows in a row (5 right after a step up) that would have needed
+-// at most 0.8 x the next lower level, and back to the floor after 80 ms without work. `gpu-dcvs-min` is the floor level (default 3,
+-// 348 MHz). Each change is the same HFI GX_BW_PERF_VOTE as the boot vote, with that level's bandwidth. OPP MHz in sheng-gmu's table
+-// order.
++// at most 0.8 x the next lower level (including quiet windows below 400 ms so sparse ticks cannot pin 680 MHz), and back to the
++// floor after 400 ms without work. `gpu-dcvs-min` is the floor level (default 3, 348 MHz) and the default active floor.
++// `gpu-dcvs-active-min` can hold a higher active floor; `gpu-dcvs-display-top=1` restores the old display-triggered top vote for
++// A/B testing. Each change is the same HFI GX_BW_PERF_VOTE as the boot vote, with that level's bandwidth. OPP MHz in sheng-gmu's
++// table order.
+ // The span is 1 window by default: every window is judged by itself, and a load that starts in full reaches the top one window
+ // later. A window is shorter than the gap between two jobs of a sparse load, so its busy share is the length of the one job in it:
+ // at 680 MHz a job over 5.8 ms (36.2 % = 0.8 x 615 / (2 x 680)) clears the step-down count, and at 615 MHz a job over 7.3 ms
+@@ -1824,21 +2067,22 @@
+ constexpr unsigned kGpuTop = 8;
+ constexpr unsigned kGpuSpanMax = 8;   // `gpu-dcvs-span` at most
+ constexpr unsigned kGpuKeep = 16;     // windows whose busiest span decides a step down
++extern "C" volatile uint64_t native_legacy_last_display_wait __attribute__((weak_import));
+ extern "C" {
+ // [0] 1 running, [1] level now, [2] changes, [3] failed votes, [4] busy % over the last 10 s, [5..12] % of those 10 s at levels 1..8,
+ // [13] touch boosts, [14] wake boosts
+ volatile uint32_t native_gpu_dcvs[15];
+ // Every level change, the newest 256: [0] time (us since boot), [1] from << 56 | to << 48 | reason << 40 | span busy % << 32 | the MHz the span
+-// would have needed (32 bits). Reasons: 1 busy over 85 % or 50 ms without a break, 2 more frequency needed, 3 one step down, 4 idle for 80 ms,
++// would have needed (32 bits). Reasons: 1 busy over 85 % or 50 ms without a break, 2 more frequency needed, 3 one step down, 4 idle for 400 ms,
+ // 5 touch boost, 6 wake boost, 7 raised to the floor, 8 the vote failed.
+ volatile uint64_t native_gpu_dcvs_log[256][2];
+ volatile uint32_t native_gpu_dcvs_log_count;
+ // Level changes since boot by the reason above ([1..8], [0] unused): which rule moves the level.
+ volatile uint32_t native_gpu_dcvs_reasons[9];
+ // The windows of the last 10 s: [0] how many, [1] with busy time, [2] of those under 1 % busy, [3] without busy time but with ring
+-// words pending, [4] the longest busy time in one window (us), [5] the MHz it ran at; [6] rests since boot (80 ms without work),
++// words pending, [4] the longest busy time in one window (us), [5] the MHz it ran at; [6] rests since boot (400 ms without work),
+ // [7] the span in windows. macOS runs 55 to 61 never counted a wake boost, also not after 10 s without a submission (run61, 181 to
+-// 191 s), so some window in every 80 ms shows work there and the GPU never counts as rested; [1] to [3] tell which kind of work.
++// 191 s), so some window in every 400 ms shows work there and the GPU never counts as rested; [1] to [3] tell which kind of work.
+ volatile uint32_t native_gpu_dcvs_windows[8];
+ extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
+ }
+@@ -1861,15 +2105,12 @@
+     native_gpu_perf_vote[0] = level; native_gpu_perf_vote[1] = bw;
+     return true;
+ }
+-unsigned gpuLevelFor(uint64_t mhz) {
+-    unsigned l = 1;
+-    while (l < kGpuTop && kGpuMHz[l] < mhz) ++l;
+-    return l;
+-}
+ void gpuPerfTick(uint64_t busyTicks) {
+  static NativeGpuPerfCounters counters;static bool configured=false;
+  static uint64_t sample=0,lastBusy=0;
+  if(!boot_latency_enabled())return;
++ GpuGxTryPin gxPin;
++ if(!gxPin.ok())return;
+  if(!configured) {
+   counters.configure([](uint32_t reg,uint32_t value){gpuWr(reg,value);});
+   __asm__ volatile("dsb sy" ::: "memory");configured=true;
+@@ -1903,6 +2144,10 @@
+     unsigned floor = bootArg("gpu-dcvs-min", 3);
+     if (floor < 1) floor = 1;
+     if (floor > kGpuTop) floor = kGpuTop;
++    unsigned activeMin = bootArg("gpu-dcvs-active-min", floor);
++    if (activeMin < floor) activeMin = floor;
++    if (activeMin > kGpuTop) activeMin = kGpuTop;
++    const bool displayTop = bootArg("gpu-dcvs-display-top", 0) != 0;
+     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x23b0e), 0xff000000u);
+     uint32_t sel = 0;
+     io.read32(io.cookie, ShengGmuCore, kGmuReg(0x1f841), &sel);
+@@ -1943,7 +2188,12 @@
+         // Work in this window: 1 % of it busy or more, or jobs in the ring. A window with a trace of busy time and no job (every
+         // idle window has one: 298 of 298 in a 10 s idle stretch, 1 us each) is rest, or the GPU never rests, the wake boost never
+         // fires and the first job after a pause runs its first 16 ms at the floor.
+-        const bool active = busyNs * 100 >= ns || gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR);
++        bool ringPending = false;
++        {
++            GpuGxTryPin gxPin;
++            if (gxPin.ok()) ringPending = gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR);
++        }
++        const bool active = busyNs * 100 >= ns || ringPending;
+         ++seen;
+         if (busyNs) {
+             ++seenBusy;
+@@ -1964,42 +2214,35 @@
+         uint64_t peak = 0;
+         for (unsigned i = 0; i < keep; ++i) if (kept[i] > peak) peak = kept[i];
+         runNs = busyNs * 100 >= ns * 95 ? runNs + ns : 0;
+-        unsigned want = cur, reason = 0;
+-        bool rested = false;
+-        if (sumBusy * 100 > sumNs * 85 || runNs >= 50000000ull) {
+-            want = kGpuTop;reason = 1;
+-        } else if (gpuLevelFor(need * 11 / 10) > cur) {
+-            want = gpuLevelFor(need * 11 / 10);reason = 2;
+-        } else if (spanActive) {
+-            if (cur > floor && peak * 10 <= (uint64_t)kGpuMHz[cur - 1] * 8) {
+-                if (++down >= 4 + hold) {want = cur - 1;reason = 3;}
+-            } else {
+-                down = 0;
+-            }
+-        } else {
+-            uint64_t quiet = 0;
+-            absolutetime_to_nanoseconds(t - idleSince, &quiet);
+-            if (quiet >= 80000000ull) {want = floor;reason = 4;rested = true;}
+-        }
+-        if (active) idleSince = t;
+-        // Idle only after those 80 ms: one empty window at the floor is the gap between two light frames, not a rest, and the wake boost
+-        // after it took the level to the top about once a second with the GPU under 1 % busy (run54: 96 % of the time above the floor).
+-        if (rested && !idle) native_gpu_dcvs_windows[6] = native_gpu_dcvs_windows[6] + 1;
+-        if (rested) idle = true;
+-        if (active && idle) {
+-            idle = false; wakeEnd = t + wakeAbs; native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
+-        }
++        const uint64_t dispWait = &native_legacy_last_display_wait
++            ? __atomic_load_n(&native_legacy_last_display_wait, __ATOMIC_RELAXED) : 0ull;
++        uint64_t dispAgeNs = UINT64_MAX;
++        if (dispWait && t >= dispWait) absolutetime_to_nanoseconds(t - dispWait, &dispAgeNs);
++        const bool lightActive = sumBusy * 100 >= sumNs * 3;
++        // A display wait describes the compositor, not GPU demand. Opting into displayTop restores the old top-level lock;
++        // otherwise the busy-derived `need` and the active floor decide the level.
++        const bool displayBound = displayTop && lightActive && dispAgeNs <= 250000000ull;
++        uint64_t quiet = 0;
++        if (!lightActive && !spanActive) absolutetime_to_nanoseconds(t - idleSince, &quiet);
++        if (active || lightActive) idleSince = t;
+         if (boostAbs && &native_hid_input_events && native_hid_input_events[6] != touches) {
+             touches = native_hid_input_events[6];
+             if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
+             touchEnd = t + boostAbs;
+         }
+-        if (t < touchEnd) {want = kGpuTop;reason = 5;}
+-        else if (t < wakeEnd) {
+-            const unsigned wake = gpuLevelFor(kGpuMHz[cur] * 2 > 578 ? kGpuMHz[cur] * 2 : 578);
+-            if (want < wake) {want = wake;reason = 6;}
+-        }
+-        if (want < floor) {want = floor;reason = 7;}
++        if (active && idle) {
++            idle = false; wakeEnd = t + wakeAbs; native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
++        }
++        const sheng_gpu_dcvs_decision decision = sheng_gpu_dcvs_decide(
++            kGpuMHz, kGpuTop, cur, floor, activeMin, down, hold,
++            sumBusy, sumNs, runNs, need, peak, quiet,
++            lightActive ? 1 : 0, spanActive ? 1 : 0, displayBound ? 1 : 0,
++            t < touchEnd ? 1 : 0, t < wakeEnd ? 1 : 0);
++        unsigned want = decision.want, reason = decision.reason;
++        down = decision.down;
++        // Idle only after 400 ms without work: one empty window at the floor is the gap between two light frames, not a rest.
++        if (decision.rested && !idle) native_gpu_dcvs_windows[6] = native_gpu_dcvs_windows[6] + 1;
++        if (decision.rested) idle = true;
+         if (want != cur) {
+             const bool voted = gpuVote(want);
+             const uint32_t slot = native_gpu_dcvs_log_count & 255;
+@@ -2015,6 +2258,16 @@
+             else native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1;
+             down = 0;
+         }
++        if (gGpuGxIdle) {
++            const bool gxNow = gxOn();
++            const IOInterruptState ist = IOSimpleLockLockDisableInterrupt(gGpuGxSpinLock);
++            sheng_gpu_gx_note_dcvs_sample(&gGpuGx, gxNow ? 1 : 0);
++            gpuGxSyncTelemetryLocked();
++            IOSimpleLockUnlockEnableInterrupt(gGpuGxSpinLock, ist);
++            if (decision.rested && cur == floor && t >= touchEnd && t >= wakeEnd) {
++                (void)gpuOobTryRelease(false, true, true, quiet);
++            }
++        }
+         if (winNs >= 10000000000ull) {
+             native_gpu_dcvs[4] = (uint32_t)(winBusy * 100 / winNs);
+             for (unsigned l = 1; l <= kGpuTop; ++l) {native_gpu_dcvs[4 + l] = (uint32_t)(atLevel[l] * 100 / winNs); atLevel[l] = 0;}
+@@ -2045,54 +2298,59 @@
+     for (unsigned t = 0;; t += 2) {
+         uint32_t info = 0;
+         gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kG2hInfo, &info);
+-        if (gxOn() && gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR)) {
+-            // The ring is not drained: where each CP thread is (a6xx.xml A7XX: BV RB_RPTR 0xa66, IB1/IB2 base and remaining dwords
+-            // 0x928/0x92a and 0x92b/0x92d, BV IB1 0xa6d/0xa70), so a photograph tells which IB and how far into it the CP stopped.
+-            // Rows are 47 characters, so IB bases show their low 24 bits.
+-            snprintf(row, sizeof row, "H%u R%x r%x/%x b%x i%x/%x j%x v%x/%x", t, gpuRd(A740_RBBM_STATUS), gpuRd(A740_CP_RB_RPTR),
+-                     gpuRd(A740_CP_RB_WPTR), gpuRd(0x0a66), gpuRd(0x0928) & 0xffffff, gpuRd(0x092a), gpuRd(0x092d),
+-                     gpuRd(0x0a6d) & 0xffffff, gpuRd(0x0a70));
+-            // Row 3 (the load trace, finished by now): RBBM_STATUS1..3 (0x211..0x213; STATUS3 bit 24 SMMU stalled on fault),
+-            // CP_INTERRUPT_STATUS 0x823, CP_PROTECT_STATUS for BR/BV (0x824 / 0xa61) and the GPU context bank FSR (a terminated
+-            // translation fault does not stall the SMMU, so STATUS3 alone cannot rule one out).
+-            char stall[64];
+-            snprintf(stall, sizeof stall, "S%x/%x/%x I%x P%x/%x f%x a%x/%x c%x", gpuRd(0x0211), gpuRd(0x0212),
+-                     gpuRd(0x0213), gpuRd(0x0823), gpuRd(0x0824), gpuRd(0x0a61), gpuFsr(), gActlr, gActlrSet, gSacr);
+-            setRow(3, stall);
+-            // Row 2: each thread's SQE PC and the header of the packet it is on. a6xx_cp_hw_err_irq() reads CP_SQE_STAT_DATA after
+-            // selecting index 1 for the current opcode; index 0 is the PC and successive reads advance (crashdec).
+-            uint32_t sqe[4];
+-            gpuWr(0x0908, 0); sqe[0] = gpuRd(0x0909); sqe[1] = gpuRd(0x0909);
+-            gpuWr(0x0a87, 0); sqe[2] = gpuRd(0x0a88); sqe[3] = gpuRd(0x0a88);
+-            snprintf(stall, sizeof stall, "Q br %x %08x bv %x %08x", sqe[0], sqe[1], sqe[2], sqe[3]);
+-            setRow(2, stall);
+-            // int-070..099 showed the last submission's coherence sample here once per hang; int-100: the banner's GPUC/GPUW rows carry the write-combine audit, so row 2 keeps the SQE row: PC 0x222/0x1c3 with a zero
+-            // header is the stale-IB trap of int-065..069, anything else a wait inside the IB.
+-        } else if (gxOn()) {
+-            // Without a stall, row 2 shows the coherence samples, so a passing run still shows whether a CPU cache held an IB.
+-            if (native_adreno_coherence[0]) {
+-                char sample[64];
+-                // C<samples> m<samples with differing values> and the first such sample (else the newest).
+-                const unsigned at = native_adreno_coherence[4] ? 5 : 1;
+-                snprintf(sample, sizeof sample, "C%u m%u c%x u%x v%x", native_adreno_coherence[0], native_adreno_coherence[4],
+-                         native_adreno_coherence[at], native_adreno_coherence[at + 1], native_adreno_coherence[at + 2]);
+-                setRow(2, sample);
++        bool ringStalled = false;
++        {
++            GpuGxTryPin gxPin;
++            if (gxPin.ok() && gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR)) {
++                ringStalled = true;
++                // The ring is not drained: where each CP thread is (a6xx.xml A7XX: BV RB_RPTR 0xa66, IB1/IB2 base and remaining dwords
++                // 0x928/0x92a and 0x92b/0x92d, BV IB1 0xa6d/0xa70), so a photograph tells which IB and how far into it the CP stopped.
++                // Rows are 47 characters, so IB bases show their low 24 bits.
++                snprintf(row, sizeof row, "H%u R%x r%x/%x b%x i%x/%x j%x v%x/%x", t, gpuRd(A740_RBBM_STATUS), gpuRd(A740_CP_RB_RPTR),
++                         gpuRd(A740_CP_RB_WPTR), gpuRd(0x0a66), gpuRd(0x0928) & 0xffffff, gpuRd(0x092a), gpuRd(0x092d),
++                         gpuRd(0x0a6d) & 0xffffff, gpuRd(0x0a70));
++                // Row 3 (the load trace, finished by now): RBBM_STATUS1..3 (0x211..0x213; STATUS3 bit 24 SMMU stalled on fault),
++                // CP_INTERRUPT_STATUS 0x823, CP_PROTECT_STATUS for BR/BV (0x824 / 0xa61) and the GPU context bank FSR (a terminated
++                // translation fault does not stall the SMMU, so STATUS3 alone cannot rule one out).
++                char stall[64];
++                snprintf(stall, sizeof stall, "S%x/%x/%x I%x P%x/%x f%x a%x/%x c%x", gpuRd(0x0211), gpuRd(0x0212),
++                         gpuRd(0x0213), gpuRd(0x0823), gpuRd(0x0824), gpuRd(0x0a61), gpuFsr(), gActlr, gActlrSet, gSacr);
++                setRow(3, stall);
++                // Row 2: each thread's SQE PC and the header of the packet it is on. a6xx_cp_hw_err_irq() reads CP_SQE_STAT_DATA after
++                // selecting index 1 for the current opcode; index 0 is the PC and successive reads advance (crashdec).
++                uint32_t sqe[4];
++                gpuWr(0x0908, 0); sqe[0] = gpuRd(0x0909); sqe[1] = gpuRd(0x0909);
++                gpuWr(0x0a87, 0); sqe[2] = gpuRd(0x0a88); sqe[3] = gpuRd(0x0a88);
++                snprintf(stall, sizeof stall, "Q br %x %08x bv %x %08x", sqe[0], sqe[1], sqe[2], sqe[3]);
++                setRow(2, stall);
++                // int-070..099 showed the last submission's coherence sample here once per hang; int-100: the banner's GPUC/GPUW rows carry the write-combine audit, so row 2 keeps the SQE row: PC 0x222/0x1c3 with a zero
++                // header is the stale-IB trap of int-065..069, anything else a wait inside the IB.
++            } else if (gxPin.ok()) {
++                // Without a stall, row 2 shows the coherence samples, so a passing run still shows whether a CPU cache held an IB.
++                if (native_adreno_coherence[0]) {
++                    char sample[64];
++                    // C<samples> m<samples with differing values> and the first such sample (else the newest).
++                    const unsigned at = native_adreno_coherence[4] ? 5 : 1;
++                    snprintf(sample, sizeof sample, "C%u m%u c%x u%x v%x", native_adreno_coherence[0], native_adreno_coherence[4],
++                             native_adreno_coherence[at], native_adreno_coherence[at + 1], native_adreno_coherence[at + 2]);
++                    setRow(2, sample);
++                }
++                const volatile uint32_t *mem = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[2]);
++                // s<CB0 FSR> G<global GFSR at +0x48>: does the GPU fault through its context after the secure-mode exit?
++                const uint32_t gfsr = gSmmuMap ? *reinterpret_cast<volatile uint32_t *>(gSmmuMap->getVirtualAddress() + 0x48) : 0xdead;
++                // q<GPU interrupts handled> u<unhandled SPIs>
++                snprintf(row, sizeof row, "H%u R%x I%x F%x r%x/%x f%x g%x s%x G%x q%u u%llu", t, gpuRd(A740_RBBM_STATUS),
++                         gpuRd(A740_RBBM_INT_0_STATUS), gpuRd(A740_CP_HW_FAULT), gpuRd(A740_CP_RB_RPTR), gpuRd(A740_CP_RB_WPTR),
++                         mem ? mem[1] : 0, info, gpuFsr(), gfsr, gIrqCount,
++                         (unsigned long long)(&armcpu_spi_unhandled ? armcpu_spi_unhandled : 0));
++            } else {
++                snprintf(row, sizeof row, "H%u gx-off g%x", t, info);
+             }
+-            const volatile uint32_t *mem = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[2]);
+-            // s<CB0 FSR> G<global GFSR at +0x48>: does the GPU fault through its context after the secure-mode exit?
+-            const uint32_t gfsr = gSmmuMap ? *reinterpret_cast<volatile uint32_t *>(gSmmuMap->getVirtualAddress() + 0x48) : 0xdead;
+-            // q<GPU interrupts handled> u<unhandled SPIs>
+-            snprintf(row, sizeof row, "H%u R%x I%x F%x r%x/%x f%x g%x s%x G%x q%u u%llu", t, gpuRd(A740_RBBM_STATUS),
+-                     gpuRd(A740_RBBM_INT_0_STATUS), gpuRd(A740_CP_HW_FAULT), gpuRd(A740_CP_RB_RPTR), gpuRd(A740_CP_RB_WPTR),
+-                     mem ? mem[1] : 0, info, gpuFsr(), gfsr, gIrqCount,
+-                     (unsigned long long)(&armcpu_spi_unhandled ? armcpu_spi_unhandled : 0));
+-        } else {
+-            snprintf(row, sizeof row, "H%u gx-off g%x", t, info);
+         }
+         setRow(4, row);
+         metalRows();
+         registerExecObserver();
+-        if (!(gxOn() && gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR))) gicRow();
++        if (!ringStalled) gicRow();
+         if (t == 4 || t == 40 || t == 120) ipiSelfTest();
+         IOSleep(2000);
+     }
+@@ -2102,6 +2360,7 @@
+     char row[64];
+     ShengGmuIo &io = gColdDevice.io;
+     uint32_t *g = native_gpu_gx;
++    (void)gpuGxInitState(bootArg("gpu-gx-idle", 0) != 0, bootArg("gpu-gx-idle-ms", SHENG_GPU_GX_DEFAULT_IDLE_MS));
+     auto rd = [&](unsigned w, uint32_t at) {uint32_t v = 0xdeadbeef; io.read32(io.cookie, w, at, &v); return v;};
+     native_gpu_power_stage = 0x81;
+     // a6xx_gmu_resume, after a successful a6xx_hfi_start: clear GMU2HOST and unmask only CM3_FAULT (A6XX_HFI_IRQ_MASK).
+@@ -2124,15 +2383,12 @@
+     g[1] = error;
+     native_gpu_power_stage = 0x82;
+     if (!g[0]) {
+-        // hw_init: a6xx_gmu_set_oob(GMU_OOB_GPU_SET), non-legacy bits: request 30, ack 31, 10 ms at 100 us.
+-        io.write32(io.cookie, ShengGmuCore, kH2gSet, 1u << 30);
+-        io.barrier(io.cookie);
+-        for (g[2] = 1; g[2] <= 100; ++g[2]) {
+-            if (rd(ShengGmuCore, kG2hInfo) & (1u << 31)) break;
+-            IODelay(100);
+-        }
+-        io.write32(io.cookie, ShengGmuCore, kG2hClr, 1u << 31);
+-        io.barrier(io.cookie);
++        // Hold GPU_SET while CPU-side GPU initialization runs. With opt-in gpu-gx-idle=1,
++        // H2G bit 31 is cleared after publication and on DCVS idle hysteresis, and re-acquired
++        // under gGpuOobLock on any submission, timestamp read, preemption, or recovery.
++        unsigned polls = 101;
++        (void)gpuOobAcquireBringup(&polls);
++        g[2] = polls;
+     }
+     g[4] = rd(ShengGmuCore, kGxStatus);
+     uint32_t gdscr = 0;
+diff --git a/package/tests/gpu_dcvs_host.c b/package/tests/gpu_dcvs_host.c
+new file mode 100644
+--- /dev/null
++++ b/package/tests/gpu_dcvs_host.c
+@@ -0,0 +1,324 @@
++// Host test of GPU DCVS policy and GMU GX idle OOB state machine (package/GpuDcvsPolicy.h).
++// Pure model tests; no GPU hardware or Mach calls.
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++#include "../GpuDcvsPolicy.h"
++
++#define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
++
++static const uint32_t kMHz[9] = {0, 220, 295, 348, 401, 475, 550, 615, 680};
++
++static struct sheng_gpu_dcvs_decision decide(unsigned cur, unsigned floor, unsigned active_floor, unsigned down,
++                                             uint64_t busy, uint64_t need, uint64_t peak, uint64_t quiet,
++                                             int light, int span, int display, int touch, int wake)
++{
++    return sheng_gpu_dcvs_decide(kMHz, 8, cur, floor, active_floor, down, 0,
++                                 busy, 16000000, 0, need, peak, quiet,
++                                 light, span, display, touch, wake);
++}
++
++static void test_wallpaper_low_load(void)
++{
++    unsigned cur = 8, down = 0;
++
++    // Three sparse 7%-busy wallpaper windows hold; the fourth starts the step-down ladder.
++    for (unsigned i = 0; i < 3; ++i) {
++        struct sheng_gpu_dcvs_decision d = decide(cur, 3, 3, down, 1120000, 95, 95, 0, 1, 1, 0, 0, 0);
++        CHECK(d.want == 8 && d.reason == 0);
++        down = d.down;
++    }
++    struct sheng_gpu_dcvs_decision d = decide(cur, 3, 3, down, 1120000, 95, 95, 0, 1, 1, 0, 0, 0);
++    CHECK(d.want == 7 && d.reason == 3);
++
++    // Over a longer low-load run, the default policy walks down to gpu-dcvs-min (348 MHz and 220 MHz).
++    unsigned floors[2] = {3, 1};
++    for (unsigned f = 0; f < 2; ++f) {
++        cur = 8;
++        down = 0;
++        for (unsigned i = 0; i < 64; ++i) {
++            d = decide(cur, floors[f], floors[f], down, 1120000, (uint64_t)kMHz[cur] * 14 / 100, 95, 0, 1, 1, 0, 0, 0);
++            down = (d.want != cur) ? 0 : d.down;
++            cur = d.want;
++        }
++        CHECK(cur == floors[f]);
++    }
++}
++
++static void test_quiet_window_step_down(void)
++{
++    // Sparse <3 Hz UI ticks reset quiet_ns before 400 ms. Quiet windows must still walk down
++    // from 680 MHz instead of pinning at top OPP indefinitely.
++    unsigned cur = 8, down = 0;
++    for (unsigned i = 0; i < 20; ++i) {
++        uint64_t quiet_ns = (uint64_t)(i + 1) * 16000000ull;  // max 320 ms < 400 ms rest
++        struct sheng_gpu_dcvs_decision d = decide(cur, 1, 1, down, 0, 0, 0, quiet_ns, 0, 0, 0, 0, 0);
++        down = (d.want != cur) ? 0 : d.down;
++        cur = d.want;
++    }
++    // 20 quiet windows = 5 steps down (8 -> 3 = 348 MHz) even before 400 ms rest hits!
++    CHECK(cur == 3);
++
++    // Next quiet step reaches 220 MHz at 400 ms rest.
++    struct sheng_gpu_dcvs_decision d = decide(cur, 1, 1, down, 0, 0, 0, 400000000ull, 0, 0, 0, 0, 0);
++    CHECK(d.want == 1 && d.reason == 4 && d.rested == 1 && d.down == 0);
++}
++
++static void test_display_top_rollback(void)
++{
++    struct sheng_gpu_dcvs_decision d = decide(7, 3, 3, 2, 1120000, 95, 95, 0, 1, 1, 1, 0, 0);
++    CHECK(d.want == 8 && d.reason == 1 && d.down == 0);
++}
++
++static void test_demand_floor_and_no_oscillation(void)
++{
++    // Immediate single-window boost from floor 1 (220 MHz) and floor 3 (348 MHz).
++    struct sheng_gpu_dcvs_decision d = decide(1, 1, 1, 0, 10000000, 275, 275, 0, 1, 1, 0, 0, 0);
++    CHECK(d.want == 3 && d.reason == 2 && d.down == 0);
++
++    d = decide(3, 3, 3, 0, 4800000, 555, 555, 0, 0, 1, 0, 0, 0);
++    CHECK(d.want == 7 && d.reason == 2 && d.down == 0);
++
++    // Saturation (>85%) and sustained 50 ms run immediately hit top OPP.
++    d = decide(4, 3, 3, 0, 14400000, 625, 625, 0, 1, 1, 0, 0, 0);
++    CHECK(d.want == 8 && d.reason == 1);
++    d = sheng_gpu_dcvs_decide(kMHz, 8, 4, 3, 3, 0, 0, 4800000, 16000000, 50000000, 408, 408, 0, 1, 1, 0, 0, 0);
++    CHECK(d.want == 8 && d.reason == 1);
++
++    // Floor clamping (reason 7) is reachable when cur starts below floor during a quiet non-rest window.
++    d = decide(2, 5, 5, 0, 0, 0, 0, 16000000, 0, 0, 0, 0, 0);
++    CHECK(d.want == 5 && d.reason == 7 && d.down == 0);
++
++    // Opt-in active_floor=6 (550 MHz rollback) holds level 6 while light_active=1.
++    d = decide(6, 3, 6, 0, 640000, 30, 30, 0, 1, 1, 0, 0, 0);
++    CHECK(d.want == 6 && d.reason == 0);
++    d = decide(3, 3, 6, 0, 640000, 30, 30, 0, 1, 1, 0, 0, 0);
++    CHECK(d.want == 6 && d.reason == 2);
++
++    // No oscillation across any adjacent Sheng OPP pair: a steady load that just triggers a
++    // step-down (peak = 80% of lower OPP) must NOT trigger an immediate step-up at the lower OPP.
++    for (unsigned lvl = 2; lvl <= 8; ++lvl) {
++        uint64_t down_edge_mhz = (uint64_t)kMHz[lvl - 1] * SHENG_GPU_DCVS_DOWN_HEADROOM_PCT / 100;
++        unsigned cur = lvl, down = 0;
++        for (unsigned w = 0; w < 4; ++w) {
++            d = decide(cur, 1, 1, down, 3200000, down_edge_mhz, down_edge_mhz, 0, 1, 1, 0, 0, 0);
++            down = d.down;
++        }
++        CHECK(d.want == lvl - 1 && d.reason == 3);
++        // Same steady demand at the newly reached lower OPP must NOT bounce back up.
++        d = decide(lvl - 1, 1, 1, 0, 3200000, down_edge_mhz, down_edge_mhz, 0, 1, 1, 0, 0, 0);
++        CHECK(d.want == lvl - 1 && d.reason == 0);
++    }
++}
++
++static void test_idle_and_boosts(void)
++{
++    struct sheng_gpu_dcvs_decision d = decide(6, 3, 3, 2, 0, 0, 0, 399999999, 0, 0, 0, 0, 0);
++    CHECK(d.want == 6 && d.reason == 0 && !d.rested && d.down == 3);
++    d = decide(6, 3, 3, 2, 0, 0, 0, 400000000, 0, 0, 0, 0, 0);
++    CHECK(d.want == 3 && d.reason == 4 && d.rested && d.down == 0);
++
++    // Touch boost overrides quiet/rested and resets down counter so post-touch hold is full 4 windows.
++    d = decide(8, 3, 3, 3, 0, 0, 0, 500000000, 0, 0, 0, 1, 0);
++    CHECK(d.want == 8 && d.reason == 5 && d.down == 0 && !d.rested);
++
++    // Wake boost lifts immediately from floor 1 (220 MHz -> >=578 MHz -> level 7 = 615 MHz)
++    // and floor 3 (348 MHz -> 696 MHz -> level 8 = 680 MHz), clearing rested & down.
++    d = decide(1, 1, 1, 3, 640000, 30, 30, 500000000, 0, 0, 0, 0, 1);
++    CHECK(d.want == 7 && d.reason == 6 && d.down == 0 && !d.rested);
++    d = decide(3, 3, 3, 0, 640000, 30, 30, 0, 1, 1, 0, 0, 1);
++    CHECK(d.want == 8 && d.reason == 6 && d.down == 0 && !d.rested);
++
++    // Once touch hold expires, low load walks down in exactly 4 windows.
++    d = decide(8, 3, 3, 0, 1120000, 95, 95, 0, 1, 1, 0, 0, 0);
++    CHECK(d.want == 8 && d.down == 1);
++    d = decide(8, 3, 3, d.down, 1120000, 95, 95, 0, 1, 1, 0, 0, 0);
++    CHECK(d.want == 8 && d.down == 2);
++    d = decide(8, 3, 3, d.down, 1120000, 95, 95, 0, 1, 1, 0, 0, 0);
++    CHECK(d.want == 8 && d.down == 3);
++    d = decide(8, 3, 3, d.down, 1120000, 95, 95, 0, 1, 1, 0, 0, 0);
++    CHECK(d.want == 7 && d.reason == 3);
++}
++
++static void test_gx_default_off(void)
++{
++    struct sheng_gpu_gx_state s;
++    volatile uint32_t out[12] = {99};
++    sheng_gpu_gx_init(&s, 0, 500000000ull, SHENG_GPU_GX_RELEASE_GRACE_NS);
++    sheng_gpu_gx_mark_bringup_oob(&s, 1, 1, 1000000000ull);
++    s.bringup_done = 1;
++
++    CHECK(sheng_gpu_gx_fast_pin(&s, 1, 1, 1100000000ull) == SHENG_GPU_GX_PIN_BYPASS);
++    CHECK(sheng_gpu_gx_irq_enter(&s, 0) == 1);
++    CHECK(sheng_gpu_gx_begin_release(&s, 1, 1, 1, 900000000ull, 2000000000ull) == 0);
++    sheng_gpu_gx_note_dcvs_sample(&s, 1);
++
++    sheng_gpu_gx_export_telemetry(&s, out);
++    // Audit F10: when disabled, enabled=0 and held=0 (silent in BootLog).
++    CHECK(out[0] == 0 && out[1] == 0 && out[4] == 0 && out[7] == 0 && out[8] == 0 && out[10] == 0);
++}
++
++static void test_gx_lifecycle_and_races(void)
++{
++    struct sheng_gpu_gx_state s;
++    volatile uint32_t out[12] = {};
++    uint64_t t = 1000000000ull;
++
++    sheng_gpu_gx_init(&s, 1, 500000000ull, SHENG_GPU_GX_RELEASE_GRACE_NS);
++    sheng_gpu_gx_mark_bringup_oob(&s, 1, 1, t);
++    CHECK(s.oob_held == 1 && s.acquire_ok == 1);
++
++    // Before bringup_done, release is refused.
++    CHECK(sheng_gpu_gx_begin_release(&s, 1, 1, 1, 600000000ull, t + 600000000ull) == 0);
++    s.bringup_done = 1;
++
++    // Bring-up release succeeds when ring is empty and GX is on.
++    CHECK(sheng_gpu_gx_begin_release(&s, 1, 0, 0, 0, t) == 1);
++    CHECK(s.releasing == 1);
++    // Concurrent passive observer skips safely while releasing.
++    CHECK(sheng_gpu_gx_try_passive_pin(&s, 1) == 0);
++    // Concurrent submission sees NEED_ACQUIRE (so it blocks on outer OOB mutex).
++    CHECK(sheng_gpu_gx_fast_pin(&s, 1, 1, t + 1000ull) == SHENG_GPU_GX_PIN_NEED_ACQUIRE);
++    // Non-blocking caller during release is safely denied.
++    CHECK(sheng_gpu_gx_fast_pin(&s, 1, 0, t + 1000ull) == SHENG_GPU_GX_PIN_DENIED);
++    CHECK(s.guarded == 1);
++
++    CHECK(sheng_gpu_gx_can_commit_release(&s, 1, 1, 1, t + 2000ull) == 1);
++    sheng_gpu_gx_finish_release(&s, 1);
++    CHECK(s.oob_held == 0 && s.releasing == 0 && s.release_ok == 1);
++
++    // While collapsed (!oob_held && !gx_on): passive pin skips, IRQ skips, DCVS logs off sample.
++    CHECK(sheng_gpu_gx_try_passive_pin(&s, 0) == 0);
++    CHECK(sheng_gpu_gx_irq_enter(&s, 0) == 0);
++    CHECK(s.irq_guarded == 1 && s.guarded == 2);
++    sheng_gpu_gx_note_dcvs_sample(&s, 0);
++    CHECK(s.gx_samples == 1 && s.gx_off_samples == 1);
++
++    // Submission wakes GX: fast_pin asks for acquire -> complete_acquire pins caller.
++    t += 500000000ull;
++    CHECK(sheng_gpu_gx_fast_pin(&s, 0, 1, t) == SHENG_GPU_GX_PIN_NEED_ACQUIRE);
++    CHECK(sheng_gpu_gx_complete_acquire(&s, 1, 1, 1, t + 200000ull) == 1);
++    CHECK(s.oob_held == 1 && s.active_refs == 1 && s.acquire_ok == 2);
++
++    // Nested submission takes the lock-free-mutex fast path (active_refs 1 -> 2).
++    CHECK(sheng_gpu_gx_fast_pin(&s, 1, 1, t + 300000ull) == SHENG_GPU_GX_PIN_HELD);
++    CHECK(s.active_refs == 2);
++
++    // Release must be blocked while active_refs > 0!
++    CHECK(sheng_gpu_gx_begin_release(&s, 0, 1, 1, 600000000ull, t + 600000000ull) == 0);
++    sheng_gpu_gx_unpin(&s, t + 400000ull);
++    sheng_gpu_gx_unpin(&s, t + 500000ull);
++    CHECK(s.active_refs == 0);
++
++    // Release blocked within post-activity grace window (32 ms) and before 500 ms idle.
++    CHECK(sheng_gpu_gx_begin_release(&s, 0, 1, 1, 499999999ull, t + 600000000ull) == 0);
++    CHECK(sheng_gpu_gx_begin_release(&s, 0, 1, 1, 500000000ull, t + 500000ull + 10000000ull) == 0);
++
++    // Release blocked while IRQ is active.
++    CHECK(sheng_gpu_gx_irq_enter(&s, 1) == 1);
++    CHECK(s.irq_active == 1);
++    CHECK(sheng_gpu_gx_begin_release(&s, 0, 1, 1, 600000000ull, t + 600000000ull) == 0);
++    sheng_gpu_gx_irq_exit(&s, 1, t + 600000ull);
++    CHECK(s.irq_active == 0);
++
++    // Release aborted if an IRQ fires between begin_release and commit_release!
++    t += 700000000ull;
++    CHECK(sheng_gpu_gx_begin_release(&s, 0, 1, 1, 600000000ull, t) == 1);
++    CHECK(sheng_gpu_gx_irq_enter(&s, 1) == 1);
++    sheng_gpu_gx_irq_exit(&s, 1, t + 1000ull);
++    CHECK(s.irq_seen_during_release == 1);
++    CHECK(sheng_gpu_gx_can_commit_release(&s, 0, 1, 1, t + 2000ull) == 0);
++    sheng_gpu_gx_abort_release(&s);
++    CHECK(s.releasing == 0 && s.oob_held == 1 && s.release_aborts == 1);
++
++    // Release aborted if ring is not empty!
++    t += 100000000ull;
++    CHECK(sheng_gpu_gx_begin_release(&s, 0, 1, 1, 600000000ull, t) == 1);
++    CHECK(sheng_gpu_gx_can_commit_release(&s, 0, 0, 1, t + 1000ull) == 0);
++    sheng_gpu_gx_abort_release(&s);
++    CHECK(s.releasing == 0 && s.oob_held == 1 && s.release_aborts == 2);
++
++    // Clean idle release when rested, at_floor, quiet >= 500 ms, ring empty, no IRQ/refs.
++    CHECK(sheng_gpu_gx_begin_release(&s, 0, 1, 1, 600000000ull, t + 2000ull) == 1);
++    CHECK(sheng_gpu_gx_can_commit_release(&s, 0, 1, 1, t + 3000ull) == 1);
++    sheng_gpu_gx_finish_release(&s, 1);
++    CHECK(s.oob_held == 0 && s.release_ok == 2);
++
++    sheng_gpu_gx_export_telemetry(&s, out);
++    CHECK(out[0] == 1 && out[1] == 2 && out[2] == 0 && out[3] == 2 && out[4] == 2);
++    CHECK(out[5] == 0 && out[6] == 2 && out[7] == 0 && out[8] == 0 && out[9] == 1 && out[10] == 1 && out[11] == 2);
++}
++
++static void test_gx_ack_fail_and_sticky_disarm(void)
++{
++    struct sheng_gpu_gx_state s;
++    uint64_t t = 2000000000ull;
++
++    sheng_gpu_gx_init(&s, 1, 500000000ull, SHENG_GPU_GX_RELEASE_GRACE_NS);
++    sheng_gpu_gx_mark_bringup_oob(&s, 1, 1, t);
++    s.bringup_done = 1;
++
++    // Release OOB first.
++    CHECK(sheng_gpu_gx_begin_release(&s, 1, 0, 0, 0, t) == 1);
++    CHECK(sheng_gpu_gx_can_commit_release(&s, 1, 1, 1, t) == 1);
++    sheng_gpu_gx_finish_release(&s, 1);
++    CHECK(s.oob_held == 0);
++
++    // Two transient ack failures + one recovery must NOT trip sticky disarm.
++    CHECK(sheng_gpu_gx_complete_acquire(&s, 0, 0, 1, t + 1000ull) == 0);
++    CHECK(s.consec_ack_fails == 1 && s.disarmed == 0 && s.active_refs == 0);
++    CHECK(sheng_gpu_gx_complete_acquire(&s, 0, 0, 1, t + 2000ull) == 0);
++    CHECK(s.consec_ack_fails == 2 && s.disarmed == 0);
++    CHECK(sheng_gpu_gx_complete_acquire(&s, 1, 1, 1, t + 3000ull) == 1);
++    CHECK(s.consec_ack_fails == 0 && s.disarmed == 0 && s.oob_held == 1 && s.active_refs == 1);
++    sheng_gpu_gx_unpin(&s, t + 4000ull);
++
++    // Release again, then trigger 3 consecutive ack failures -> sticky auto-disarm!
++    t += 600000000ull;
++    CHECK(sheng_gpu_gx_begin_release(&s, 0, 1, 1, 600000000ull, t) == 1);
++    CHECK(sheng_gpu_gx_can_commit_release(&s, 0, 1, 1, t) == 1);
++    sheng_gpu_gx_finish_release(&s, 1);
++
++    CHECK(sheng_gpu_gx_complete_acquire(&s, 0, 0, 1, t + 1000ull) == 0);
++    CHECK(sheng_gpu_gx_complete_acquire(&s, 0, 0, 1, t + 2000ull) == 0);
++    CHECK(s.disarmed == 0);
++    // On 3rd failure with gx_on=1 (e.g. missed ack while GX actually came on), caller still succeeds
++    // and sticky disarm permanently disables future releases!
++    CHECK(sheng_gpu_gx_complete_acquire(&s, 0, 1, 1, t + 3000ull) == 1);
++    CHECK(s.disarmed == 1 && s.oob_held == 1 && s.active_refs == 1);
++    sheng_gpu_gx_unpin(&s, t + 4000ull);
++
++    // Once disarmed, fast_pin bypasses (GX-always-on) and begin_release ALWAYS refuses!
++    t += 1000000000ull;
++    CHECK(sheng_gpu_gx_fast_pin(&s, 1, 1, t) == SHENG_GPU_GX_PIN_BYPASS);
++    CHECK(sheng_gpu_gx_begin_release(&s, 0, 1, 1, 900000000ull, t) == 0);
++    CHECK(sheng_gpu_gx_begin_release(&s, 1, 1, 1, 900000000ull, t) == 0);
++
++    // Also verify 3 consecutive release write failures trip sticky disarm.
++    sheng_gpu_gx_init(&s, 1, 500000000ull, SHENG_GPU_GX_RELEASE_GRACE_NS);
++    sheng_gpu_gx_mark_bringup_oob(&s, 1, 1, t);
++    s.bringup_done = 1;
++    for (unsigned i = 0; i < 3; ++i) {
++        t += 600000000ull;
++        CHECK(sheng_gpu_gx_begin_release(&s, 0, 1, 1, 600000000ull, t) == 1);
++        CHECK(sheng_gpu_gx_can_commit_release(&s, 0, 1, 1, t) == 1);
++        sheng_gpu_gx_finish_release(&s, 0);
++    }
++    CHECK(s.disarmed == 1 && s.release_fail == 3 && s.oob_held == 1);
++    CHECK(sheng_gpu_gx_begin_release(&s, 0, 1, 1, 900000000ull, t + 600000000ull) == 0);
++}
++
++int main(void)
++{
++    test_wallpaper_low_load();
++    test_quiet_window_step_down();
++    test_display_top_rollback();
++    test_demand_floor_and_no_oscillation();
++    test_idle_and_boosts();
++    test_gx_default_off();
++    test_gx_lifecycle_and_races();
++    test_gx_ack_fail_and_sticky_disarm();
++    puts("gpu_dcvs_host: ok");
++    return 0;
++}
+diff --git a/scripts/check-gpu-dcvs-host.py b/scripts/check-gpu-dcvs-host.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/check-gpu-dcvs-host.py
+@@ -0,0 +1,48 @@
++#!/usr/bin/env python3
++"""Compile and run the GPU DCVS & GX idle state-machine host tests (package/tests/gpu_dcvs_host.c)."""
++import os
++import shutil
++import subprocess
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++
++
++def find_tool(env_var: str, candidates: tuple[str, ...]) -> str | None:
++    override = os.environ.get(env_var)
++    if override:
++        return override
++    for name in candidates:
++        found = shutil.which(name)
++        if found:
++            return found
++    return None
++
++
++cc = find_tool('CC', ('cc', 'gcc', 'clang'))
++if not cc:
++    raise SystemExit('FAIL: no C compiler found; set CC')
++
++with tempfile.TemporaryDirectory() as tmp:
++    exe = Path(tmp) / 'gpu-dcvs-host'
++    subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
++                    '-fsanitize=address,undefined', str(ROOT / 'package/tests/gpu_dcvs_host.c'),
++                    '-o', str(exe)], check=True)
++    result = subprocess.run([str(exe)], capture_output=True, text=True)
++    if result.stderr:
++        print(result.stderr, end='')
++    if result.returncode:
++        raise SystemExit('FAIL: GPU DCVS/GX host tests')
++    print(result.stdout.strip())
++
++    # Also verify C++17 strict header cleanliness (GpuPowerProbe.cpp compiles as C++17).
++    cxx = find_tool('CXX', ('c++', 'g++', 'clang++'))
++    if cxx:
++        probe = Path(tmp) / 'header_cxx_check.cpp'
++        probe.write_text('#include "GpuDcvsPolicy.h"\nint main(){struct sheng_gpu_gx_state s;sheng_gpu_gx_init(&s,0,0,0);return (int)s.enabled;}\n')
++        subprocess.run([cxx, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-fsyntax-only',
++                        '-I', str(ROOT / 'package'), str(probe)], check=True)
++        print('PASS: GpuDcvsPolicy.h C++17 syntax check')
++
++print('PASS: GPU DCVS & GX idle host tests (model only)')

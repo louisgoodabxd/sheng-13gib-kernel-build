@@ -1,0 +1,398 @@
+diff --git a/NativeRamBlock.cpp b/NativeRamBlock.cpp
+index 070c60b..680d290 100644
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -20,6 +20,7 @@
+ #include "SparseDisk.h"
+ #include "PersistOverlay.h"
+ #include "DirectDisk.h"
++#include "TrimPolicy.h"
+ 
+ extern "C" {
+ extern unsigned long gPhysBase, gPhysSize;
+@@ -44,8 +45,10 @@ int native_ufs_store_read(uint64_t, uint32_t, void *) __attribute__((weak_import
+ int native_ufs_store_write(uint64_t, uint32_t, const void *) __attribute__((weak_import));
+ // Write without forced unit access (the device's write cache may hold it until native_ufs_store_sync). Present: write back.
+ int native_ufs_store_write_cached(uint64_t, uint32_t, const void *) __attribute__((weak_import));
+-int native_ufs_store_sync(void) __attribute__((weak_import));
+-unsigned native_ufs_store_gpt_check(void) __attribute__((weak_import));
++extern int native_ufs_store_sync(void) __attribute__((weak_import));
++extern int native_ufs_store_unmap_capable(void) __attribute__((weak_import));
++extern int native_ufs_store_unmap(uint64_t, uint32_t) __attribute__((weak_import));
++extern unsigned native_ufs_store_gpt_check(void) __attribute__((weak_import));
+ // Diagnostics. state: 0 off, 1 blank (read-only probe), 2 resumed, 3 fresh (Install and boot), 4 refused/failed, 5 degraded after an I/O
+ // error, 6 resumed read-only (probe), 7 kept: the store holds no Data of this seed and no reset was asked, so it is left untouched and
+ // this boot's Data runs from the seed alone (header: why). header: persist::checkHeader result.
+@@ -62,6 +65,9 @@ volatile uint32_t native_data_write_back = 0;
+ volatile uint64_t native_data_persist_pages = 0, native_data_persist_loaded = 0, native_data_persist_writes = 0,
+                   native_data_persist_syncs = 0, native_data_persist_errors = 0, native_data_persist_first_lba = 0,
+                   native_data_persist_present = 0;
++volatile uint64_t native_data_trim_ops = 0, native_data_trim_blocks = 0, native_data_trim_errors = 0,
++                  native_data_trim_unaligned = 0, native_data_trim_capped = 0;
++volatile uint32_t native_data_trim_enabled = 0, native_data_trim_budget_mib = 0;
+ }
+ 
+ class NativeRamBlock : public IOBlockStorageDevice {
+@@ -95,7 +101,9 @@ class NativeRamBlock : public IOBlockStorageDevice {
+   bool storeAttached = false;
+   // Direct mode (the store is open read-write): changed pages live in the store window only, never in RAM; reads of them go to the
+   // window. A failed store write stops all further writes (a page the system was told is written must be on the medium).
+-  bool direct = false, directFailed = false;
++  bool direct = false, directFailed = false, trimActive = false, trimming = false;
++  bool trimBudgetPresent = false;
++  uint32_t trimBudgetArg = 0;
+   // Write back (direct mode only, unless data-fua=1): page writes may stay in the device's write cache; the disk reports a
+   // write cache, and its synchronize (or the idle timer, kFlushSeconds after the first write since the last flush) makes the pages
+   // and then their bitmap blocks durable (PersistOverlay.h flush). A crash loses at most the writes since the last flush.
+@@ -346,6 +354,7 @@ public:
+   IOReturn doSynchronize(UInt64, UInt64, IOOptionBits) override { return doSynchronizeCache(); }
+   IOReturn getWriteCacheState(bool *value) override { *value = writeBack; return kIOReturnSuccess; }
+   IOReturn setWriteCacheState(bool) override { return kIOReturnUnsupported; }
++  IOReturn doUnmap(IOBlockStorageDeviceExtent *, UInt32, IOStorageUnmapOptions = 0) override;
+   IOReturn doAsyncReadWrite(IOMemoryDescriptor *, UInt64, UInt64, IOStorageAttributes *, IOStorageCompletion *) override;
+ };
+ OSDefineMetaClassAndStructors(NativeRamBlock, IOBlockStorageDevice)
+@@ -428,6 +437,24 @@ bool NativeRamBlock::start(IOService *provider)
+   }
+   OSSafeReleaseNULL(medium);
+   OSSafeReleaseNULL(characteristics);
++  // Bounded APFS TRIM (C-8 v2): strictly opt-in (data-trim=1, default OFF) + data-persist=2 + UFS descriptor UNMAP probe.
++  uint32_t trimArg = 0;
++  const bool trimPresent = PE_parse_boot_argn("data-trim", &trimArg, sizeof trimArg);
++  const unsigned storeMode = &native_ufs_store_mode ? native_ufs_store_mode() : 0;
++  const bool unmapCapable = &native_ufs_store_unmap && &native_ufs_store_unmap_capable &&
++                            native_ufs_store_unmap_capable() != 0;
++  trimBudgetPresent = PE_parse_boot_argn("data-trim-budget", &trimBudgetArg, sizeof trimBudgetArg);
++  native_data_trim_budget_mib = trim::budgetMiB(trimBudgetPresent, trimBudgetArg);
++  if (trim::gateEnabled(trimPresent, trimArg, storeMode, unmapCapable)) {
++    OSDictionary *features = OSDictionary::withCapacity(1);
++    if (features && features->setObject(kIOStorageFeatureUnmap, kOSBooleanTrue)) {
++      setProperty(kIOStorageFeaturesKey, features);
++      native_data_trim_enabled = 1;
++      IOLog("NativeRamBlock: Data disk advertises Unmap (data-trim=1, budget=%u MiB)\n",
++            static_cast<unsigned>(native_data_trim_budget_mib));
++    }
++    OSSafeReleaseNULL(features);
++  }
+   online = true;
+   native_ram_block_ready = 1;
+   registerService();
+@@ -447,6 +474,8 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
+   const uint64_t gated = mach_absolute_time();
+   if (!online) { IOLockUnlock(gate); return kIOReturnNotReady; }
+   if (direct) {
++    while (trimming && online) IOLockSleep(gate, &trimming, THREAD_UNINT);
++    if (!online) { IOLockUnlock(gate); return kIOReturnNotReady; }
+     ++inflight;
+     IOLockUnlock(gate);
+     uint64_t done = 0, waited = gated - entered;
+@@ -462,7 +491,7 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
+          !__atomic_compare_exchange_n(&native_data_io_max_ticks, &seen, spent, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED);) {}
+     if (result) __atomic_fetch_add(&native_ram_block_failures, 1, __ATOMIC_RELAXED);
+     IOLockLock(gate);
+-    if (!--inflight && !online) IOLockWakeup(gate, &inflight, false);
++    if (!--inflight && (!online || trimming)) IOLockWakeup(gate, &inflight, false);
+     IOLockUnlock(gate);
+     completion->action(completion->target, completion->parameter, result, done);
+     return kIOReturnSuccess;
+@@ -548,6 +577,96 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
+   return kIOReturnSuccess;
+ }
+ 
++IOReturn NativeRamBlock::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 extentsCount, IOStorageUnmapOptions options)
++{
++  if (!extents || !extentsCount || !gate) return kIOReturnSuccess;
++  (void)options;
++  if (!native_data_trim_enabled || !&native_ufs_store_unmap || !&native_ufs_store_unmap_capable) return kIOReturnSuccess;
++  if (!native_ufs_store_unmap_capable()) return kIOReturnSuccess;
++
++  IOLockLock(gate);
++  // One trimmer at a time; a concurrent call is advisory and dropped cleanly.
++  if (!online || !direct || directFailed || !overlay.active || overlay.readOnly || trimActive) {
++    IOLockUnlock(gate);
++    return kIOReturnSuccess;
++  }
++  trimActive = true;
++  IOLockUnlock(gate);
++
++  trim::Budget budget = trim::Budget::make(trimBudgetPresent, trimBudgetArg);
++  bool stopNow = false;
++  for (UInt32 e = 0; e < extentsCount && !stopNow; ++e) {
++    const uint64_t block = extents[e].blockStart;
++    const uint64_t count = extents[e].blockCount;
++    if (!count || block > UINT64_MAX / 512 || count > (UINT64_MAX - block * 512) / 512) continue;
++    const uint64_t byteStart = block * 512;
++    const uint64_t byteEnd = byteStart + count * 512;
++    uint64_t first = byteStart / 4096 + ((byteStart & 4095) != 0);
++    uint64_t end = byteEnd / 4096;
++    if (byteStart & 4095) __atomic_fetch_add(&native_data_trim_unaligned, 1, __ATOMIC_RELAXED);
++    if (byteEnd & 4095) __atomic_fetch_add(&native_data_trim_unaligned, 1, __ATOMIC_RELAXED);
++    const uint64_t pages = overlay.pages;
++    if (first >= pages) continue;
++    if (end > pages) end = pages;
++    while (first < end && !stopNow) {
++      // Quiesce foreground direct I/O for a single <=8 MiB chunk, then release locks between chunks so foreground reads/writes proceed.
++      IOLockLock(gate);
++      if (!online || directFailed || !overlay.active) { IOLockUnlock(gate); stopNow = true; break; }
++      trimming = true;
++      while (inflight) IOLockSleep(gate, &inflight, THREAD_UNINT);
++      IOLockUnlock(gate);
++
++      if (!flushStore(false)) {
++        IOLockLock(gate); trimming = false; IOLockWakeup(gate, &trimming, false); IOLockUnlock(gate);
++        stopNow = true;
++        break;
++      }
++      IOLockLock(flushMutex);
++      IORWLockWrite(flushRw);
++      while (first < end && !overlay.has(first)) ++first;
++      const uint64_t run = first;
++      while (first < end && overlay.has(first) && (first - run) < trim::kUnmapChunkBlocks) ++first;
++      const uint64_t avail = first - run;
++      if (avail) {
++        const uint32_t chunk = budget.take(avail);
++        if (!chunk) {
++          __atomic_fetch_add(&native_data_trim_capped, 1, __ATOMIC_RELAXED);
++          stopNow = true;
++        } else {
++          StoreOps store; store.cached = false;
++          IOLockLock(bitLock);
++          const bool cleared = overlay.clearRun(store, run, chunk, true);
++          IOLockUnlock(bitLock);
++          if (!cleared) {
++            __atomic_fetch_add(&native_data_trim_errors, 1, __ATOMIC_RELAXED);
++            stopNow = true;
++          } else if (!native_ufs_store_unmap(persist::pageBlock(pages, run), chunk)) {
++            __atomic_fetch_add(&native_data_trim_errors, 1, __ATOMIC_RELAXED);
++            if (!native_ufs_store_unmap_capable()) stopNow = true;
++          } else {
++            __atomic_fetch_add(&native_data_trim_ops, 1, __ATOMIC_RELAXED);
++            __atomic_fetch_add(&native_data_trim_blocks, chunk, __ATOMIC_RELAXED);
++          }
++          first = run + chunk;
++        }
++      }
++      native_data_persist_present = overlay.present;
++      IORWLockUnlock(flushRw);
++      IOLockUnlock(flushMutex);
++
++      IOLockLock(gate);
++      trimming = false;
++      IOLockWakeup(gate, &trimming, false);
++      IOLockUnlock(gate);
++    }
++  }
++  IOLockLock(gate);
++  trimActive = false;
++  if (!online) IOLockWakeup(gate, &inflight, false);
++  IOLockUnlock(gate);
++  return kIOReturnSuccess;
++}
++
+ // A direct-mode request, without the gate (see stagePool for what it locks). *waited gains the time spent waiting for locks.
+ IOReturn NativeRamBlock::directReadWrite(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, uint64_t *actual,
+                                          uint64_t *waited)
+@@ -594,7 +713,8 @@ void NativeRamBlock::stop(IOService *provider)
+   if (gate) {
+     IOLockLock(gate);
+     online = false;
+-    while (inflight) IOLockSleep(gate, &inflight, THREAD_UNINT);
++    IOLockWakeup(gate, &trimming, false);
++    while (inflight || trimActive) IOLockSleep(gate, &inflight, THREAD_UNINT);
+     IOLockUnlock(gate);
+     if (bitLock && flushMutex && flushRw) flushStore(false);
+   }
+diff --git a/PersistOverlay.h b/PersistOverlay.h
+index 8f6126a..a372c84 100644
+--- a/PersistOverlay.h
++++ b/PersistOverlay.h
+@@ -175,6 +175,39 @@ struct Overlay {
+     return true;
+   }
+ 
++  // Clear the presence bits for a range of pages. The caller serializes this with commits and flushes (bitLock), so `present` and
++  // dirty bookkeeping stay consistent. With durable=true, the cleared bitmap blocks are written and synchronized before returning,
++  // so a subsequent UNMAP never leaves a durable bitmap bit pointing at an unmapped store block.
++  template <class Ops> bool clearRun (Ops &ops, uint64_t index, uint32_t count, bool durable)
++  {
++    if (readOnly || !active || !count || index >= pages || count > pages - index) return false;
++    uint64_t firstBlock = ~0ULL, lastBlock = 0;
++    for (uint64_t i = index; i < index + count; ++i) {
++      if (!has (i)) continue;
++      const uint64_t b = i / (8ULL * kBlock);
++      if (firstBlock == ~0ULL) firstBlock = b;
++      lastBlock = b;
++      __atomic_fetch_and (&bitmap[i >> 3], uint8_t (~(1u << (i & 7))), __ATOMIC_RELEASE);
++      --present;
++    }
++    if (firstBlock == ~0ULL) return true;
++    if (!durable) {
++      if (dirty) {
++        for (uint64_t b = firstBlock; b <= lastBlock; ++b)
++          if (!dirty[b]) { dirty[b] = 1; ++dirtyBlocks; }
++      }
++      return true;
++    }
++    for (uint64_t b = firstBlock; b <= lastBlock; ++b)
++      if (!ops.write (1 + b, 1, bitmap + b * kBlock)) return false;
++    if (!ops.sync ()) return false;
++    if (dirty) {
++      for (uint64_t b = firstBlock; b <= lastBlock; ++b)
++        if (dirty[b]) { dirty[b] = 0; --dirtyBlocks; }
++    }
++    return true;
++  }
++
+   // Write back: the disk's synchronize. The pages written so far reach the medium first, then the bitmap blocks that gained a bit,
+   // then those. A crash anywhere in between leaves every bit on the medium naming a page that is there. *blocks: bitmap blocks
+   // written. On false the caller must stop writing (the in-memory bitmap may be ahead of the medium).
+diff --git a/Test/direct.cpp b/Test/direct.cpp
+index b09009c..1299d86 100644
+--- a/Test/direct.cpp
++++ b/Test/direct.cpp
+@@ -73,7 +73,28 @@ int main() {
+     m.failReadAt = ~0u; ov.readOnly = true; storeError = false;
+     assert(directDiskIO(seed, ov, m, stage.data(), 8, true, 0, 4096, b, &storeError) == 0); ov.readOnly = false; }
+   assert(m.writes > 0 && m.reads > 0);
+-  puts("PASS: direct Data disk against a flat oracle: runs, partial pages, seed immutability, reopen, store failures, short copies");
++  // F5 invariant: after clearRun + simulated UNMAP (poisoning store block with 0xCC), reading returns immutable seed
++  // and a subsequent sub-4K partial write merges with the seed rather than the unmapped store block.
++  { const uint64_t seededIdx = 6;   // every third page has seed content
++    assert(seedPages[seededIdx] != nullptr);
++    std::vector<uint8_t> pageBuf(4096, 0x5A);
++    Buffer bw{pageBuf};
++    assert(directDiskIO(seed, ov, m, stage.data(), 8, true, seededIdx * 4096, 4096, bw, &storeError) == 4096 && !storeError);
++    assert(ov.has(seededIdx));
++    assert(ov.clearRun(m, seededIdx, 1, true) && !ov.has(seededIdx));
++    // Simulate UFS UNMAP replacing the store page with arbitrary junk.
++    memset(&m.blocks[pageBlock(pages, seededIdx) * kBlock], 0xCC, kBlock);
++    std::vector<uint8_t> patch(512, 0x33);
++    Buffer bp{patch};
++    assert(directDiskIO(seed, ov, m, stage.data(), 8, true, seededIdx * 4096 + 512, 512, bp, &storeError) == 512 && !storeError);
++    std::vector<uint8_t> verify(4096, 0);
++    Buffer br{verify};
++    assert(directDiskIO(seed, ov, m, stage.data(), 8, false, seededIdx * 4096, 4096, br, &storeError) == 4096 && !storeError);
++    assert(!memcmp(verify.data(), seedPages[seededIdx], 512));
++    assert(verify[512] == 0x33 && verify[1023] == 0x33);
++    assert(!memcmp(verify.data() + 1024, seedPages[seededIdx] + 1024, 3072));
++  }
++  puts("PASS: direct Data disk against a flat oracle: runs, partial pages, seed immutability, reopen, store failures, short copies, F5 post-trim partial write");
+   for (auto p : seedPages) free(p);
+   return 0;
+ }
+diff --git a/Test/persist.cpp b/Test/persist.cpp
+index b8030e8..51d423f 100644
+--- a/Test/persist.cpp
++++ b/Test/persist.cpp
+@@ -3,6 +3,7 @@
+ #include <cstdio>
+ #include <vector>
+ #include "../PersistOverlay.h"
++#include "../TrimPolicy.h"
+ using namespace persist;
+ struct Medium {
+   std::vector<uint8_t> durable, cache;          // cache holds writes not yet flushed
+@@ -92,5 +93,31 @@ int main() {
+   { Medium t(windowBlocks(pages)); t.failSyncAt = 0; Overlay r; auto b2 = fresh();
+     assert(r.open(t, pages, seedA, false, b2.data(), true) == Open::Failed); t.powerLoss();
+     Overlay q; assert(q.open(t, pages, seedA, true, b2.data()) == Open::Blank && q.header == 1); }
+-  puts("PASS: overlay header, bitmap, runs, write order, stale seed kept, reset only on request, failed writes");
++  // clearRun: clears bits, persists cleared bitmap blocks durably, and survives reopen.
++  { Medium t = m; Overlay w; auto b2 = fresh();
++    assert(w.open(t, pages, seedA, false, b2.data()) == Open::Resumed && w.present == 11);
++    assert(w.clearRun(t, 100, 4, true) && w.present == 7 && !w.has(100) && !w.has(103) && w.has(104));
++    Overlay r; auto b3 = fresh();
++    assert(r.open(t, pages, seedA, true, b3.data()) == Open::Resumed && r.present == 7 && !r.has(100) && r.has(104));
++    // Failed durable bitmap write during clearRun returns false so caller refuses UNMAP.
++    t.failWriteAt = t.writes;
++    assert(!w.clearRun(t, 104, 4, true));
++  }
++  // TrimPolicy: default-off 3-gate truth table and per-call work budget.
++  assert(!trim::gateEnabled(false, 0, 2, true));
++  assert(!trim::gateEnabled(false, 1, 2, true));
++  assert(!trim::gateEnabled(true, 0, 2, true));
++  assert(!trim::gateEnabled(true, 1, 1, true));
++  assert(!trim::gateEnabled(true, 1, 2, false));
++  assert(trim::gateEnabled(true, 1, 2, true));
++  assert(trim::budgetMiB(false, 0) == 32 && trim::budgetMiB(true, 0) == 32);
++  assert(trim::budgetMiB(true, 64) == 64 && trim::budgetMiB(true, 9999) == 1024);
++  { trim::Budget b = trim::Budget::make(true, 16);   // 16 MiB = 4096 blocks = 2 x 8 MiB chunks
++    assert(b.take(10000) == 2048 && b.take(10000) == 2048 && b.take(10000) == 0 && b.capped);
++  }
++  { trim::Budget b = trim::Budget::make(false, 0);   // default 32 MiB, 64 ops cap on fragmented 1-block deletes
++    for (unsigned i = 0; i < 64; ++i) assert(b.take(1) == 1);
++    assert(b.take(1) == 0 && b.capped);
++  }
++  puts("PASS: overlay header, bitmap, runs, write order, stale seed kept, reset only on request, failed writes, clearRun, trim policy");
+ }
+diff --git a/TrimPolicy.h b/TrimPolicy.h
+new file mode 100644
+index 0000000..c2ba1af
+--- /dev/null
++++ b/TrimPolicy.h
+@@ -0,0 +1,65 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++// Bounded APFS TRIM policy for NativeRamBlock (C-8 v2): default-off 3-gate enablement and per-call UNMAP work budgets.
++#include <stdint.h>
++
++namespace trim {
++constexpr uint32_t kDefaultBudgetMiB = 32;
++constexpr uint32_t kMinBudgetMiB = 1;
++constexpr uint32_t kMaxBudgetMiB = 1024;
++constexpr uint32_t kBlocksPerMiB = 256;          // 256 * 4 KiB = 1 MiB
++constexpr uint32_t kUnmapChunkBlocks = 2048;     // 8 MiB per single UNMAP(10) command / lock hold
++constexpr uint32_t kMinBudgetOps = 64;
++
++// Three-gate enablement: explicit data-trim=1 (default OFF), read-write direct store (data-persist=2),
++// and runtime UFS Unit+Geometry descriptor UNMAP capability probe.
++inline bool gateEnabled(bool argPresent, uint32_t argValue, unsigned storeMode, bool unmapCapable)
++{
++  return argPresent && argValue != 0 && storeMode == 2 && unmapCapable;
++}
++
++// Normalize data-trim-budget=<MiB> into [1..1024] MiB (default 32 MiB when absent or 0).
++inline uint32_t budgetMiB(bool argPresent, uint32_t argMiB)
++{
++  if (!argPresent || argMiB == 0) return kDefaultBudgetMiB;
++  if (argMiB < kMinBudgetMiB) return kMinBudgetMiB;
++  if (argMiB > kMaxBudgetMiB) return kMaxBudgetMiB;
++  return argMiB;
++}
++
++inline uint32_t budgetBlocks(bool argPresent, uint32_t argMiB)
++{
++  return budgetMiB(argPresent, argMiB) * kBlocksPerMiB;
++}
++
++inline uint32_t budgetOps(uint32_t blocks)
++{
++  const uint32_t scaled = blocks / kBlocksPerMiB;
++  return scaled > kMinBudgetOps ? scaled : kMinBudgetOps;
++}
++
++struct Budget {
++  uint32_t blocksLeft = 0;
++  uint32_t opsLeft = 0;
++  bool capped = false;
++
++  static Budget make(bool argPresent, uint32_t argMiB)
++  {
++    const uint32_t b = budgetBlocks(argPresent, argMiB);
++    return {b, budgetOps(b), false};
++  }
++
++  // Return how many 4 KiB blocks to unmap in the next chunk (0 once either budget is exhausted).
++  uint32_t take(uint64_t avail)
++  {
++    if (!avail) return 0;
++    if (!blocksLeft || !opsLeft) { capped = true; return 0; }
++    uint64_t n = avail;
++    if (n > kUnmapChunkBlocks) n = kUnmapChunkBlocks;
++    if (n > blocksLeft) n = blocksLeft;
++    blocksLeft -= static_cast<uint32_t>(n);
++    --opsLeft;
++    return static_cast<uint32_t>(n);
++  }
++};
++}  // namespace trim

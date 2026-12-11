@@ -1,0 +1,33 @@
+# PARKED / OPTIONAL XNU PATCH — DO NOT ENABLE IN DEFAULT CI BUILD UNTIL POST-13GiB-BOOT VALIDATION.
+# Target: xnu-12377 iokit/Kernel/IOPMrootDomain.cpp AFTER device/patches/xnu-12377/sheng-platform-sleep.patch.
+# Fixes the critical latch bug in wave-2 sleep-storm-guard-xnu.patch where evaluatePolicy() immediately
+# cleared gSleepDisabledFlag back to 0 on the next policy tick.
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -566,6 +566,16 @@ static uint32_t         gNoIdleFlag = 0;
+ static uint32_t         gNoIdleFlag = 0;
+ static uint32_t         gSleepDisabledFlag = 0;
+ #if defined(__arm64__)
+ extern "C" void (*arm64_platform_sleep_hook)(boolean_t boot_cpu); // osfmk/arm64/cpu.c (sheng board patch)
++static uint32_t         gPlatformSleepFallbackDisabled = 0;
++/* sheng: sticky storm-wake fallback invoked by ShengSleep.cpp (sleep-storm-guard=1). Once tripped, keeps
++ * gSleepDisabledFlag=1 for the rest of this boot so subsequent policy evaluations cannot undo the fallback.
++ * Returns 0 on first disable, 1 if already disabled. */
++extern "C" int platform_sleep_fallback_disable(void) {
++	if (gPlatformSleepFallbackDisabled) return 1;
++	gPlatformSleepFallbackDisabled = 1;
++	gSleepDisabledFlag = 1;
++	return 0;
++}
+ #endif
+ static uint32_t         gSwdPanic = 1;
+@@ -8512,7 +8522,7 @@
+ 
+ #if defined(__arm64__)
+ 			/* sheng: platform-sleep=1 with the CPU driver's sleep hook installed lifts sleep-disabled. */
+-			if (gSleepDisabledFlag && arm64_platform_sleep_hook != NULL) {
++			if (gSleepDisabledFlag && !gPlatformSleepFallbackDisabled && arm64_platform_sleep_hook != NULL) {
+ 				uint32_t platformSleep = 0;
+ 				if (PE_parse_boot_argn("platform-sleep", &platformSleep, sizeof(platformSleep)) && platformSleep == 1) {
+ 					gSleepDisabledFlag = 0;

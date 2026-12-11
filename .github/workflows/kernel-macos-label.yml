@@ -1,7 +1,25 @@
 name: Sheng macos partition kernel
+
+# Unified gated macOS 27.3 kernel build for Xiaomi Pad 6S Pro 12.4 (`sheng`, SM8550).
+# Preserves exact verified pins (device 4727ca48, core 13774047, uefi-sheng 4e782bdc)
+# and applies the full 2026-12-11 optimization stack in deterministic order, with every
+# risky feature gated default-OFF behind explicit single-variable bootargs:
+#   - Electron 16 KiB anywhere-align (vm-anywhere-16k=0 rollback)
+#   - 16 GiB ADT guards + sparse-delta fix (devicetree.py, make-sheng-adt.py, make-sparse-delta.py)
+#   - CPU/Thermal policy v2 (cpufreq-l3-dyn=0, cpufreq-idle-ms=0, cpufreq-mem-eco=0, cpufreq-mid-hispeed=1)
+#   - GPU GMU GX idle (gpu-gx-idle=0) + DCVS v2 + DPU screen-off gate (display-off-gate=0)
+#   - Wi-Fi 802.11 PS (wifi-ps=0) + fast first-join (wifi-fast-join=0)
+#   - APFS TRIM v2 bounded + UFS UNMAP cap probe (data-trim=0, data-trim-budget=32)
+#   - UFS contiguous bounce window (ufs-bounce-kb=128 default, opt-in 256/512/1024)
+#   - Touch lid doze gate (touch-lid-suppress=0), audio lead/amp stagger (audio-lead-ms=300),
+#     sleep-storm diagnostic guard (sleep-storm-guard=0; XNU fallback stays parked)
+#   - Unified BootLog.c telemetry (zero inline format regressions, weak_defaults clean)
+
 on: [workflow_dispatch]
+
 permissions:
   contents: read
+
 jobs:
   kernel:
     runs-on: macos-26
@@ -15,6 +33,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: build
+
       - name: Check out device sources
         uses: actions/checkout@v4
         with:
@@ -22,12 +41,14 @@ jobs:
           ref: 4727ca4891dfccbc86e062fce2f06f9d5714314c
           path: device
           submodules: recursive
+
       - name: Apply pinned Wi-Fi source-fetch fix
         working-directory: device/drivers/Ath12kWifi
         run: |
           git fetch --depth=1 https://github.com/UniXNU/Ath12kWifi.git refs/pull/11/head
           git diff 61c3fac122ccfdc54c4adc70eae93c545918928c 5e2f04e72e93d7c1765b96d2029a28aa4039453a -- tools/fetch-sources.py | git apply --check
           git diff 61c3fac122ccfdc54c4adc70eae93c545918928c 5e2f04e72e93d7c1765b96d2029a28aa4039453a -- tools/fetch-sources.py | git apply
+
       - name: Check out core sources
         uses: actions/checkout@v4
         with:
@@ -35,20 +56,71 @@ jobs:
           ref: 137740473de6ce9026484f69eb3c5d1703cf77ee
           path: UniXNU
           submodules: recursive
-      - name: Apply the APFS TRIM patch (opt-in, data-trim=1)
+
+      - name: Check out firmware sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: 4e782bdcb040f3e5b1754b7f11f28a75e1a98871
+          path: uefi-sheng
+          submodules: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Apply submodule & core patches (Ath12kWifi, RamBlock, ShengUfs, GopFramebuffer, core)
         run: |
           set -euo pipefail
-          p="$PWD/build/device-patches/apfs-trim"
-          git -C UniXNU/drivers/RamBlock apply --check "$p/apfs-trim-ramblock.patch"
-          git -C device/drivers/ShengUfs apply --check "$p/apfs-trim-shengufs.patch"
-          git -C device apply --check "$p/apfs-trim-device.patch"
-          git -C UniXNU/drivers/RamBlock apply "$p/apfs-trim-ramblock.patch"
-          git -C UniXNU/drivers/RamBlock apply --check "$p/apfs-trim-default-off.patch"
-          git -C UniXNU/drivers/RamBlock apply "$p/apfs-trim-default-off.patch"
-          git -C device/drivers/ShengUfs apply "$p/apfs-trim-shengufs.patch"
-          git -C device apply "$p/apfs-trim-device.patch"
-          git -C device apply --check --reverse "$p/apfs-trim-device.patch"
-          git -C UniXNU/drivers/RamBlock apply --check --reverse "$p/apfs-trim-default-off.patch"
+          dp="$PWD/build/device-patches"
+
+          # 1. Ath12kWifi @ 61c3fac1: Wi-Fi 802.11 PS + adaptive scan budget
+          git -C device/drivers/Ath12kWifi apply --check --whitespace=error "$dp/power-io/01-ath12k-wifi-ps-and-scan-budget.patch"
+          git -C device/drivers/Ath12kWifi apply --whitespace=error "$dp/power-io/01-ath12k-wifi-ps-and-scan-budget.patch"
+
+          # 2. RamBlock @ 00a6e5dd: APFS TRIM v2 (default-off, bounded budget, 3-gate)
+          git -C UniXNU/drivers/RamBlock apply --check --whitespace=error "$dp/power-io/03-ramblock-apfs-trim-v2.patch"
+          git -C UniXNU/drivers/RamBlock apply --whitespace=error "$dp/power-io/03-ramblock-apfs-trim-v2.patch"
+
+          # 3. ShengUfs @ 02a67a79: UNMAP descriptor cap probe (04) -> 1 MiB contiguous bounce (05)
+          git -C device/drivers/ShengUfs apply --check --whitespace=error "$dp/power-io/04-shengufs-trim-v2-cap-probe.patch"
+          git -C device/drivers/ShengUfs apply --whitespace=error "$dp/power-io/04-shengufs-trim-v2-cap-probe.patch"
+          git -C device/drivers/ShengUfs apply --check --whitespace=error "$dp/power-io/05-shengufs-1mib-bounce-window.patch"
+          git -C device/drivers/ShengUfs apply --whitespace=error "$dp/power-io/05-shengufs-1mib-bounce-window.patch"
+
+          # 4. Core @ 13774047: 16 GiB ADT ceiling guard in devicetree.py
+          git -C UniXNU apply --check --whitespace=error "$dp/catalog-boot/devicetree-16g-guard-13774047.patch"
+          git -C UniXNU apply --whitespace=error "$dp/catalog-boot/devicetree-16g-guard-13774047.patch"
+
+          # 5. GopFramebuffer @ 96c18349: audited DPU screen-off gate (default-off display-off-gate=0)
+          python3 "$dp/gpu-display/make-display-off-gate-patch.py" \
+            --display UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp \
+            --out /tmp/display-off-gate-96c1834.patch \
+            --check-repo UniXNU/drivers/GopFramebuffer
+          git -C UniXNU/drivers/GopFramebuffer apply --whitespace=error /tmp/display-off-gate-96c1834.patch
+
+      - name: Apply unified device patch series on UniXNU-sheng @ 4727ca48
+        run: |
+          set -euo pipefail
+          dp="$PWD/build/device-patches"
+          for patch in \
+            "$dp/catalog-boot/make-sheng-adt-16g-guard-4727ca48.patch" \
+            "$dp/catalog-boot/sparse-delta-4727ca48.patch" \
+            "$dp/cpu-thermal/cpu-thermal-4727ca48.patch" \
+            "$dp/gpu-display/gpu-gx-dcvs-4727ca48.patch" \
+            "$dp/gpu-display/backlight-display-off-4727ca48.patch" \
+            "$dp/power-io/02-device-wifi-ps-and-fast-join.patch" \
+            "$dp/power-io/06-device-touch-lid-dozegate.patch" \
+            "$dp/power-io/07-device-audio-lead-and-amp-spread.patch" \
+            "$dp/power-io/08-device-sleep-storm-guard-diag.patch" \
+            "$dp/bootlog-unified.patch"
+          do
+            echo "Applying $(basename "$patch") ..."
+            git -C device apply --check --whitespace=error "$patch"
+            git -C device apply --whitespace=error "$patch"
+          done
+          git -C device diff --stat
+
       - name: Select the macos GPT partition
         run: |
           python3 - <<'PYTHON'
@@ -76,6 +148,7 @@ jobs:
                   raise SystemExit('Missing both expected Sheng UFS source layouts')
               print('Pinned core uses the patched device RootLayout.h via ShengUfs/NativeUfs.cpp')
           PYTHON
+
       - name: Make room for the complete panic renderer
         run: |
           python3 - <<'PYTHON'
@@ -88,16 +161,77 @@ jobs:
               raise SystemExit('Unexpected panic probe layout; refusing unverified change')
           path.write_text(source.replace(old, new))
           PYTHON
-      - name: Check out firmware sources
-        uses: actions/checkout@v4
-        with:
-          repository: UniXNU/uefi-sheng
-          ref: 4e782bdcb040f3e5b1754b7f11f28a75e1a98871
-          path: uefi-sheng
-          submodules: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.14'
+
+      - name: Install page-table, verified root inputs, XNU patches, and BootLog format relocation
+        run: |
+          set -euo pipefail
+          python3 build/prepare.py
+          python3 build/move-diagnostic-formats.py
+
+      - name: Apply the USB host role-switch fix
+        run: |
+          git -C device/drivers/QcomDwc3 apply --check "$PWD/build/sheng-usb-role-switch.patch"
+          git -C device/drivers/QcomDwc3 apply "$PWD/build/sheng-usb-role-switch.patch"
+
+      - name: Run full host-test & static-check gates (fail-fast before XNU build)
+        run: |
+          set -euo pipefail
+          # 1. CPU/Thermal policy + LUT decoder + unified BootLog.c verification
+          python3 device/scripts/check-cpufreq-snapshot-host.py --check-bootlog
+
+          # 2. GPU DCVS + GMU GX idle lock/state-machine host tests
+          python3 device/scripts/check-gpu-dcvs-host.py
+
+          # 3. Wi-Fi exports, scan policy, association, RX, touch lid, sleep storm, sparse-delta
+          python3 device/scripts/check-ath12k-exports.py
+          python3 device/scripts/check-wifi-scan-policy-host.py
+          python3 device/scripts/check-wifi-association.py
+          python3 device/scripts/check-wifi-rx.py
+          python3 device/scripts/check-touch-lid-host.py
+          python3 device/scripts/check-sheng-sleep-host.py
+          python3 device/scripts/check-sparse-delta.py
+
+          # 4. Submodule C/C++ ASan/UBSan tests (RamBlock TRIM v2, ShengUfs UNMAP + 1 MiB bounce, Ath12k ABI)
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          clang++ -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+            UniXNU/drivers/RamBlock/Test/persist.cpp -o "$tmpdir/ramblock_persist"
+          "$tmpdir/ramblock_persist"
+          clang++ -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+            UniXNU/drivers/RamBlock/Test/direct.cpp -o "$tmpdir/ramblock_direct"
+          "$tmpdir/ramblock_direct"
+          clang++ -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+            device/drivers/ShengUfs/tests/RootCommands.cpp -o "$tmpdir/ufs_cmds"
+          "$tmpdir/ufs_cmds"
+          clang++ -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+            device/drivers/ShengUfs/tests/RootWindowRead.cpp -o "$tmpdir/ufs_winread"
+          "$tmpdir/ufs_winread"
+          clang -std=c11 -fsyntax-only -Wall -Wextra -Werror \
+            -I device/drivers/Ath12kWifi/include -x c device/drivers/Ath12kWifi/include/nw_abi.h
+          clang++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror \
+            -I device/drivers/Ath12kWifi/include -x c++ device/drivers/Ath12kWifi/include/nw_abi.h
+
+          # 5. Verify BootLog.c weak_defaults() emits clean C11 with zero missing symbols
+          python3 - <<'PYTHON'
+          import re
+          from pathlib import Path
+          src = Path('UniXNU/scripts/build-sheng-source-storage.py').read_text(encoding='utf-8')
+          m = re.search(r'def weak_defaults\(source\):.*?(?=\ndef |\Z)', src, re.S)
+          assert m, 'weak_defaults() not found'
+          ns = {}
+          exec(m.group(0), ns)
+          stubs = ns['weak_defaults'](Path('device/package/BootLog.c'))
+          for sym in (
+              'native_cpufreq_lmh', 'native_cpufreq_cap', 'native_gpu_oob',
+              'native_legacy_screenoff', 'native_wifi_power_stats',
+              'native_data_trim_enabled', 'native_ufs_unmap_cap',
+              'native_ufs_bounce_stats', 'native_touch_lid_skips',
+              'native_audio_lead_cfg', 'sheng_sleep_storm_stats',
+          ):
+              assert sym in stubs, f'weak_defaults missed {sym}'
+          print('PASS: BootLog.c weak_defaults() verified')
+          PYTHON
+
       - name: Install build tools
         run: |
           brew install dtc llvm lld llvm@22 lld@22 cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw
@@ -118,31 +252,7 @@ jobs:
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
-      - name: Apply the GPU DCVS policy patch
-        # Kernel-side device patch: package/GpuPowerProbe.cpp and package/BootLog.c only.
-        # Anchored on the build-tools boundary so it composes with the touch-lid step below
-        # in either order; the APFS TRIM step (committed at aae9317) is not touched.
-        run: |
-          set -euo pipefail
-          p="$PWD/build/device-patches/gpu-dcvs-policy.patch"
-          if git -C device cat-file -e HEAD:package/GpuDcvsPolicy.h 2>/dev/null; then
-            echo "GPU DCVS policy is already in the device pin; skipping patch and static check"
-          else
-            test -f "$p"
-            git -C device apply --check "$p"
-            git -C device apply "$p"
-            python3 build/device-patches/check-gpu-patch.py --patch "$p"
-          fi
-          git -C device diff --stat -- package/GpuPowerProbe.cpp package/BootLog.c
-      - name: Host-test the GPU DCVS policy
-        # Compiles package/GpuDcvsPolicy.h through the host test; no GPU or Mach calls.
-        run: python3 device/scripts/check-gpu-dcvs-host.py
-      - name: Install page-table and verified root inputs
-        run: |
-          python3 build/prepare.py
-          python3 build/move-diagnostic-formats.py
-      - name: Apply the USB host role-switch fix
-        run: git -C device/drivers/QcomDwc3 apply "$PWD/build/sheng-usb-role-switch.patch"
+
       - name: Compile and prelink XNU
         working-directory: UniXNU
         run: |
@@ -151,6 +261,7 @@ jobs:
           python3 ../device/scripts/extract-files.py --device ../device
           python3 ../device/drivers/Ath12kWifi/tools/fetch-sources.py
           ./unixnu build kernel --os macos-27
+
       - name: Verify and seal the boot kernel
         env:
           UNIXNU_XNU_ARCH: arm64e
@@ -169,6 +280,7 @@ jobs:
           python3 "$target/tree/scripts/seal-source-crypto-kernel.py" artifacts/kernel.macho --kernel-args "$(cat build/inputs/boot-args.txt)"
           cp "$target/tree/build/sheng-source-storage/root-policies.bin" artifacts/kernel.macho.vroot
           (cd artifacts && shasum -a 256 kernel.macho kernel.macho.vroot) > artifacts/SHA256SUMS.txt
+
       - uses: actions/upload-artifact@v4
         with:
           name: sheng-macos-label-kernel
@@ -176,12 +288,14 @@ jobs:
           compression-level: 1
           retention-days: 3
           if-no-files-found: error
+
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: build-logs
           path: UniXNU/out/sheng/*/*/logs/*.log
           retention-days: 3
+
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

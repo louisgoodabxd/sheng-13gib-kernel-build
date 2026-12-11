@@ -1,0 +1,203 @@
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index 448c1bb..25e22f8 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -1937,6 +1937,8 @@ extern "C" unsigned native_ufs_store_gpt_check (void)
+ // for a bounce buffer, the reads, the block verification and the copy to the caller), and the requests that had to wait for a bounce
+ // buffer with the time they waited.
+ static volatile uint64_t gWindowRequests = 0, gWindowBytes = 0, gWindowTicks = 0, gBounceWaits = 0, gBounceWaitTicks = 0;
++// [0] requested bounce KiB (default 128), [1] active bounce KiB, [2] contiguous buffers allocated, [3] fallback steps taken.
++extern "C" volatile uint32_t native_ufs_bounce_stats[4] = { 128u, 128u, 0u, 0u };
+ 
+ // One read-only window of the root image as a block device: 512-byte sectors on top of 4096-byte
+ // UFS blocks, so the unchanged dmg disk images (GPT with 512-byte sectors) parse as they do on
+@@ -1949,7 +1951,9 @@ class NativeUfsBlock : public IOBlockStorageDevice {
+   // Requests run concurrently, each with its own bounce buffer from the pool: a request verifies and copies the snapshot in its
+   // own buffer, so no lock is held across the read, the integrity check or the copy (RootWindowRead.h).
+   static constexpr unsigned kBounces = 4;
++  IOBufferMemoryDescriptor *bounceDescs[kBounces] = {};
+   uint8_t *bounces[kBounces] = {};
++  uint32_t bounceBytes = kDataMax;
+   uint32_t bounceFree = 0;
+   IOLock *windowLock = nullptr;   // guards bounceFree
+   bool online = false;
+@@ -2076,13 +2080,53 @@ bool NativeUfsBlock::configure (const char *name, uint64_t absoluteOffset, uint6
+   bytes = size;
+   windowLock = IOLockAlloc ();
+   if (!windowLock) return false;
+-  for (unsigned k = 0; k < kBounces; ++k) {
+-    bounces[k] = static_cast<uint8_t *> (IOMalloc (kDataMax));
+-    if (!bounces[k]) {
+-      if (!k) return false;
++  uint32_t reqArg = 0;
++  const bool reqPresent = PE_parse_boot_argn ("ufs-bounce-kb", &reqArg, sizeof (reqArg));
++  const uint32_t reqKb = ufsNormalizeBounceKb (reqPresent, reqArg);
++  native_ufs_bounce_stats[0] = reqKb;
++  // Opt-in physically contiguous bounce (>128 KiB, up to 1 MiB) enables single-command 4-PRD zero-copy reads;
++  // automatically cascades 1024 -> 512 -> 256 -> 128 KiB if contiguous DMA-reachable memory is scarce.
++  uint32_t tryBytes = reqKb * 1024u;
++  while (tryBytes > kDataMax && gZeroCopy && gDmaLimit) {
++    unsigned got = 0;
++    for (unsigned k = 0; k < kBounces; ++k) {
++      IOBufferMemoryDescriptor *dma = IOBufferMemoryDescriptor::inTaskWithOptions (
++        kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
++        static_cast<IOOptionBits> (kIOMemoryMapperNone), tryBytes, 4096);
++      if (!dma) break;
++      IOByteCount contig = 0;
++      uint8_t *virt = static_cast<uint8_t *> (dma->getBytesNoCopy ());
++      const uint64_t phys = dma->getPhysicalSegment (0, &contig, kIOMemoryMapperNone);
++      const bool dmaOk = virt && !(reinterpret_cast<uintptr_t> (virt) & 4095) && phys && !(phys & 4095) &&
++                         contig >= tryBytes && hostDmaAddress (virt) != 0 &&
++                         hostDmaAddress (virt + tryBytes - 4096) != 0;
++      if (!dmaOk) { dma->release (); break; }
++      bounceDescs[got] = dma;
++      bounces[got] = virt;
++      ++got;
++    }
++    if (got >= 2) {
++      bounceBytes = tryBytes;
++      for (unsigned k = 0; k < got; ++k) bounceFree |= 1U << k;
++      native_ufs_bounce_stats[1] = bounceBytes / 1024u;
++      __atomic_fetch_add (&native_ufs_bounce_stats[2], got, __ATOMIC_RELAXED);
+       break;
+     }
+-    bounceFree |= 1U << k;
++    for (unsigned k = 0; k < got; ++k) { bounceDescs[k]->release (); bounceDescs[k] = nullptr; bounces[k] = nullptr; }
++    __atomic_fetch_add (&native_ufs_bounce_stats[3], 1u, __ATOMIC_RELAXED);
++    tryBytes >>= 1;
++  }
++  if (!bounceFree) {
++    bounceBytes = kDataMax;
++    native_ufs_bounce_stats[1] = kDataMax / 1024u;
++    for (unsigned k = 0; k < kBounces; ++k) {
++      bounces[k] = static_cast<uint8_t *> (IOMalloc (kDataMax));
++      if (!bounces[k]) {
++        if (!k) return false;
++        break;
++      }
++      bounceFree |= 1U << k;
++    }
+   }
+ #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+   // Reads are served only after each 4096-byte integrity block verifies against the owner-signed
+@@ -2559,7 +2603,7 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
+   };
+   const uint64_t entered = mach_absolute_time ();
+   uint8_t *bounce = takeBounce ();
+-  UfsWindowResult outcome = ufsReadWindow (operations, absolute, bytes, block, count, bounce);
++  UfsWindowResult outcome = ufsReadWindow (operations, absolute, bytes, block, count, bounce, bounceBytes);
+   giveBounce (bounce);
+   __atomic_fetch_add (&gWindowRequests, 1, __ATOMIC_RELAXED);
+   __atomic_fetch_add (&gWindowBytes, outcome.done, __ATOMIC_RELAXED);
+@@ -2662,7 +2706,8 @@ void NativeUfsBlock::free ()
+   verifiedReady = false;
+ #endif
+   for (unsigned k = 0; k < kBounces; ++k) {
+-    if (bounces[k]) IOFree (bounces[k], kDataMax);
++    if (bounceDescs[k]) { bounceDescs[k]->release (); bounceDescs[k] = nullptr; }
++    else if (bounces[k]) IOFree (bounces[k], bounceBytes);
+     bounces[k] = nullptr;
+   }
+   bounceFree = 0;
+diff --git a/RootWindowRead.h b/RootWindowRead.h
+index 6e92707..ec804aa 100644
+--- a/RootWindowRead.h
++++ b/RootWindowRead.h
+@@ -16,19 +16,30 @@ template <class Ops> struct UfsWindowGuard {
+   UfsWindowGuard (const UfsWindowGuard &) = delete;
+   UfsWindowGuard &operator= (const UfsWindowGuard &) = delete;
+ };
++// Normalize boot-arg ufs-bounce-kb= to {128, 256, 512, 1024} KiB (default safe 128 KiB when absent).
++static inline uint32_t ufsNormalizeBounceKb (bool present, uint32_t kb)
++{
++  if (!present || kb < 256u) return 128u;
++  if (kb >= 1024u) return 1024u;
++  if (kb >= 512u) return 512u;
++  return 256u;
++}
+ template <class Ops>
+ static UfsWindowResult ufsReadWindow (Ops &ops, uint64_t absolute, uint64_t bytes,
+-                                     uint64_t block, uint64_t count, uint8_t *bounce)
++                                     uint64_t block, uint64_t count, uint8_t *bounce,
++                                     uint32_t bounceBytes = kDataMax)
+ {
+-  if (!bounce || !ufsWindowGeometry (absolute, bytes) || !count || block >= bytes / 512 || count > bytes / 512 - block)
++  if (!bounce || bounceBytes < 4096 || (bounceBytes & 4095) || bounceBytes > (1U << 20) ||
++      !ufsWindowGeometry (absolute, bytes) || !count || block >= bytes / 512 || count > bytes / 512 - block)
+     return { kIOReturnBadArgument, 0 };
++  const uint64_t maxBlocks = bounceBytes / 4096;
+   UfsWindowGuard<Ops> guard (ops);
+   uint64_t start = absolute + block * 512, remaining = count * 512;
+   UfsWindowResult result = { kIOReturnSuccess, 0 };
+   while (remaining) {
+     uint64_t lba = (start + result.done) / 4096, skip = (start + result.done) % 4096;
+     uint64_t blocks = (skip + remaining + 4095) / 4096;
+-    if (blocks > kDataMax / 4096) blocks = kDataMax / 4096;
++    if (blocks > maxBlocks) blocks = maxBlocks;
+     result.status = ops.read (lba, static_cast<uint32_t> (blocks), bounce);
+     if (result.status != kIOReturnSuccess) break;
+     // The window lock protects this same snapshot through verify AND copy.
+diff --git a/tests/RootWindowRead.cpp b/tests/RootWindowRead.cpp
+index 22a67ac..3535470 100644
+--- a/tests/RootWindowRead.cpp
++++ b/tests/RootWindowRead.cpp
+@@ -22,9 +22,9 @@ struct Ops {
+   Shared &shared;
+   std::vector<uint8_t> disk, output;
+   bool held=false, parked=false;
+-  unsigned reads=0, copies=0, checks=0, badRead=0, badVerify=0;
++  unsigned reads=0, copies=0, checks=0, badRead=0, badVerify=0, maxReadBlocks=32;
+   uint64_t shortCopy=UINT64_MAX;
+-  Ops(Shared &s, unsigned blocks=70) : shared(s), disk(blocks*4096), output(disk.size(),0xa5) {
++  Ops(Shared &s, unsigned blocks=70, unsigned maxB=32) : shared(s), disk(blocks*4096), output(disk.size(),0xa5), maxReadBlocks(maxB) {
+     for (size_t i=0;i<disk.size();++i) disk[i]=uint8_t(i*17+i/4096);
+   }
+   void lock() {
+@@ -33,7 +33,7 @@ struct Ops {
+   }
+   void unlock() { assert(held); held=false; shared.window.unlock(); }
+   IOReturn read(uint64_t lba,uint32_t blocks,void *out) {
+-    assert(held && blocks<=32); ++reads;
++    assert(held && blocks<=maxReadBlocks); ++reads;
+     if(reads==badRead) return kIOReturnIOError;
+     assert(lba*4096+blocks*4096<=disk.size());
+     memcpy(out,disk.data()+lba*4096,blocks*4096); return 0;
+@@ -77,7 +77,7 @@ int main() {
+     assert(r.status==2 && r.done==131072 && !o.held); }
+   { Ops o(s); o.shortCopy=17; auto r=ufsReadWindow(o,0,o.disk.size(),0,8,s.bounce);
+     assert(r.status==2 && r.done==17 && !o.held && o.output[17]==0xa5); }
+-  { Ops o(s); for(auto count:{0ULL,UINT64_MAX}) {
++  { Ops o(s); for(uint64_t count:{uint64_t(0),UINT64_MAX}) {
+       auto r=ufsReadWindow(o,0,o.disk.size(),0,count,s.bounce); assert(r.status==1 && !o.reads); }
+     auto r=ufsReadWindow(o,0,o.disk.size(),o.disk.size()/512,1,s.bounce); assert(r.status==1 && !o.reads); }
+   // First reader pauses inside verification until a second request has tried
+@@ -93,5 +93,28 @@ int main() {
+   assert(!memcmp(second.output.data(),second.disk.data()+4096,4096));
+   // The wrapper can invoke a reentrant completion now: guard has released.
+   assert(s.window.try_lock()); s.window.unlock();
+-  puts("PASS: window geometry, 512/4K/128K boundaries, tail, no unverified copy, partial progress, concurrent snapshot lock, completion outside lock");
++  // P1-12: 1 MiB bounce window reads 256 x 4K blocks in a single UFS command and validates bounceBytes/ufsNormalizeBounceKb.
++  assert(ufsNormalizeBounceKb(false, 1024) == 128);
++  assert(ufsNormalizeBounceKb(true, 0) == 128 && ufsNormalizeBounceKb(true, 64) == 128 && ufsNormalizeBounceKb(true, 128) == 128);
++  assert(ufsNormalizeBounceKb(true, 256) == 256 && ufsNormalizeBounceKb(true, 300) == 256);
++  assert(ufsNormalizeBounceKb(true, 512) == 512 && ufsNormalizeBounceKb(true, 768) == 512);
++  assert(ufsNormalizeBounceKb(true, 1024) == 1024 && ufsNormalizeBounceKb(true, 4096) == 1024);
++  { std::vector<uint8_t> bigBounce(1024 * 1024, 0);
++    Ops o(s, 300, 256);
++    auto r = ufsReadWindow(o, 0, o.disk.size(), 0, 2048, bigBounce.data(), 1024 * 1024);
++    assert(r.status == 0 && r.done == 1024 * 1024 && o.reads == 1 && !o.held);
++    assert(!memcmp(o.output.data(), o.disk.data(), r.done));
++    // Unaligned 512-byte offset spanning 1 MiB requires exactly 2 commands.
++    Ops u(s, 300, 256);
++    auto r2 = ufsReadWindow(u, 0, u.disk.size(), 3, 2049, bigBounce.data(), 1024 * 1024);
++    assert(r2.status == 0 && r2.done == 2049 * 512 && u.reads == 2 && !u.held);
++    assert(!memcmp(u.output.data(), u.disk.data() + 3 * 512, r2.done));
++    // Invalid bounce sizes are rejected before issuing any read.
++    for (uint32_t bad : {0u, 2048u, 4097u, 2u << 20}) {
++      Ops b(s, 70, 256);
++      auto rb = ufsReadWindow(b, 0, b.disk.size(), 0, 8, bigBounce.data(), bad);
++      assert(rb.status == kIOReturnBadArgument && b.reads == 0);
++    }
++  }
++  puts("PASS: window geometry, 512/4K/128K/1M boundaries, tail, no unverified copy, partial progress, concurrent snapshot lock, completion outside lock, bounce normalization");
+ }

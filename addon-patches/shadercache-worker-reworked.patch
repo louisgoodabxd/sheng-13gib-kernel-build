@@ -1,0 +1,717 @@
+diff --git a/tooling/linux/build_gpu_addon.py b/tooling/linux/build_gpu_addon.py
+--- a/tooling/linux/build_gpu_addon.py
++++ b/tooling/linux/build_gpu_addon.py
+@@ -21,6 +21,317 @@
+ 
+ 
+ NGPUADD2_MAGIC = b"NGPUADD2"
++SHADER_CACHE_INSTALL_PLIST = "Library/LaunchDaemons/org.unixnu.shader-cache.install.plist"
++SHADER_CACHE_LEGACY_DAEMON_PLIST = "Library/LaunchDaemons/org.unixnu.shader-cache.worker.plist"
++SHADER_CACHE_WORKER_PATH = "Applications/Shader Cache.app/Contents/MacOS/ShaderCacheWorker"
++SHADER_CACHE_AGENT_PLIST = "Library/LaunchAgents/org.unixnu.shader-cache.worker.plist"
++SHADER_CACHE_HELPER_PATH = "bin/unixnu-shader-prime.sh"
++SHADER_CACHE_PRIMER_PATH = "bin/unixnu-metal-primer"
++SHADER_CACHE_PRIMELIST_PATH = "GPUBundles/NativeAdrenoMetal.primelist"
++SHADER_CACHE_PRIMER_SRC = Path(__file__).resolve().with_name("unixnu_metal_primer.mm")
++
++# Console-user Aqua LaunchAgent (C-7 compliant):
++#   - Never runs as root (LimitLoadToSessionType=Aqua, no UserName)
++#   - Never runs at boot/login contention window (RunAtLoad=false)
++#   - No KeepAlive, no unused ThrottleInterval; polled every 30 min, exits <50ms once complete
++SHADER_CACHE_AGENT_PLIST_DATA = b"""<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0">
++<dict>
++	<key>Label</key>
++	<string>org.unixnu.shader-cache.worker</string>
++	<key>LimitLoadToSessionType</key>
++	<string>Aqua</string>
++	<key>ProcessType</key>
++	<string>Background</string>
++	<key>LowPriorityIO</key>
++	<true/>
++	<key>Nice</key>
++	<integer>15</integer>
++	<key>RunAtLoad</key>
++	<false/>
++	<key>StartInterval</key>
++	<integer>1800</integer>
++	<key>ProgramArguments</key>
++	<array>
++		<string>/bin/sh</string>
++		<string>/private/var/ngpu/bin/unixnu-shader-prime.sh</string>
++	</array>
++</dict>
++</plist>
++"""
++
++# Bounded console-user priming supervisor installed at /private/var/ngpu/bin/unixnu-shader-prime.sh.
++# Enforces C-7 invariants: non-root console user only, console-user cache dir, uptime >= 180s,
++# lid open, display awake, AC or battery >= 40% (abort < 35%), user idle >= 30s, build-id marker,
++# and bounded MAX_SLICE_SEC=90 with 5s live lid/display/battery watchdog + zero IOPMAssertion.
++SHADER_CACHE_HELPER_DATA = rb"""#!/bin/sh
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Console-user bounded Metal shader cache primer supervisor (C-7 compliant).
++set -u
++
++FORCE=0
++MAX_SLICE_SEC=90
++POLL_SEC=5
++MIN_UPTIME_SEC=180
++MIN_IDLE_SEC=30
++MIN_BATT_START_PCT=40
++MIN_BATT_CONT_PCT=35
++
++while [ $# -gt 0 ]; do
++    case "$1" in
++        --force) FORCE=1 ;;
++        --max-seconds)
++            shift
++            [ $# -gt 0 ] || exit 64
++            MAX_SLICE_SEC="$1"
++            ;;
++        *) exit 64 ;;
++    esac
++    shift
++done
++
++# C-7 hard guard: NEVER run as root and NEVER create root-owned cache directories.
++if [ "$(/usr/bin/id -u)" -eq 0 ]; then
++    exit 0
++fi
++if [ -z "${HOME:-}" ] || [ ! -d "$HOME" ] || [ "$HOME" = "/var/root" ]; then
++    exit 0
++fi
++
++# Locate gpu-build.json and pruned primelist.
++BUILD_JSON="/Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json"
++[ -f "$BUILD_JSON" ] || BUILD_JSON="/System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json"
++[ -f "$BUILD_JSON" ] || exit 0
++
++PRIMELIST="/Library/GPUBundles/NativeAdrenoMetal.primelist"
++[ -f "$PRIMELIST" ] || PRIMELIST="/System/Library/Extensions/NativeAdrenoMetal.primelist"
++[ -f "$PRIMELIST" ] || exit 0
++
++umask 022
++CACHE_ROOT="${HOME}/Library/Caches/org.unixnu.metal"
++STATE_DIR="${CACHE_ROOT}/primer-state"
++LOCK_DIR="${STATE_DIR}/lock.d"
++LOG_FILE="${STATE_DIR}/prime.log"
++BUILD_MARKER="${STATE_DIR}/build-id"
++COMPLETE_STAMP="${STATE_DIR}/complete.stamp"
++PRIMER_BIN="/private/var/ngpu/bin/unixnu-metal-primer"
++
++/bin/mkdir -p "$CACHE_ROOT" "${CACHE_ROOT}/mesa" "$STATE_DIR" || exit 0
++
++export NATIVE_METAL_SHARED_CACHE_DIR="$CACHE_ROOT"
++export MESA_SHADER_CACHE_DIR="${CACHE_ROOT}/mesa"
++export METAL2VULKAN_SHADER_CACHE_OPTIONAL=1
++
++log_msg() {
++    printf '%s %s\n' "$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo 0)" "$1" >> "$LOG_FILE" 2>/dev/null || true
++}
++
++uptime_is_ok() {
++    boot_sec=$(/usr/sbin/sysctl -n kern.boottime 2>/dev/null | /usr/bin/awk '{for(i=1;i<=NF;i++) if($i=="sec"){gsub(/[^0-9]/,"",$(i+2)); print $(i+2); exit}}')
++    now_sec=$(/bin/date +%s 2>/dev/null)
++    [ -n "$boot_sec" ] && [ -n "$now_sec" ] || return 1
++    up=$((now_sec - boot_sec))
++    [ "$up" -ge "$MIN_UPTIME_SEC" ]
++}
++
++lid_is_open() {
++    out=$(/usr/sbin/ioreg -r -k AppleClamshellState -d 4 2>/dev/null) || return 0
++    case "$out" in
++        *'"AppleClamshellState" = Yes'*) return 1 ;;
++    esac
++    return 0
++}
++
++display_is_awake() {
++    pwr=$(/usr/sbin/ioreg -r -n IODisplayWrangler -d 4 2>/dev/null | /usr/bin/awk '/CurrentPowerState/{s=$0; sub(/.*CurrentPowerState[^0-9]*/,"",s); sub(/[^0-9].*/,"",s); if(s!=""){print s; exit}}')
++    [ -z "$pwr" ] && return 0
++    [ "$pwr" -ge 4 ] 2>/dev/null
++}
++
++power_is_ok() {
++    min_pct="$1"
++    batt=$(/usr/bin/pmset -g batt 2>/dev/null) || return 0
++    case "$batt" in
++        *"'AC Power'"*) return 0 ;;
++    esac
++    pct=$(printf '%s\n' "$batt" | /usr/bin/awk 'match($0, /[0-9]+%/){print substr($0, RSTART, RLENGTH-1); exit}')
++    [ -z "$pct" ] && return 1
++    [ "$pct" -ge "$min_pct" ] 2>/dev/null
++}
++
++user_is_idle() {
++    ns=$(/usr/sbin/ioreg -c IOHIDSystem -d 4 2>/dev/null | /usr/bin/awk '/"HIDIdleTime"[[:space:]]*=/{s=$0; sub(/.*"HIDIdleTime"[^0-9]*/,"",s); sub(/[^0-9].*/,"",s); if(s!=""){print s; exit}}')
++    [ -z "$ns" ] && return 1
++    sec=$(printf '%s\n' "$ns" | /usr/bin/awk '{if(length($0)<=9){print 0}else{print substr($0,1,length($0)-9)}}')
++    [ "$sec" -ge "$MIN_IDLE_SEC" ] 2>/dev/null
++}
++
++# Build+primelist generation check (fast-path exit when already complete).
++IDENTITY=$(/bin/cat "$BUILD_JSON" "$PRIMELIST" 2>/dev/null | /usr/bin/shasum -a 256 2>/dev/null | /usr/bin/awk '{print $1}')
++[ -n "$IDENTITY" ] || exit 0
++
++PREV_ID=$(/bin/cat "$BUILD_MARKER" 2>/dev/null || true)
++if [ "$IDENTITY" = "$PREV_ID" ] && [ -f "$COMPLETE_STAMP" ] && [ "$FORCE" -eq 0 ]; then
++    exit 0
++fi
++
++# Preconditions (skip cleanly without error when device is busy, dark, closed, or low battery).
++if [ "$FORCE" -eq 0 ]; then
++    uptime_is_ok || exit 0
++    lid_is_open || exit 0
++    display_is_awake || exit 0
++    power_is_ok "$MIN_BATT_START_PCT" || exit 0
++    user_is_idle || exit 0
++fi
++
++# Acquire per-user non-blocking lock (recover stale PID lock if owner died).
++if ! /bin/mkdir "$LOCK_DIR" 2>/dev/null; then
++    OLD_PID=$(/bin/cat "${LOCK_DIR}/pid" 2>/dev/null || true)
++    if [ -n "$OLD_PID" ] && /bin/kill -0 "$OLD_PID" 2>/dev/null; then
++        exit 0
++    fi
++    /bin/rm -rf "$LOCK_DIR" 2>/dev/null || true
++    /bin/mkdir "$LOCK_DIR" 2>/dev/null || exit 0
++fi
++
++CHILD_PID=""
++cleanup() {
++    if [ -n "$CHILD_PID" ] && /bin/kill -0 "$CHILD_PID" 2>/dev/null; then
++        /bin/kill -TERM "$CHILD_PID" 2>/dev/null || true
++        wait_i=0
++        while [ "$wait_i" -lt 5 ] && /bin/kill -0 "$CHILD_PID" 2>/dev/null; do
++            /bin/sleep 1
++            wait_i=$((wait_i + 1))
++        done
++        if /bin/kill -0 "$CHILD_PID" 2>/dev/null; then
++            /bin/kill -KILL "$CHILD_PID" 2>/dev/null || true
++        fi
++    fi
++    /bin/rm -rf "$LOCK_DIR" 2>/dev/null || true
++}
++trap cleanup EXIT INT TERM HUP
++printf '%s\n' "$$" > "${LOCK_DIR}/pid"
++
++if [ "$IDENTITY" != "$PREV_ID" ]; then
++    /bin/rm -f "${STATE_DIR}/done.txt" "${STATE_DIR}/bad.txt" "${STATE_DIR}/current.txt" "$COMPLETE_STAMP"
++    printf '%s\n' "$IDENTITY" > "$BUILD_MARKER"
++fi
++
++# Never fall back to upstream ShaderCacheWorker: its signed Mach-O hard-requires geteuid()==0
++# (exits 77 as console user) and unconditionally takes PreventUserIdleDisplaySleep+SystemSleep.
++if [ ! -x "$PRIMER_BIN" ]; then
++    log_msg "skip: unixnu-metal-primer not bundled; refusing unattended root/IOPMAssertion ShaderCacheWorker"
++    exit 0
++fi
++
++log_msg "start: slice=${MAX_SLICE_SEC}s id=${IDENTITY}"
++"$PRIMER_BIN" --primelist "$PRIMELIST" --state-dir "$STATE_DIR" --max-seconds "$MAX_SLICE_SEC" >> "$LOG_FILE" 2>&1 &
++CHILD_PID=$!
++
++ELAPSED=0
++while /bin/kill -0 "$CHILD_PID" 2>/dev/null; do
++    /bin/sleep "$POLL_SEC"
++    ELAPSED=$((ELAPSED + POLL_SEC))
++    if ! /bin/kill -0 "$CHILD_PID" 2>/dev/null; then
++        break
++    fi
++    if [ "$FORCE" -eq 0 ]; then
++        if ! lid_is_open; then
++            log_msg "abort: lid closed after ${ELAPSED}s"
++            break
++        fi
++        if ! display_is_awake; then
++            log_msg "abort: display sleep after ${ELAPSED}s"
++            break
++        fi
++        if ! power_is_ok "$MIN_BATT_CONT_PCT"; then
++            log_msg "abort: battery below ${MIN_BATT_CONT_PCT}% after ${ELAPSED}s"
++            break
++        fi
++    fi
++    if [ "$ELAPSED" -ge "$MAX_SLICE_SEC" ]; then
++        log_msg "abort: slice budget ${MAX_SLICE_SEC}s reached"
++        break
++    fi
++done
++
++if /bin/kill -0 "$CHILD_PID" 2>/dev/null; then
++    /bin/kill -TERM "$CHILD_PID" 2>/dev/null || true
++fi
++wait "$CHILD_PID" 2>/dev/null || true
++CHILD_PID=""
++exit 0
++"""
++
++
++def validate_prime_list(raw_text: str) -> bytes:
++    """Validate and normalize a pruned Metal primelist (LF-only, no AGX/iOSSupport/Cryptex twins/dupes)."""
++    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
++    if not lines:
++        raise RepoError("Pruned primelist is empty")
++    seen: set[str] = set()
++    line_set = set(lines)
++    for line in lines:
++        if not line.startswith("/") or not line.endswith(".metallib"):
++            raise RepoError(f"Invalid primelist entry: {line}")
++        if "/AGXMetal" in line:
++            raise RepoError(f"Pruned primelist must not contain Apple AGXMetal entry: {line}")
++        if "/System/iOSSupport/" in line:
++            raise RepoError(f"Pruned primelist must not contain iOSSupport entry: {line}")
++        if line.startswith("/System/Cryptexes/OS/"):
++            canonical = line[len("/System/Cryptexes/OS") :]
++            if canonical in line_set:
++                raise RepoError(f"Pruned primelist contains Cryptex firmlink twin: {line}")
++        if line in seen:
++            raise RepoError(f"Duplicate primelist entry: {line}")
++        seen.add(line)
++    return ("\n".join(lines) + "\n").encode("utf-8")
++
++
++def apply_shader_cache_rework(
++    existing: dict[str, tuple[int, bytes]],
++    *,
++    prime_list_bytes: bytes | None = None,
++    primer_binary: bytes | None = None,
++) -> dict[str, tuple[int, bytes]]:
++    """Apply C-7 ShaderCacheWorker LaunchAgent rework + optional pruned primelist & user primer."""
++    if SHADER_CACHE_WORKER_PATH not in existing:
++        raise RepoError(f"Base gpuaddon is missing {SHADER_CACHE_WORKER_PATH}")
++    out = dict(existing)
++    # Remove broken root LaunchDaemons (legacy install job + any root worker daemon).
++    out.pop(SHADER_CACHE_INSTALL_PLIST, None)
++    out.pop(SHADER_CACHE_LEGACY_DAEMON_PLIST, None)
++    # Install console-user Aqua LaunchAgent + bounded non-root supervisor.
++    out[SHADER_CACHE_AGENT_PLIST] = (0o644, SHADER_CACHE_AGENT_PLIST_DATA)
++    out[SHADER_CACHE_HELPER_PATH] = (0o755, SHADER_CACHE_HELPER_DATA)
++    if primer_binary is not None:
++        out[SHADER_CACHE_PRIMER_PATH] = (0o755, primer_binary)
++    if prime_list_bytes is not None:
++        out[SHADER_CACHE_PRIMELIST_PATH] = (0o644, prime_list_bytes)
++    return out
++
++
++def repack_gpu_addon_shader_cache(
++    *,
++    base_gpuaddon: Path,
++    out_gpuaddon: Path,
++    prime_list: Path | None = None,
++) -> dict[str, object]:
++    """Repack an existing NGPUADD2 addon with C-7 LaunchAgent rework + optional pruned primelist (no trustcache change)."""
++    existing = {p: (m, r) for p, m, r in unpack_ngpuadd2(base_gpuaddon.read_bytes())}
++    prime_bytes = validate_prime_list(prime_list.read_text(encoding="utf-8")) if prime_list else None
++    updated = apply_shader_cache_rework(existing, prime_list_bytes=prime_bytes, primer_binary=None)
++    blob = pack_ngpuadd2([(k, m, r) for k, (m, r) in updated.items()])
++    out_gpuaddon.parent.mkdir(parents=True, exist_ok=True)
++    out_gpuaddon.write_bytes(blob)
++    return {
++        "out_gpuaddon": str(out_gpuaddon),
++        "entries": len(updated),
++        "bytes": len(blob),
++        "sha256": hashlib.sha256(blob).hexdigest(),
++        "primelist_updated": prime_bytes is not None,
++    }
+ 
+ 
+ def pack_ngpuadd2(entries: list[tuple[str, int, bytes]]) -> bytes:
+@@ -101,6 +412,7 @@
+     macos_sdk: Path,
+     base_gpuaddon: Path | None = None,
+     base_trustcache: Path | None = None,
++    prime_list: Path | None = None,
+     dry_run: bool = False,
+ ) -> dict[str, Path | str]:
+     workdir = Path(workdir)
+@@ -213,13 +525,43 @@
+     signed_audio, audio_cdhash = sign_macho_4k(audio_bin.read_bytes(), "org.unixnu.sheng.audio")
+     audio_bin.write_bytes(signed_audio)
+ 
++    # Unprivileged console-user Metal shader primer (C-7: zero IOPMAssertion, refuses uid/euid==0)
++    if not SHADER_CACHE_PRIMER_SRC.is_file():
++        raise RepoError(f"Missing console-user Metal primer source: {SHADER_CACHE_PRIMER_SRC}")
++    primer_bin = out_dir / "unixnu-metal-primer"
++    subprocess.run([
++        str(darwin_cxx), "-O2", "-g0", "-Wall", "-Wextra", "-Werror", "-std=c++17", "-fobjc-arc",
++        "-x", "objective-c++", str(SHADER_CACHE_PRIMER_SRC),
++        "-framework", "Foundation", "-framework", "Metal",
++        "-o", str(primer_bin),
++    ], check=True)
++    subprocess.run([str(llvm_bin / "llvm-strip"), "-x", str(primer_bin)], check=True)
++    signed_primer, primer_cdhash = sign_macho_4k(primer_bin.read_bytes(), "org.unixnu.sheng.metal-primer")
++    primer_bin.write_bytes(signed_primer)
++
+     # Optionally update existing gpuaddon + trustcache preserving untouched entries
+     if base_gpuaddon and base_trustcache:
+         existing = {p: (m, r) for p, m, r in unpack_ngpuadd2(base_gpuaddon.read_bytes())}
++        prime_bytes = validate_prime_list(prime_list.read_text(encoding="utf-8")) if prime_list else None
++        existing = apply_shader_cache_rework(
++            existing,
++            prime_list_bytes=prime_bytes,
++            primer_binary=signed_primer,
++        )
++        metal_key = (
++            "GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
++            if "GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal" in existing
++            else "Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
++        )
++        vulkan_key = (
++            "GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib"
++            if "GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib" in existing
++            else "Library/GPUBundles/libvulkan_freedreno.dylib"
++        )
+         replacements = {
+-            "Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal": (0o100755, signed_metal),
+-            "Library/GPUBundles/libvulkan_freedreno.dylib": (0o100755, signed_turnip),
+-            "Library/Audio/Plug-Ins/HAL/ShengAudio.driver/Contents/MacOS/ShengAudio": (0o100755, signed_audio),
++            metal_key: (0o755, signed_metal),
++            vulkan_key: (0o755, signed_turnip),
++            "Library/Audio/Plug-Ins/HAL/ShengAudio.driver/Contents/MacOS/ShengAudio": (0o755, signed_audio),
+         }
+         updated_entries = []
+         for path_k, (mode_k, data_k) in existing.items():
+@@ -234,27 +576,44 @@
+         tc_out = out_dir / "kernel.macho.trustcache"
+         subprocess.run([
+             sys.executable, str(unixnu_core / "scripts/trust-append-module.py"),
+-            str(base_trustcache), str(tc_out), metal_cdhash, vulkan_cdhash, audio_cdhash,
++            str(base_trustcache), str(tc_out), metal_cdhash, vulkan_cdhash, audio_cdhash, primer_cdhash,
+         ], check=True)
+ 
+     return {
+         "vulkan_cdhash": vulkan_cdhash,
+         "metal_cdhash": metal_cdhash,
+         "audio_cdhash": audio_cdhash,
++        "primer_cdhash": primer_cdhash,
+         "out_dir": out_dir,
+     }
+ 
+ 
+ def main(argv: list[str] | None = None) -> int:
+     ap = argparse.ArgumentParser(description=__doc__)
+-    ap.add_argument("--unixnu", type=Path, required=True)
+-    ap.add_argument("--device", type=Path, required=True)
+-    ap.add_argument("--workdir", type=Path, required=True)
+-    ap.add_argument("--macos-sdk", type=Path, required=True)
++    ap.add_argument("--unixnu", type=Path, default=None)
++    ap.add_argument("--device", type=Path, default=None)
++    ap.add_argument("--workdir", type=Path, default=None)
++    ap.add_argument("--macos-sdk", type=Path, default=None)
+     ap.add_argument("--base-gpuaddon", type=Path, default=None)
+     ap.add_argument("--base-trustcache", type=Path, default=None)
++    ap.add_argument("--prime-list", type=Path, default=None)
++    ap.add_argument("--repack-addon-only", action="store_true")
++    ap.add_argument("--out-gpuaddon", type=Path, default=None)
+     ap.add_argument("--dry-run", action="store_true")
+     args = ap.parse_args(argv)
++    if args.repack_addon_only:
++        if not args.base_gpuaddon or not args.out_gpuaddon:
++            ap.error("--repack-addon-only requires --base-gpuaddon and --out-gpuaddon")
++        res = repack_gpu_addon_shader_cache(
++            base_gpuaddon=args.base_gpuaddon,
++            out_gpuaddon=args.out_gpuaddon,
++            prime_list=args.prime_list,
++        )
++        print(res)
++        return 0
++    for req in ("unixnu", "device", "workdir", "macos_sdk"):
++        if getattr(args, req) is None:
++            ap.error(f"--{req.replace('_', '-')} is required unless --repack-addon-only is set")
+     res = build_gpu_and_audio(
+         unixnu_core=args.unixnu,
+         device_dir=args.device,
+@@ -262,6 +621,7 @@
+         macos_sdk=args.macos_sdk,
+         base_gpuaddon=args.base_gpuaddon,
+         base_trustcache=args.base_trustcache,
++        prime_list=args.prime_list,
+         dry_run=args.dry_run,
+     )
+     print(res)
+diff --git a/tooling/linux/unixnu_metal_primer.mm b/tooling/linux/unixnu_metal_primer.mm
+new file mode 100644
+--- /dev/null
++++ b/tooling/linux/unixnu_metal_primer.mm
+@@ -0,0 +1,278 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Unprivileged console-user Metal shader cache primer for Sheng macOS 27.3 (Adreno 740).
++//
++// C-7 design invariants:
++//   1. Refuses root (uid == 0 || euid == 0) -> exits 77 (EX_NOPERM); never creates root-owned caches.
++//   2. Calls ZERO IOPMAssertion APIs -> can NEVER block display sleep or idle system sleep.
++//   3. Enforces a hard monotonic wall-clock time slice (--max-seconds, default 90s) plus
++//      immediate SIGTERM/SIGINT cancellation so the Aqua LaunchAgent supervisor can stop it
++//      within one kernel compile on lid close, display sleep, or low battery.
++//   4. Writes compiled shader artifacts strictly through NativeAdrenoMetal's console-user
++//      NATIVE_METAL_SHARED_CACHE_DIR / ${HOME}/Library/Caches/org.unixnu.metal and keeps
++//      crash-safe checkpoints (done.txt, bad.txt, current.txt, complete.stamp) in --state-dir.
++
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++
++#include <errno.h>
++#include <signal.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/resource.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <fstream>
++#include <set>
++#include <string>
++#include <vector>
++
++namespace {
++
++volatile sig_atomic_t gStopRequested = 0;
++
++void handleStopSignal(int) {
++    gStopRequested = 1;
++}
++
++uint64_t monotonicNowNs() {
++    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++}
++
++std::set<std::string> loadLineSet(const std::string &path) {
++    std::set<std::string> out;
++    std::ifstream in(path);
++    std::string line;
++    while (std::getline(in, line)) {
++        if (!line.empty() && line.back() == '\r') {
++            line.pop_back();
++        }
++        if (!line.empty()) {
++            out.insert(line);
++        }
++    }
++    return out;
++}
++
++bool appendLine(const std::string &path, const std::string &line) {
++    std::ofstream out(path, std::ios::app);
++    if (!out) {
++        return false;
++    }
++    out << line << "\n";
++    out.flush();
++    return static_cast<bool>(out);
++}
++
++bool writeTextFile(const std::string &path, const std::string &text) {
++    std::ofstream out(path, std::ios::trunc);
++    if (!out) {
++        return false;
++    }
++    out << text;
++    out.flush();
++    return static_cast<bool>(out);
++}
++
++void recoverCrashedCurrent(const std::string &currentPath, const std::string &badPath, std::set<std::string> &badSet) {
++    std::ifstream in(currentPath);
++    std::string stale;
++    if (std::getline(in, stale)) {
++        if (!stale.empty() && stale.back() == '\r') {
++            stale.pop_back();
++        }
++        if (!stale.empty() && badSet.insert(stale).second) {
++            appendLine(badPath, stale);
++        }
++    }
++    unlink(currentPath.c_str());
++}
++
++}  // namespace
++
++int main(int argc, char **argv) {
++    // Hard C-7 invariant: NEVER run as root, NEVER create root-owned cache entries.
++    if (getuid() == 0 || geteuid() == 0) {
++        fprintf(stderr, "unixnu-metal-primer: refusing to run as root (C-7 console-user only)\n");
++        return 77;  // EX_NOPERM
++    }
++
++    std::string primeListPath = "/Library/GPUBundles/NativeAdrenoMetal.primelist";
++    std::string stateDir;
++    uint64_t maxSeconds = 90;
++
++    for (int i = 1; i < argc; ++i) {
++        if (strcmp(argv[i], "--primelist") == 0 && i + 1 < argc) {
++            primeListPath = argv[++i];
++        } else if (strcmp(argv[i], "--state-dir") == 0 && i + 1 < argc) {
++            stateDir = argv[++i];
++        } else if (strcmp(argv[i], "--max-seconds") == 0 && i + 1 < argc) {
++            long v = strtol(argv[++i], nullptr, 10);
++            if (v < 10) {
++                v = 10;
++            } else if (v > 600) {
++                v = 600;
++            }
++            maxSeconds = static_cast<uint64_t>(v);
++        } else {
++            fprintf(stderr, "usage: %s --primelist <path> --state-dir <dir> [--max-seconds <10..600>]\n", argv[0]);
++            return 64;  // EX_USAGE
++        }
++    }
++
++    if (stateDir.empty()) {
++        fprintf(stderr, "unixnu-metal-primer: --state-dir is required\n");
++        return 64;
++    }
++
++    umask(022);
++    setpriority(PRIO_PROCESS, 0, 15);
++    setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_THROTTLE);
++
++    struct sigaction sa;
++    memset(&sa, 0, sizeof(sa));
++    sa.sa_handler = handleStopSignal;
++    sigemptyset(&sa.sa_mask);
++    sigaction(SIGTERM, &sa, nullptr);
++    sigaction(SIGINT, &sa, nullptr);
++    sigaction(SIGHUP, &sa, nullptr);
++
++    @autoreleasepool {
++        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
++        if (device == nil) {
++            fprintf(stderr, "unixnu-metal-primer: Metal device unavailable\n");
++            return 71;  // EX_OSERR
++        }
++
++        const std::string donePath = stateDir + "/done.txt";
++        const std::string badPath = stateDir + "/bad.txt";
++        const std::string currentPath = stateDir + "/current.txt";
++        const std::string completePath = stateDir + "/complete.stamp";
++
++        std::set<std::string> doneSet = loadLineSet(donePath);
++        std::set<std::string> badSet = loadLineSet(badPath);
++        recoverCrashedCurrent(currentPath, badPath, badSet);
++
++        std::vector<std::string> entries;
++        {
++            std::ifstream in(primeListPath);
++            if (!in) {
++                fprintf(stderr, "unixnu-metal-primer: cannot open primelist %s (errno=%d)\n",
++                        primeListPath.c_str(), errno);
++                return 66;  // EX_NOINPUT
++            }
++            std::string line;
++            while (std::getline(in, line)) {
++                if (!line.empty() && line.back() == '\r') {
++                    line.pop_back();
++                }
++                if (!line.empty() && line[0] == '/') {
++                    entries.push_back(line);
++                }
++            }
++        }
++
++        const uint64_t startNs = monotonicNowNs();
++        const uint64_t deadlineNs = startNs + maxSeconds * 1000000000ULL;
++
++        uint32_t libsDone = 0;
++        uint32_t libsSkipped = 0;
++        uint32_t libsMissing = 0;
++        uint32_t libsFailed = 0;
++        uint32_t fnCompiled = 0;
++        uint32_t fnFailed = 0;
++        bool sliceInterrupted = false;
++
++        for (const std::string &libPath : entries) {
++            if (gStopRequested || monotonicNowNs() >= deadlineNs) {
++                sliceInterrupted = true;
++                break;
++            }
++            if (doneSet.count(libPath) || badSet.count(libPath)) {
++                ++libsSkipped;
++                continue;
++            }
++
++            struct stat st;
++            if (stat(libPath.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
++                ++libsMissing;
++                continue;
++            }
++
++            writeTextFile(currentPath, libPath + "\n");
++
++            @autoreleasepool {
++                NSString *nsPath = [NSString stringWithUTF8String:libPath.c_str()];
++                NSURL *url = [NSURL fileURLWithPath:nsPath];
++                NSError *libErr = nil;
++                id<MTLLibrary> library = [device newLibraryWithURL:url error:&libErr];
++                if (library == nil) {
++                    ++libsFailed;
++                    if (badSet.insert(libPath).second) {
++                        appendLine(badPath, libPath);
++                    }
++                    unlink(currentPath.c_str());
++                    continue;
++                }
++
++                NSArray<NSString *> *names = [library functionNames];
++                bool completedAllFunctions = true;
++                for (NSString *fnName in names) {
++                    if (gStopRequested || monotonicNowNs() >= deadlineNs) {
++                        sliceInterrupted = true;
++                        completedAllFunctions = false;
++                        break;
++                    }
++                    @autoreleasepool {
++                        id<MTLFunction> fn = [library newFunctionWithName:fnName];
++                        if (fn == nil) {
++                            continue;
++                        }
++                        if ([fn functionType] == MTLFunctionTypeKernel) {
++                            NSError *pipeErr = nil;
++                            id<MTLComputePipelineState> pso =
++                                [device newComputePipelineStateWithFunction:fn error:&pipeErr];
++                            if (pso != nil) {
++                                ++fnCompiled;
++                            } else {
++                                ++fnFailed;
++                            }
++                        }
++                    }
++                }
++
++                unlink(currentPath.c_str());
++                if (completedAllFunctions) {
++                    if (doneSet.insert(libPath).second) {
++                        appendLine(donePath, libPath);
++                    }
++                    ++libsDone;
++                } else {
++                    break;
++                }
++            }
++        }
++
++        const uint64_t elapsedMs = (monotonicNowNs() - startNs) / 1000000ULL;
++        fprintf(stdout,
++                "unixnu-metal-primer: slice=%s ms=%llu total=%zu done=%u skipped=%u missing=%u failed=%u fn_ok=%u fn_err=%u\n",
++                sliceInterrupted ? "paused" : "complete",
++                static_cast<unsigned long long>(elapsedMs),
++                entries.size(),
++                libsDone,
++                libsSkipped,
++                libsMissing,
++                libsFailed,
++                fnCompiled,
++                fnFailed);
++
++        if (!sliceInterrupted) {
++            writeTextFile(completePath, "complete\n");
++            return 0;
++        }
++        return 2;  // Paused cleanly within slice budget; resume on next LaunchAgent interval.
++    }
++}

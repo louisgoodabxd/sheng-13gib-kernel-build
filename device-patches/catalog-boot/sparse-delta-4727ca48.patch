@@ -1,0 +1,104 @@
+diff --git a/scripts/check-sparse-delta.py b/scripts/check-sparse-delta.py
+new file mode 100644
+index 0000000..c15ef03
+--- /dev/null
++++ b/scripts/check-sparse-delta.py
+@@ -0,0 +1,85 @@
++#!/usr/bin/env python3
++"""Check sparse delta contents and preservation of aliased input files."""
++from pathlib import Path
++import struct
++import subprocess
++import sys
++import tempfile
++import unittest
++
++
++SCRIPT = Path(__file__).with_name('make-sparse-delta.py')
++BLOCK = 4096
++
++
++class SparseDeltaTests(unittest.TestCase):
++    def setUp(self):
++        self.directory = tempfile.TemporaryDirectory()
++        self.addCleanup(self.directory.cleanup)
++        self.root = Path(self.directory.name)
++        self.image = self.root / 'input.img'
++        self.original = bytes(range(256)) * 48
++        self.image.write_bytes(self.original)
++
++    def run_delta(self, output, *ranges):
++        return subprocess.run(
++            [sys.executable, str(SCRIPT), str(self.image), str(output), *ranges],
++            capture_output=True, text=True, timeout=30)
++
++    def assert_alias_rejected(self, output):
++        result = self.run_delta(output, '4096:8192')
++        self.assertEqual(self.image.read_bytes(), self.original)
++        self.assertNotEqual(result.returncode, 0)
++        self.assertIn('input and output refer to the same file', result.stderr)
++        self.assertEqual(result.stdout, '')
++
++    def test_same_path(self):
++        self.assert_alias_rejected(self.image)
++
++    def test_relative_path(self):
++        result = subprocess.run(
++            [sys.executable, str(SCRIPT), str(self.image), 'input.img', '0:4096'],
++            cwd=self.root, capture_output=True, text=True, timeout=30)
++        self.assertEqual(self.image.read_bytes(), self.original)
++        self.assertNotEqual(result.returncode, 0)
++        self.assertIn('input and output refer to the same file', result.stderr)
++
++    def test_parent_path(self):
++        (self.root / 'child').mkdir()
++        self.assert_alias_rejected(self.root / 'child' / '..' / 'input.img')
++
++    def test_hard_link(self):
++        alias = self.root / 'hard-link.img'
++        alias.hardlink_to(self.image)
++        self.assert_alias_rejected(alias)
++        self.assertEqual(alias.read_bytes(), self.original)
++
++    def test_symbolic_link(self):
++        alias = self.root / 'symbolic-link.img'
++        try:
++            alias.symlink_to(self.image)
++        except OSError as error:
++            self.skipTest(f'symbolic links unavailable: {error}')
++        self.assert_alias_rejected(alias)
++        self.assertTrue(alias.is_symlink())
++
++    def test_distinct_output(self):
++        for existing in (False, True):
++            with self.subTest(existing_output=existing):
++                output = self.root / f'output-{existing}.img'
++                if existing:
++                    output.write_bytes(b'previous output' * BLOCK)
++                result = self.run_delta(output, '4096:8192')
++                self.assertEqual(result.returncode, 0, result.stderr)
++                self.assertEqual(self.image.read_bytes(), self.original)
++                expected = (
++                    struct.pack('<IHHHHIIII', 0xED26FF3A, 1, 0, 28, 12, BLOCK, 3, 3, 0)
++                    + struct.pack('<HHII', 0xCAC3, 0, 1, 12)
++                    + struct.pack('<HHII', 0xCAC1, 0, 1, 12 + BLOCK)
++                    + self.original[BLOCK:2 * BLOCK]
++                    + struct.pack('<HHII', 0xCAC3, 0, 1, 12))
++                self.assertEqual(output.read_bytes(), expected)
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff --git a/scripts/make-sparse-delta.py b/scripts/make-sparse-delta.py
+index ffc57be..fbb51a5 100644
+--- a/scripts/make-sparse-delta.py
++++ b/scripts/make-sparse-delta.py
+@@ -17,6 +17,8 @@ MAX_RAW_BLOCKS = 16384  # 64 MiB per RAW chunk
+ 
+ def main():
+     image, output = Path(sys.argv[1]), Path(sys.argv[2])
++    if output.exists() and image.samefile(output):
++        raise SystemExit('input and output refer to the same file')
+     size = image.stat().st_size
+     if size % BLOCK:
+         raise SystemExit('image size is not a multiple of 4096')

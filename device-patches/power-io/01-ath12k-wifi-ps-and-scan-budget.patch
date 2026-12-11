@@ -1,0 +1,303 @@
+diff --git a/include/nw_abi.h b/include/nw_abi.h
+index aa44948..527af44 100644
+--- a/include/nw_abi.h
++++ b/include/nw_abi.h
+@@ -77,6 +77,9 @@ int nw_wifi_bss_get(int i, struct nw_bss_info *out);                     /* 0 on
+ int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen);   /* pass NULL: open network */
+ void nw_wifi_disconnect(void);
+ void nw_wifi_power(int enabled);                  /* queue radio on/off on the wireless worker */
++int nw_wifi_set_power_save(int enabled);          /* queue association-level 802.11 PS; cleared on disconnect, enable requires NW_STA_UP */
++int nw_wifi_get_power_save(void);                 /* 0 off, 1 applied, -EOPNOTSUPP when unsupported */
++void nw_wifi_set_scan_budget(unsigned full_ms);   /* 0 restores legacy 12 s timeout; nonzero enables adaptive scan budget */
+ int nw_wifi_tx(const uint8_t *eth, size_t len);                          /* 0 queued */
+ /* A successful queue takes ownership; release runs once on the wireless worker.
+  * A rejected queue leaves ownership with the caller. No payload copy here. */
+diff --git a/src/nw_cfg80211_control.c b/src/nw_cfg80211_control.c
+index 29c44db..71aed49 100644
+--- a/src/nw_cfg80211_control.c
++++ b/src/nw_cfg80211_control.c
+@@ -416,6 +416,23 @@ int nw_cfg80211_set_power(int enabled) {
+   if (enabled) radio_enabled = result == 0;
+   rtnl_unlock(); return result;
+ }
++int nw_cfg80211_set_power_save(int enabled) {
++  if (!primary || !primary->ieee80211_ptr) return -ENODEV;
++  if (!radio_enabled) return -ENETDOWN;
++  struct wireless_dev *wdev = primary->ieee80211_ptr;
++  struct cfg80211_registered_device *rdev = wiphy_to_rdev(wdev->wiphy);
++  if (!rdev->ops->set_power_mgmt) return -EOPNOTSUPP;
++  rtnl_lock();
++  int result = -ENETDOWN;
++  if (radio_enabled && netif_running(primary)) {
++    wiphy_lock(wdev->wiphy);
++    result = rdev->ops->set_power_mgmt(wdev->wiphy, primary, !!enabled, -1);
++    if (!result) wdev->ps = !!enabled;
++    wiphy_unlock(wdev->wiphy);
++  }
++  rtnl_unlock();
++  return result;
++}
+ static void ready(struct work_struct *work) {
+   (void)work;
+   if (primary && observer.ready) observer.ready(primary);
+diff --git a/src/nw_cfg80211_control.h b/src/nw_cfg80211_control.h
+index b2a2695..131c0e1 100644
+--- a/src/nw_cfg80211_control.h
++++ b/src/nw_cfg80211_control.h
+@@ -12,6 +12,7 @@ struct net_device *nw_cfg80211_primary(void);
+ /* Starting an attempt closes the old interface before changing its generation. */
+ int nw_cfg80211_begin_attempt(void);
+ int nw_cfg80211_set_power(int enabled);
++int nw_cfg80211_set_power_save(int enabled);
+ int nw_cfg80211_event_begin(struct nw_control_builder *builder, void *bytes, size_t size, unsigned operation, int status);
+ int nw_cfg80211_event_send(struct nw_control_builder *builder);
+ #endif
+diff --git a/src/nw_mainline.c b/src/nw_mainline.c
+index 7fbeed2..fab03dd 100644
+--- a/src/nw_mainline.c
++++ b/src/nw_mainline.c
+@@ -39,9 +39,41 @@ static u64 heard_at(unsigned long stamp) {
+ struct ui_request { unsigned operation, frequency; u8 ssid[32], ssid_length, bssid[6], has_bssid; char password[64]; u8 password_length, enabled;
+                    u32 scan_frequencies[NW_WIFI_SCAN_FREQUENCIES_MAX]; u8 scan_frequency_count; };
+ static struct ui_request ui;
++#define PS_RETRY_MAX 3u
++#define PS_BACKOFF_BASE_MS 1000ULL
++#define SCAN_BUDGET_LEGACY_MS 12000u
++#define SCAN_BUDGET_MIN_MS 4000u
++#define SCAN_BUDGET_MAX_MS 30000u
+ static struct { bool pending, enabled; unsigned revision; } radio;
++static struct { bool pending, enabled, applied, unsupported; unsigned revision, failures; u64 retry_after; } power_save;
++static unsigned scan_budget_full_ms;
+ static u64 scan_deadline;
+ static bool scan_waiting;
++static unsigned nw_scan_deadline_ms(size_t count, unsigned full_ms) {
++  if (!full_ms) return SCAN_BUDGET_LEGACY_MS;
++  if (!count) return full_ms;
++  unsigned adaptive = (unsigned)(count * 250u + 1500u);
++  if (adaptive < SCAN_BUDGET_MIN_MS) adaptive = SCAN_BUDGET_MIN_MS;
++  return adaptive < full_ms ? adaptive : full_ms;
++}
++static bool ps_should_apply(bool link_up, u64 now) {
++  if (!link_up || power_save.unsupported) return false;
++  if (!power_save.pending && power_save.enabled == power_save.applied) return false;
++  if (power_save.failures >= PS_RETRY_MAX) return false;
++  if (power_save.failures && now < power_save.retry_after) return false;
++  return true;
++}
++static void ps_note_failure(int error, u64 now) {
++  if (error == -EOPNOTSUPP) {
++    power_save.unsupported = true;
++    power_save.failures = PS_RETRY_MAX;
++    power_save.retry_after = 0;
++    return;
++  }
++  if (power_save.failures < PS_RETRY_MAX) power_save.failures++;
++  if (power_save.failures < PS_RETRY_MAX)
++    power_save.retry_after = now + (PS_BACKOFF_BASE_MS << (power_save.failures - 1u));
++}
+ static u64 join_deadline;
+ static bool join_waiting;
+ struct tx_packet { struct tx_packet *next; unsigned length, epoch; void *context; nw_packet_reader reader; void (*release)(void *); u8 bytes[]; };
+@@ -124,6 +156,8 @@ static void clear_connection(unsigned state) {
+   status.tx_rate_100kbps = 0;
+   status.state = state; memset(status.bssid, 0, sizeof(status.bssid));
+   status.ssid_len = 0; memset(status.ssid, 0, sizeof(status.ssid)); status.freq_mhz = 0; status.signal_dbm = 0;
++  power_save.enabled = false; power_save.pending = false; power_save.applied = false;
++  power_save.failures = 0; power_save.retry_after = 0; power_save.revision++;
+ }
+ static void event(unsigned operation, int result, const struct nw_control_view *view) {
+   if (stopping) return;
+@@ -210,7 +244,9 @@ static void event(unsigned operation, int result, const struct nw_control_view *
+ int nw_mainline_init(void) {
+   spin_lock_init(&boundary_lock); memset(&status, 0, sizeof(status)); stopping = false;
+   memzero_explicit(&ui, sizeof(ui)); bss_count = rx_drops = 0; scan_ack_pending = false;
+-  memset(&radio, 0, sizeof(radio)); radio.enabled = true; scan_waiting = false; scan_deadline = 0;
++  memset(&radio, 0, sizeof(radio)); radio.enabled = true;
++  memset(&power_save, 0, sizeof(power_save)); scan_budget_full_ms = 0;
++  scan_waiting = false; scan_deadline = 0;
+   join_waiting = false; join_deadline = 0; wake_count = 0; lead_before = clock_lead(lx_now_ms());
+   INIT_WORK(&transmit_work, transmit_run);
+   /* Keep the UI snapshot outside the kernel collection's fixed data gap. */
+@@ -230,7 +266,7 @@ int nw_wifi_scan_frequencies(const u8 *ssid, size_t length, const u32 *mhz, size
+     memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_SCAN_REQUEST;
+     ui.ssid_length = length; if (length) memcpy(ui.ssid, ssid, length);
+     ui.scan_frequency_count = count; for (size_t i = 0; i < count; i++) ui.scan_frequencies[i] = mhz[i];
+-    scan_waiting = true; scan_deadline = lx_now_ms() + 12000;
++    scan_waiting = true; scan_deadline = lx_now_ms() + nw_scan_deadline_ms(count, scan_budget_full_ms);
+   } else scan_ack_pending = true;
+   lx_shared_spin_unlock(&boundary_lock); return 0;
+ }
+@@ -266,10 +302,39 @@ void nw_wifi_disconnect(void) {
+ void nw_wifi_power(int enabled) {
+   lx_shared_spin_lock(&boundary_lock); memzero_explicit(&ui, sizeof(ui));
+   radio.pending = true; radio.enabled = !!enabled; radio.revision++;
++  power_save.pending = false;
+   join_waiting = false;
+   if (scan_waiting) { scan_waiting = false; scan_ack_pending = true; }
+   clear_connection(enabled ? NW_STA_IDLE : NW_STA_OFF); epoch++; lx_shared_spin_unlock(&boundary_lock);
+ }
++int nw_wifi_set_power_save(int enabled) {
++  lx_shared_spin_lock(&boundary_lock);
++  if (stopping) { lx_shared_spin_unlock(&boundary_lock); return -ENETDOWN; }
++  if (!enabled) {
++    power_save.enabled = false;
++    power_save.pending = !power_save.unsupported && radio.enabled && status.state == NW_STA_UP && power_save.applied;
++    power_save.failures = 0; power_save.retry_after = 0; power_save.revision++;
++    lx_shared_spin_unlock(&boundary_lock); return 0;
++  }
++  if (!radio.enabled || status.state != NW_STA_UP) { lx_shared_spin_unlock(&boundary_lock); return -ENETDOWN; }
++  if (power_save.unsupported) { lx_shared_spin_unlock(&boundary_lock); return -EOPNOTSUPP; }
++  power_save.enabled = true; power_save.pending = true;
++  power_save.failures = 0; power_save.retry_after = 0; power_save.revision++;
++  lx_shared_spin_unlock(&boundary_lock); return 0;
++}
++int nw_wifi_get_power_save(void) {
++  lx_shared_spin_lock(&boundary_lock);
++  int value = power_save.unsupported ? -EOPNOTSUPP : (power_save.applied ? 1 : 0);
++  lx_shared_spin_unlock(&boundary_lock); return value;
++}
++void nw_wifi_set_scan_budget(unsigned full_ms) {
++  lx_shared_spin_lock(&boundary_lock);
++  if (!full_ms) scan_budget_full_ms = 0;
++  else if (full_ms < SCAN_BUDGET_MIN_MS) scan_budget_full_ms = SCAN_BUDGET_MIN_MS;
++  else if (full_ms > SCAN_BUDGET_MAX_MS) scan_budget_full_ms = SCAN_BUDGET_MAX_MS;
++  else scan_budget_full_ms = full_ms;
++  lx_shared_spin_unlock(&boundary_lock);
++}
+ int nw_wifi_bss_count(void) { lx_shared_spin_lock(&boundary_lock); unsigned count = bss_count; lx_shared_spin_unlock(&boundary_lock); return count; }
+ int nw_wifi_bss_get(int index, struct nw_bss_info *out) {
+   if (!out) return -EINVAL; lx_shared_spin_lock(&boundary_lock);
+@@ -379,6 +444,42 @@ void nw_mainline_run(void) {
+       lx_shared_spin_unlock(&boundary_lock); lx_log(4, "wifi: radio request failed: %d", result);
+     }
+   }
++  bool ps_run = false, ps_enabled = false; unsigned ps_revision = 0;
++  u64 now_ms = lx_now_ms();
++  lx_shared_spin_lock(&boundary_lock);
++  bool link_up = status.state == NW_STA_UP && !radio.pending && radio.enabled;
++  if (ps_should_apply(link_up, now_ms)) {
++    ps_run = true; ps_enabled = power_save.enabled; ps_revision = power_save.revision;
++  } else if (!link_up && power_save.applied) {
++    power_save.applied = false;
++  }
++  lx_shared_spin_unlock(&boundary_lock);
++  if (ps_run) {
++    int result = nw_cfg80211_set_power_save(ps_enabled);
++    if (!result) {
++      lx_shared_spin_lock(&boundary_lock);
++      if (status.state == NW_STA_UP) {
++        power_save.applied = ps_enabled;
++        if (power_save.revision == ps_revision) {
++          power_save.pending = false;
++          power_save.failures = 0; power_save.retry_after = 0;
++        }
++      }
++      lx_shared_spin_unlock(&boundary_lock);
++      lx_log(6, "wifi: powersave %s applied", ps_enabled ? "on" : "off");
++    } else {
++      nw_wifi_stats.last_err = result;
++      unsigned attempt = 0;
++      lx_shared_spin_lock(&boundary_lock);
++      if (power_save.revision == ps_revision) {
++        power_save.pending = false;
++        ps_note_failure(result, lx_now_ms());
++        attempt = power_save.failures;
++      }
++      lx_shared_spin_unlock(&boundary_lock);
++      lx_log(4, "wifi: powersave %s failed: %d (attempt %u/%u)", ps_enabled ? "on" : "off", result, attempt, PS_RETRY_MAX);
++    }
++  }
+   struct ui_request pending;
+   lx_shared_spin_lock(&boundary_lock);
+   if (scan_waiting && lx_now_ms() >= scan_deadline) {
+@@ -434,7 +535,7 @@ void nw_mainline_poll(void) {
+   if (nw_mainline_pending() && !stopping) queue_work(system_bh_wq, &transmit_work);
+ }
+ void nw_mainline_shutdown(void) {
+-  lx_shared_spin_lock(&boundary_lock); stopping = true; join_waiting = false; memzero_explicit(&ui, sizeof(ui)); clear_connection(NW_STA_OFF); epoch++;
++  lx_shared_spin_lock(&boundary_lock); stopping = true; join_waiting = false; power_save.pending = false; memzero_explicit(&ui, sizeof(ui)); clear_connection(NW_STA_OFF); epoch++;
+   lx_shared_spin_unlock(&boundary_lock);
+   cancel_work_sync(&transmit_work);
+   while (nw_mainline_pending()) transmit();
+diff --git a/tests/cfg80211_control_test.c b/tests/cfg80211_control_test.c
+index 82749a5..868c844 100644
+--- a/tests/cfg80211_control_test.c
++++ b/tests/cfg80211_control_test.c
+@@ -7,7 +7,8 @@
+ #include "../src/nw_cfg80211_control.c"
+ 
+ static u64 ticks;
+-static unsigned allocations, frees, opens, stops, auths, assocs, keys, ports, eapols, observed;
++static unsigned allocations, frees, opens, stops, auths, assocs, keys, ports, eapols, observed, ps_calls;
++static bool last_ps; static int ps_error;
+ static unsigned reply_sequence;
+ static u8 last_reply[8192], last_event[8192]; static size_t reply_length, event_length;
+ static u8 ap[ETH_ALEN] = {2,6,7,8,9,10}, mac[ETH_ALEN] = {2,1,2,3,4,5};
+@@ -116,8 +117,13 @@ static int tx_port(struct wiphy *wiphy, struct net_device *dev, const void *fram
+   (void)wiphy; (void)dev; locked(); assert(length == 4 && frame && ether_addr_equal(destination, ap));
+   assert(protocol == cpu_to_be16(ETH_P_PAE) && no_encrypt && link == -1); *cookie = 0x123456789abULL; eapols++; return 0;
+ }
++static int set_power_mgmt(struct wiphy *wiphy, struct net_device *dev, bool enabled, int timeout) {
++  locked(); assert(wiphy == &rdev->wiphy && dev == primary && timeout == -1);
++  ps_calls++; last_ps = enabled; return ps_error;
++}
+ static const struct cfg80211_ops operations = { .auth = fake_auth, .assoc = (void *)fake_auth, .deauth = (void *)fake_auth,
+-  .scan = (void *)fake_auth, .add_key = add_key, .change_station = change_station, .tx_control_port = tx_port };
++  .scan = (void *)fake_auth, .add_key = add_key, .change_station = change_station, .tx_control_port = tx_port,
++  .set_power_mgmt = set_power_mgmt };
+ static int send_message(void *context, uint64_t session, const void *bytes, size_t length) {
+   (void)context; (void)session; struct nw_control_view view; assert(!nw_control_decode(bytes, length, &view));
+   if (view.header.kind == NW_CONTROL_REPLY) { assert(length <= sizeof(last_reply)); memcpy(last_reply, bytes, length); reply_length = length; reply_sequence = view.header.sequence; }
+@@ -277,7 +283,11 @@ int main(void) {
+   u64 previous = generation; assert(!nw_cfg80211_begin_attempt() && generation > previous && opens == 2 && stops == 1);
+   begin(NW_CONTROL_SET_PORT); nw_control_reply_state(&request, previous, 0);
+   nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 1); assert(exchange() == NW_CONTROL_STALE && ports == 1);
++  assert(!nw_cfg80211_set_power_save(1) && ps_calls == 1 && last_ps && wdev.ps);
++  assert(!nw_cfg80211_set_power_save(0) && ps_calls == 2 && !last_ps && !wdev.ps);
++  ps_error = -EIO; assert(nw_cfg80211_set_power_save(1) == -EIO && !wdev.ps); ps_error = 0;
+   assert(!nw_cfg80211_set_power(0) && stops == 2 && !netif_running(dev));
++  assert(nw_cfg80211_set_power_save(1) == -ENETDOWN && ps_calls == 3);
+   begin(NW_CONTROL_INFO); assert(exchange() == NW_CONTROL_OK && opens == 2 && registrations == 1);
+   begin(NW_CONTROL_AUTHENTICATE); bss_attributes(); nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTH_TYPE, 0);
+   assert(exchange() == NW_CONTROL_NOT_READY && opens == 2 && auths == 2);
+diff --git a/tests/mainline_runtime_test.c b/tests/mainline_runtime_test.c
+index 1d4d3c5..3e93fcc 100644
+--- a/tests/mainline_runtime_test.c
++++ b/tests/mainline_runtime_test.c
+@@ -352,6 +352,36 @@ int main(void) {
+   data_boundary(dev); power_and_scan_ordering(dev); join_channel_hint(); join_completion_and_signal(); notification_boundary(dev);
+   scan_frequencies_reach_the_supplicant();
+   held_age_is_taken_at_the_read(); held_list_leaves_out_long_unheard();
++  /* Power-save lifecycle: unsupported halts immediately, supported applies symmetrically with bounded backoff. */
++  assert(nw_wifi_get_power_save() == 0);
++  authorized_fixture();
++  assert(!nw_wifi_set_power_save(1)); nw_mainline_run();
++  assert(nw_wifi_get_power_save() == -EOPNOTSUPP && power_save.unsupported);
++  assert(nw_wifi_set_power_save(1) == -EOPNOTSUPP);
++  ieee80211_hw_set(expected_hw, SUPPORTS_PS);
++  lx_shared_spin_lock(&boundary_lock); memset(&power_save, 0, sizeof(power_save)); lx_shared_spin_unlock(&boundary_lock);
++  assert(!nw_wifi_set_power_save(1)); nw_mainline_run(); assert(nw_wifi_get_power_save() == 1);
++  assert(!nw_wifi_set_power_save(0)); nw_mainline_run(); assert(nw_wifi_get_power_save() == 0);
++  assert(!nw_wifi_set_power_save(1)); nw_mainline_run(); assert(nw_wifi_get_power_save() == 1);
++  nw_wifi_disconnect(); nw_mainline_run(); assert(nw_wifi_get_power_save() == 0);
++  /* Disconnect clears per-association PS: Assoc #2 starts full-rate during DHCP without spurious WMI PS. */
++  assert(nw_wifi_set_power_save(1) == -ENETDOWN);
++  authorized_fixture(); nw_mainline_run(); assert(nw_wifi_get_power_save() == 0);
++  assert(!nw_wifi_set_power_save(1)); nw_mainline_run(); assert(nw_wifi_get_power_save() == 1);
++  /* Radio-off clears PS and allows disarm (0) while rejecting enable (1) with -ENETDOWN. */
++  nw_wifi_power(0); nw_mainline_run();
++  assert(nw_wifi_set_power_save(1) == -ENETDOWN);
++  assert(!nw_wifi_set_power_save(0));
++  nw_wifi_power(1); nw_mainline_run(); authorized_fixture(); nw_mainline_run();
++  assert(nw_wifi_get_power_save() == 0);
++  /* Adaptive scan budget (opt-in via nw_wifi_set_scan_budget; 0 restores legacy 12 s). */
++  nw_wifi_disconnect(); nw_mainline_run();
++  nw_wifi_set_scan_budget(19000);
++  assert(nw_scan_deadline_ms(0, scan_budget_full_ms) == 19000u);
++  assert(nw_scan_deadline_ms(2, scan_budget_full_ms) == 4000u);
++  assert(nw_scan_deadline_ms(20, scan_budget_full_ms) == 6500u);
++  nw_wifi_set_scan_budget(0);
++  assert(nw_scan_deadline_ms(0, scan_budget_full_ms) == 12000u);
+   nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw); ieee80211_free_hw(expected_hw);
+   lx_exit_ieee80211_exit(); lx_exit_cfg80211_exit();
+   for (unsigned i = 0; i < 10; i++) { lx_pump(); ticks++; }

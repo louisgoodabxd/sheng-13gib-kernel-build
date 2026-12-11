@@ -1,0 +1,186 @@
+diff --git a/package/BootLog.c b/package/BootLog.c
+--- a/package/BootLog.c
++++ b/package/BootLog.c
+@@ -28,7 +28,7 @@
+ 
+ // Board diagnostic formats use the collection's read-only constant segment.
+ static const char boot_log_touch_cost_format[] __attribute__((section("__DATA_CONST,__const"))) = "[touch cost] irq armed=%u n=%u spurious=%u | wakes=%u peeks=%u stale=%u bad=%u reads=%u frames=%u | ms peek=%u read=%u process=%u";
+-static const char boot_log_cpu_gov_format[] __attribute__((section("__DATA_CONST,__const"))) = "[cpu gov] d0 changes=%u mhz=%u busy=%u%% | d1 changes=%u mhz=%u busy=%u%% | d2 changes=%u mhz=%u busy=%u%% | boosts=%u frame=%u/%uw";
++static const char boot_log_cpu_gov_format[] __attribute__((section("__DATA_CONST,__const"))) = "[cpu gov] d0 changes=%u mhz=%u busy=%u%% | d1 changes=%u mhz=%u busy=%u%% | d2 changes=%u mhz=%u busy=%u%% | boosts=%u frame=%u/%uw lmh=%u/%u/%u cap=%u/%u/%u";
+ static const char boot_log_cpu_ramp_format[] __attribute__((section("__DATA_CONST,__const"))) = "[cpu ramp] 10s windows 90%% busy/below top vote, run %% of vote: d0 %u/%u %u%% | d1 %u/%u %u%% | d2 %u/%u %u%%";
+ static const char boot_log_touch_spi_format[] __attribute__((section("__DATA_CONST,__const"))) = "[touch spi] wait=%u attach=%x irqs=%u slept=%u by irq=%u by deadline=%u polled after wake mean=%uus max=%uus";
+ static const char boot_log_bluetooth_format[] __attribute__((section("__DATA_CONST,__const"))) = "[bluetooth] state=%llu error=%lld phase=%llu baud=%llu tx=%llu rx=%llu irq=%llu timeout=%llu sleep=%llu smmu=%llu/%llu fsr=%llx fw=%llx qup=%llx votes=%llx soc=%llx rompatch=%llx power=%llx owners=%llx";
+@@ -39,6 +39,14 @@
+ static const char boot_log_touch_hold_format[] __attribute__((section("__DATA_CONST,__const"))) = "[touch hold] bridged=%u lifts none=%u far=%u weak=%u palm=%u taken=%u frames t2=%u t4=%u merges=%u peaks=%u full=%u ref=%u";
+ static const char boot_log_adsp_format[] __attribute__((section("__DATA_CONST,__const"))) = "[adsp] st=%d err=%d irq=%d slave=%x items=%x qmp=%x rsc=%x fw=%dK rdy=%dms rx=%d tx=%d ch=%x unk=%d scm=%d/%x votes=%x";
+ static const char boot_log_battery_format[] __attribute__((section("__DATA_CONST,__const"))) = "[battery] st=%d pct=%d mv=%d ma=%d temp=%d fl=%x cyc=%d ans=%d to=%x ntf=%d usb=%d full=%d design=%d cycles=%d drop=%x refuse=%d";
++static const char boot_log_gpu_gx_format[] __attribute__((section("__DATA_CONST,__const"))) = "[gpu gx] on=%u held=%u disarm=%u acq=%u/%u rel=%u/%u/%u abort=%u guard=%u off=%u/%u";
++static const char boot_log_display_off_format[] __attribute__((section("__DATA_CONST,__const"))) = "[display off] req=%u/%u held=%u kick=%u dpu=%u/%u wd=%u/%u";
++static const char boot_log_touch_doze_format[] __attribute__((section("__DATA_CONST,__const"))) = "[touch doze] requests=%u refused=%u wakes after the last=%u last frame type=%u lid suppressed=%u";
++static const char boot_log_wifi_power_format[] __attribute__((section("__DATA_CONST,__const"))) = "[wifi-power] ps-mode=%u fast-join=%u ps-req=%u ps-applied=%u ps-err=%u fast-scans=%u fallbacks=%u early-settles=%u";
++static const char boot_log_data_trim_format[] __attribute__((section("__DATA_CONST,__const"))) = "[data-trim] en=%u budget=%uMiB cap=0x%08x ops=%llu blks=%llu err=%llu unalign=%llu capped=%llu ufs-ops=%llu ufs-blks=%llu ufs-err=%llu";
++static const char boot_log_ufs_bounce_format[] __attribute__((section("__DATA_CONST,__const"))) = "[ufs-bounce] req=%uKiB active=%uKiB contig=%u fallbacks=%u";
++static const char boot_log_audio_lead_format[] __attribute__((section("__DATA_CONST,__const"))) = "[audio-lead] cfg-ms=%u floor-frames=%u live-lead-frames=%u";
++static const char boot_log_sleep_storm_format[] __attribute__((section("__DATA_CONST,__const"))) = "[sleep-storm] guard=%u storms=%u attempts=%u disabled=%u";
+ static const char boot_log_dc_fmt_00[] __attribute__((section("__DATA_CONST,__const"))) = "[gpu preempt] %s trig %u done %u skip %u fault %u disjoint %u wptr %u last %uus | loaded %u flight %u cntl %x | check %x %x %x %x %x f%u | dead %u rescues %u | rec0 rptr %x wptr %x err %x info %x | rec1 rptr %x wptr %x err %x info %x | cpsw irq %u last %x | switches logged %u | nudges %u";
+ static const char boot_log_dc_fmt_01[] __attribute__((section("__DATA_CONST,__const"))) = "[swap stats] validated %u kicks %u refused(in flight %u not ready %u no head %u latch %u) fence waits %u copy %u blank %u flips %u latches %u retires %u slow %u longest %uus max depth %u | rings tl=%u stall=%u dcvs=%u | scanout waits deadline %u int %u other %u woken %u";
+ static const char boot_log_dc_fmt_02[] __attribute__((section("__DATA_CONST,__const"))) = "[maint walk] submissions=%llu visited=%llu held=%llu | completions=%llu visited=%llu | reclassified=%llu reassert visited=%llu | sync skipped map=%u unmap=%u | sync audit n=%u lines=%u dirty=%u stale=%u distrusted=%u fail=%x | all=%u";
+@@ -426,6 +434,30 @@
+ extern volatile uint32_t native_cpufreq_boosts __attribute__((weak_import));
+ extern volatile uint32_t native_cpufreq_frame[2] __attribute__((weak_import));
+ extern volatile uint32_t native_cpufreq_throttle[9] __attribute__((weak_import));
++// cpu-thermal: deduplicated LMh interrupt counts and active thermal cap percentage
++extern volatile uint32_t native_cpufreq_lmh[3] __attribute__((weak_import));
++extern volatile uint32_t native_cpufreq_cap[3] __attribute__((weak_import));
++// gpu-display: GMU GX idle OOB state machine and DPU screen-off gate telemetry
++extern volatile uint32_t native_gpu_oob[12] __attribute__((weak_import));
++extern volatile uint32_t native_legacy_screenoff[8] __attribute__((weak_import));
++// power-io: Wi-Fi PS/fast-join, APFS TRIM v2, UFS 1 MiB bounce, touch lid gate, audio lead, sleep storm guard
++extern volatile uint32_t native_wifi_power_stats[8] __attribute__((weak_import));
++extern volatile uint32_t native_data_trim_enabled __attribute__((weak_import));
++extern volatile uint32_t native_data_trim_budget_mib __attribute__((weak_import));
++extern volatile uint64_t native_data_trim_ops __attribute__((weak_import));
++extern volatile uint64_t native_data_trim_blocks __attribute__((weak_import));
++extern volatile uint64_t native_data_trim_errors __attribute__((weak_import));
++extern volatile uint64_t native_data_trim_unaligned __attribute__((weak_import));
++extern volatile uint64_t native_data_trim_capped __attribute__((weak_import));
++extern volatile uint32_t native_ufs_unmap_cap __attribute__((weak_import));
++extern volatile uint64_t native_ufs_store_unmap_ops __attribute__((weak_import));
++extern volatile uint64_t native_ufs_store_unmap_blocks __attribute__((weak_import));
++extern volatile uint64_t native_ufs_store_unmap_ticks __attribute__((weak_import));
++extern volatile uint64_t native_ufs_store_unmap_errors __attribute__((weak_import));
++extern volatile uint32_t native_ufs_bounce_stats[4] __attribute__((weak_import));
++extern volatile uint32_t native_touch_lid_skips __attribute__((weak_import));
++extern volatile uint32_t native_audio_lead_cfg[2] __attribute__((weak_import));
++extern volatile uint32_t sheng_sleep_storm_stats[4] __attribute__((weak_import));
+ extern volatile uint64_t native_adreno_fence_phys __attribute__((weak_import));
+ extern int (*native_adreno_dram_read32)(uint64_t, uint32_t *) __attribute__((weak_import));
+ extern int (*native_adreno_cached_read32)(uint64_t, uint32_t *) __attribute__((weak_import));
+@@ -804,6 +836,29 @@
+     native_ufs_stats_text(row, sizeof row);
+     if (row[0]) at = put(out, at, cap, row, sizeof row);
+   }
++  if ((&native_data_trim_enabled && native_data_trim_enabled) ||
++      (&native_ufs_unmap_cap && native_ufs_unmap_cap)) {
++    char row[320];
++    snprintf(row, sizeof row, boot_log_data_trim_format,
++             &native_data_trim_enabled ? native_data_trim_enabled : 0u,
++             &native_data_trim_budget_mib ? native_data_trim_budget_mib : 0u,
++             &native_ufs_unmap_cap ? native_ufs_unmap_cap : 0u,
++             (unsigned long long)(&native_data_trim_ops ? native_data_trim_ops : 0ull),
++             (unsigned long long)(&native_data_trim_blocks ? native_data_trim_blocks : 0ull),
++             (unsigned long long)(&native_data_trim_errors ? native_data_trim_errors : 0ull),
++             (unsigned long long)(&native_data_trim_unaligned ? native_data_trim_unaligned : 0ull),
++             (unsigned long long)(&native_data_trim_capped ? native_data_trim_capped : 0ull),
++             (unsigned long long)(&native_ufs_store_unmap_ops ? native_ufs_store_unmap_ops : 0ull),
++             (unsigned long long)(&native_ufs_store_unmap_blocks ? native_ufs_store_unmap_blocks : 0ull),
++             (unsigned long long)(&native_ufs_store_unmap_errors ? native_ufs_store_unmap_errors : 0ull));
++    at = put(out, at, cap, row, sizeof row);
++  }
++  if (&native_ufs_bounce_stats && (native_ufs_bounce_stats[0] || native_ufs_bounce_stats[1])) {
++    char row[128];
++    snprintf(row, sizeof row, boot_log_ufs_bounce_format, native_ufs_bounce_stats[0], native_ufs_bounce_stats[1],
++             native_ufs_bounce_stats[2], native_ufs_bounce_stats[3]);
++    at = put(out, at, cap, row, sizeof row);
++  }
+   // The payload's GPU addon (kern_exec.c native_gpu_addon_install): files in it (-1 none), written, already equal, failed, last error; then
+   // the stage/status of the boot-time addon mounts (stage 5 = mounted and both entries visible): plugin, launchd job, wallpaper, audio, wallpaper floating layer
+   // server plug-in.
+@@ -871,6 +926,12 @@
+                armcpu_sleep_stats.entries, armcpu_sleep_stats.spurious, armcpu_sleep_stats.masked, armcpu_sleep_stats.ticks,
+                armcpu_sleep_stats.unarmed, armcpu_sleep_stats.last_intid, armcpu_sleep_stats.last_reason, armcpu_sleep_stats.cpu_off_failures);
+     }
++    at = put(out, at, cap, row, sizeof row);
++  }
++  if (&sheng_sleep_storm_stats && (sheng_sleep_storm_stats[0] || sheng_sleep_storm_stats[1])) {
++    char row[128];
++    snprintf(row, sizeof row, boot_log_sleep_storm_format, sheng_sleep_storm_stats[0], sheng_sleep_storm_stats[1],
++             sheng_sleep_storm_stats[2], sheng_sleep_storm_stats[3]);
+     at = put(out, at, cap, row, sizeof row);
+   }
+   // Keyboard cover (KeyboardProbe.cpp): stage (7 serving, negative the failed step) and its detail, engine protocol and clock, boot ROM
+@@ -1718,7 +1779,11 @@
+                native_cpufreq_gov[0], native_cpufreq_gov[1], native_cpufreq_gov[2], native_cpufreq_gov[3], native_cpufreq_gov[4],
+                native_cpufreq_gov[5], native_cpufreq_gov[6], native_cpufreq_gov[7], native_cpufreq_gov[8],
+                &native_cpufreq_boosts ? native_cpufreq_boosts : 0, &native_cpufreq_frame ? native_cpufreq_frame[0] : 0,
+-               &native_cpufreq_frame ? native_cpufreq_frame[1] : 0);
++               &native_cpufreq_frame ? native_cpufreq_frame[1] : 0,
++               &native_cpufreq_lmh ? native_cpufreq_lmh[0] : 0, &native_cpufreq_lmh ? native_cpufreq_lmh[1] : 0,
++               &native_cpufreq_lmh ? native_cpufreq_lmh[2] : 0,
++               &native_cpufreq_cap ? native_cpufreq_cap[0] : 100, &native_cpufreq_cap ? native_cpufreq_cap[1] : 100,
++               &native_cpufreq_cap ? native_cpufreq_cap[2] : 100);
+       at = put(out, at, cap, row, sizeof row);
+       if (&native_cpufreq_throttle) {
+         const volatile uint32_t *th = native_cpufreq_throttle;
+@@ -1767,9 +1832,16 @@
+                w[7], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], w[0], w[1], w[2], w[3], w[4], w[5], w[6]);
+       at = put(out, at, cap, why, sizeof why);
+     }
+-    if (&native_touch_doze && (native_touch_doze[0] || native_touch_doze[3])) {
+-      snprintf(row, sizeof row, "[touch doze] requests=%u refused=%u wakes after the last=%u last frame type=%u", native_touch_doze[0],
+-               native_touch_doze[1], native_touch_doze[2], native_touch_doze[3]);
++    if (&native_gpu_oob && (native_gpu_oob[0] || native_gpu_oob[1] || native_gpu_oob[2] || native_gpu_oob[8])) {
++      const volatile uint32_t *g = native_gpu_oob;
++      snprintf(row, sizeof row, boot_log_gpu_gx_format,
++               g[0], g[7], g[8], g[1], g[2], g[4], g[3], g[5], g[11], g[6], g[9], g[10]);
++      at = put(out, at, cap, row, sizeof row);
++    }
++    if (&native_touch_doze && (native_touch_doze[0] || native_touch_doze[3] || (&native_touch_lid_skips && native_touch_lid_skips))) {
++      const unsigned skips = &native_touch_lid_skips ? native_touch_lid_skips : 0;
++      snprintf(row, sizeof row, boot_log_touch_doze_format, native_touch_doze[0], native_touch_doze[1],
++               native_touch_doze[2], native_touch_doze[3], skips);
+       at = put(out, at, cap, row, sizeof row);
+     }
+     // The touch thread's wait during a frame read (TouchProbe.cpp SpiWait): mode (1 sleeping until the serial engine's interrupt,
+@@ -1996,6 +2068,13 @@
+       }
+     }
+   }
++  if (&native_wifi_power_stats && (native_wifi_power_stats[0] || native_wifi_power_stats[1])) {
++    char row[200];
++    snprintf(row, sizeof row, boot_log_wifi_power_format, native_wifi_power_stats[0], native_wifi_power_stats[1],
++             native_wifi_power_stats[2], native_wifi_power_stats[3], native_wifi_power_stats[4],
++             native_wifi_power_stats[5], native_wifi_power_stats[6], native_wifi_power_stats[7]);
++    at = put(out, at, cap, row, sizeof row);
++  }
+   // Display controller state (DisplayTimingProbe.cpp): per interface timing enable, config, counter enable, frame count then one second
+   // later, line count, vsync period, status; then every pipe's size/address/stride/format and the CTLs.
+   if (log_display_on && &native_dpu_stats && &native_dpu_pipes && native_dpu_stats[0]) {
+@@ -2038,6 +2117,14 @@
+     const volatile uint32_t *v = native_legacy_surfaces;
+     snprintf(row, sizeof row, "[swap surfaces] %u seen, %u swaps | %uK %u segs max %uK | %uK %u segs max %uK | %uK %u segs max %uK | %uK %u segs max %uK",
+              v[0], v[1], v[2] >> 10, v[3], v[4], v[5] >> 10, v[6], v[7], v[8] >> 10, v[9], v[10], v[11] >> 10, v[12], v[13]);
++    at = put(out, at, cap, row, sizeof row);
++  }
++  if (log_display_on && &native_legacy_screenoff &&
++      (native_legacy_screenoff[0] || native_legacy_screenoff[1] || native_legacy_screenoff[2] || native_legacy_screenoff[3])) {
++    char row[160];
++    const volatile uint32_t *s = native_legacy_screenoff;
++    snprintf(row, sizeof row, boot_log_display_off_format,
++             s[0], s[1], s[2], s[7], s[3], s[4], s[6], s[5]);
+     at = put(out, at, cap, row, sizeof row);
+   }
+   // Direct scanout (dpu-scanout): the display bank's stage 1 (NativeUfs), then the flips (NativeLegacyDisplay.cpp native_legacy_direct).
+@@ -2302,6 +2389,13 @@
+                native_audio_service[0], native_audio_service[1], native_audio_service[2], native_audio_service[3], native_audio_service[4],
+                native_audio_service[5], native_audio_service[6], native_audio_service[7] & 0xffff, (native_audio_service[7] >> 16) & 0xffff,
+                ac ? ac->out_late : 0, ac ? ac->out_holes : 0, ac ? (unsigned long long)ac->out_written : 0ull);
++      at = put(out, at, cap, row, sizeof row);
++    }
++    if (&native_audio_lead_cfg && native_audio_lead_cfg[0]) {
++      const ShengAudioControl *ac = &sheng_audio_diag && sheng_audio_diag() ?
++          (const ShengAudioControl *)((const uint8_t *)sheng_audio_diag() - SHENG_AUDIO_DIAG_OFFSET) : NULL;
++      snprintf(row, sizeof row, boot_log_audio_lead_format, native_audio_lead_cfg[0], native_audio_lead_cfg[1],
++               ac ? ac->lead_frames : 0u);
+       at = put(out, at, cap, row, sizeof row);
+     }
+     // Where the audio server writes and reads relative to the play position (frames): write-ahead least..most, read-behind least..most,
+@@ -2806,7 +2900,7 @@
+ // Tag prefixes by group, the first match wins ("gpu dcvs" before "gpu"); a tag in no list is a system row.
+ static const char boot_log_tag_obs3[] __attribute__((section("__DATA_CONST,__const"))) = "obs3";
+ static const struct {const char *prefix; uint8_t group;} log_tags[] = {
+-  {"gpu dcvs", LogPower}, {"gpu", LogGpu}, {"ring", LogGpu}, {"ib]", LogGpu}, {"fence", LogGpu}, {"metal", LogGpu}, {"mfb", LogGpu},
++  {"gpu dcvs", LogPower}, {"gpu gx", LogPower}, {"gpu", LogGpu}, {"ring", LogGpu}, {"ib]", LogGpu}, {"fence", LogGpu}, {"metal", LogGpu}, {"mfb", LogGpu},
+   {boot_log_tag_obs3, LogGpu}, {"bo ", LogGpu}, {"mem]", LogGpu}, {"maint", LogGpu}, {"submit us", LogGpu}, {"vm ", LogGpu}, {"import", LogGpu}, {"walk", LogGpu}, {"coherence", LogGpu},
+   {"display", LogDisplay}, {"direct scanout", LogDisplay}, {"scanout", LogDisplay}, {"dpu", LogDisplay}, {"swap", LogDisplay},
+   {"wifi", LogWifi}, {"qrtr", LogWifi},

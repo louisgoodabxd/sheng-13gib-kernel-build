@@ -1,0 +1,405 @@
+diff --git a/package/WifiNet.cpp b/package/WifiNet.cpp
+index 7a5d6db..c1beabd 100644
+--- a/package/WifiNet.cpp
++++ b/package/WifiNet.cpp
+@@ -54,6 +54,9 @@ extern "C" ifnet_t sheng_ethernet_ifnet(void);
+ #define SHENG_WIFI_ETHERNET 0
+ #endif
+ extern "C" void native_wifi_logf(int level, const char *fmt, ...);
++// [0] wifi-ps mode (0/1/2), [1] wifi-fast-join (0/1), [2] PS calls queued, [3] PS applied, [4] PS errors,
++// [5] fast-join prioritized scans, [6] fast-join full-band fallbacks, [7] DHCP-ACK early settles.
++extern "C" { volatile uint32_t native_wifi_power_stats[8]; }
+ extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size);
+ extern "C" void sheng_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends the queued frame now
+ 
+@@ -159,6 +162,33 @@ unsigned gScanCursor, gScanning;
+ // When the channels were last scanned on the air and since when the link is up (WifiScanPolicy.h), in ms of the clock that counts sleep.
+ sheng_wifi_air gAir;
+ uint64_t gLinkUpMs;
++uint32_t gWifiPsMode;
++bool gPsDaemonOff;
++int gPsLastQueued = 0;
++void wifi_ps_apply(bool want) {
++  bool wake = false;
++  if (gLock) lck_mtx_lock(gLock);
++  if (want) {
++    nw_wifi_status cur; nw_wifi_status_get(&cur);
++    if (!gPower || gLinkSuppressed || cur.state != NW_STA_UP) want = false;
++  }
++  const int target = want ? 1 : 0;
++  if (gPsLastQueued != target) {
++    const int err = nw_wifi_set_power_save(target);
++    if (!err) {
++      gPsLastQueued = target;
++      native_wifi_power_stats[2] = native_wifi_power_stats[2] + 1;
++      wake = true;
++    } else {
++      native_wifi_power_stats[4] = native_wifi_power_stats[4] + 1;
++    }
++  }
++  if (gLock) lck_mtx_unlock(gLock);
++  if (wake) sheng_wifi_wake();
++}
++void wifi_ps_disarm_on_link() {
++  if (gWifiPsMode) wifi_ps_apply(false);
++}
+ uint64_t continuous_ms() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_continuous_time(), &ns); return ns / 1000000; }
+ bool gUserJoin;  // the wireless daemon joined, left or switched the radio itself: the unattended test join steps aside
+ uint32_t gLogged[256 / 32];
+@@ -182,6 +212,7 @@ void post_event(uint32_t code, const void *payload, size_t length) {
+ // link state for the network configuration: the interface's flags and the stack's own link events
+ void post_link(bool up) {
+   gLinkUpMs = up ? continuous_ms() : 0;
++  sheng_wifi_air_on_link(&gAir, up);
+ #if SHENG_WIFI_ETHERNET
+   sheng_ethernet_wifi_link(up);   // the family posts the link events and sets the interface's flags
+ #else
+@@ -304,6 +335,7 @@ void note_frame(const uint8_t *e, size_t n, bool out) {
+   // An offer or acknowledgement: the network settings the server hands out (mask, router, name servers, lease), to tell a server that
+   // gives no IPv4 name server from a client that drops one.
+   if (out || (msg != 2 && msg != 5)) return;
++  if (msg == 5 && bl >= 240 && (b[16] | b[17] | b[18] | b[19])) sheng_wifi_air_note_dhcp_ack(&gAir, continuous_ms());
+   char opts[124]; int at = 0;   // fits the 160-byte log line
+   for (size_t o = 240; o + 2 <= bl && b[o] != 255 && at >= 0 && at < static_cast<int>(sizeof opts) - 24; o += b[o] ? 2 + b[o + 1] : 1) {
+     if (!b[o]) continue;
+@@ -313,6 +345,18 @@ void note_frame(const uint8_t *e, size_t n, bool out) {
+       for (unsigned i = 0; i + 4 <= len && at < static_cast<int>(sizeof opts) - 24; i += 4)
+         at += snprintf(opts + at, sizeof opts - at, " %u=%u.%u.%u.%u", code, v[i], v[i + 1], v[i + 2], v[i + 3]);
+     else if (code == 51 && len == 4) at += snprintf(opts + at, sizeof opts - at, " 51=%u", v[0] << 24 | v[1] << 16 | v[2] << 8 | v[3]);
++    else if (code == 121 && len >= 5) {
++      unsigned p = 0;
++      while (p < len && at < static_cast<int>(sizeof opts) - 24) {
++        const unsigned prefix = v[p++]; if (prefix > 32) break;
++        const unsigned octs = (prefix + 7u) / 8u;
++        if (p + octs + 4u > len) break;
++        uint8_t dst[4] = {}; for (unsigned k = 0; k < octs; ++k) dst[k] = v[p++];
++        const uint8_t *gw = v + p; p += 4u;
++        at += snprintf(opts + at, sizeof opts - at, " 121=%u.%u.%u.%u/%u->%u.%u.%u.%u",
++                       dst[0], dst[1], dst[2], dst[3], prefix, gw[0], gw[1], gw[2], gw[3]);
++      }
++    }
+     else at += snprintf(opts + at, sizeof opts - at, " %u", code);
+   }
+   log(6, "wifi-net: dhcp %s type %u options%s", dir, msg, opts);
+@@ -623,13 +667,18 @@ int apple80211(bool set, apple80211req &rq) {
+         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
+         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
+         gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
++      if (gAir.fast_join && link == ShengWifiLinkUp && gAir.dhcp_ack_ms && now - gLinkUpMs < SHENG_WIFI_LINK_SETTLE_MS)
++        gAir.early_settles++;
+       // (a request that meets a scan under way is merged into it by the module, and its own channels may not be visited)
+       const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
++      uint32_t planMhz[SHENG_WIFI_PRIORITY_CHANNELS]; const uint32_t *scanMhz = nullptr; size_t scanCount = 0;
++      if (!merged) sheng_wifi_air_plan_scan(&gAir, link, frequencies ? mhz : nullptr, frequencies, planMhz, &scanMhz, &scanCount);
++      else { scanMhz = frequencies ? mhz : nullptr; scanCount = frequencies; }
+       gScanning = 1; gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
+       int result = nw_wifi_scan_frequencies(ssid && ssidLength && ssidLength <= 32 ? ssid : nullptr, ssid && ssidLength <= 32 ? ssidLength : 0,
+-                                            frequencies ? mhz : nullptr, frequencies);
++                                            scanMhz, scanCount);
+       if (result) { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); return ENETDOWN; }
+-      if (!merged) sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
++      if (!merged) sheng_wifi_air_mark(&gAir, scanMhz, scanCount, now);
+       sheng_wifi_wake(); return 0; }
+     case kAssociate: {
+       assoc_parameters a{};
+@@ -667,7 +716,25 @@ int apple80211(bool set, apple80211req &rq) {
+       memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a);
+       return r ? EINVAL : 0; }
+     case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); disconnect_user(); return 0;
+-    case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
++    case kPowerSave: {
++      uint32_t in[2] = {};
++      if (rq.req_len != 0) {
++        if (rq.req_len < sizeof in || !rq.req_data) return EINVAL;
++        if (copy_in(rq, in, sizeof in)) return EFAULT;
++      }
++      bool wantPs = false;
++      if (sheng_wifi_ps_parse_set(rq.req_len, rq.req_val, in[0], in[1], &wantPs)) return EINVAL;
++      if (!gWifiPsMode) return 0;
++      if (gWifiPsMode == 1) {
++        gPsDaemonOff = !wantPs;
++        const uint64_t now = continuous_ms();
++        const bool apply = sheng_wifi_ps_desired(gWifiPsMode, st.state == NW_STA_UP, gLinkUpMs ? now - gLinkUpMs : 0,
++                                                 gAir.dhcp_ack_ms != 0, gPsDaemonOff);
++        wifi_ps_apply(apply);
++      }
++      return 0;
++    }
++    case kScanCacheClear: case kLocale: case kCountryCode: case kAuthType: case kCipherKey: return 0;
+     case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
+     default: return EOPNOTSUPP;
+     }
+@@ -677,7 +744,11 @@ int apple80211(bool set, apple80211req &rq) {
+   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
+   case kOpMode: return answer_value(rq, 1);   // station
+   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
+-  case kPowerSave: return answer_value(rq, 0);
++  case kPowerSave: {
++    if (!gWifiPsMode) return answer_value(rq, 0);
++    const int ps = nw_wifi_get_power_save();
++    return answer_value(rq, ps > 0 ? 1u : 0u);
++  }
+   case kCardCaps: sheng_wifi_caps_fill(out.raw); return answer_bytes(rq, out.raw, SHENG_WIFI_CAPS_BYTES);   // WifiScan.h
+   case kPhyMode: w[0] = 1; w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40; w[2] = st.state == NW_STA_UP ? 0x8 : 0; return copy_out(rq, w, 12);
+   case kSsid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.ssid, st.ssid_len);
+@@ -948,6 +1019,21 @@ void trafficLog(void *, wait_result_t) {
+       log(6, "wifi-net: control rx %u tx %u accepted %llu dispatched %llu last %u status %u", control.rx_items, control.tx_items,
+           static_cast<unsigned long long>(control.accepted), static_cast<unsigned long long>(control.dispatched), control.last_operation, control.last_status);
+     }
++    native_wifi_power_stats[5] = gAir.fast_scans;
++    native_wifi_power_stats[6] = gAir.fallback_scans;
++    native_wifi_power_stats[7] = gAir.early_settles;
++    if (gWifiPsMode) {
++      const int livePs = nw_wifi_get_power_save();
++      native_wifi_power_stats[3] = livePs > 0 ? 1u : 0u;
++      if (st.state != NW_STA_UP) {
++        wifi_ps_apply(false);
++      } else if (livePs >= 0) {
++        const uint64_t now = continuous_ms();
++        const bool want = sheng_wifi_ps_desired(gWifiPsMode, true, gLinkUpMs ? now - gLinkUpMs : 0,
++                                                gAir.dhcp_ack_ms != 0, gPsDaemonOff);
++        wifi_ps_apply(want);
++      }
++    }
+     if (st.state != NW_STA_UP) continue;
+     check_input(); if (second % 10 == 0) log_traffic();
+   }
+@@ -1016,6 +1102,13 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
+   memcpy(gMac, mac, 6);
+   gGrp = lck_grp_alloc_init("wifi-net", LCK_GRP_ATTR_NULL); gLock = lck_mtx_alloc_init(gGrp, LCK_ATTR_NULL);
+   { uint32_t diagnostics = 0; PE_parse_boot_argn("log-wifi", &diagnostics, sizeof diagnostics); gRxProfile = diagnostics != 0; }
++  { uint32_t ps = 0, fj = 0;
++    if (PE_parse_boot_argn("wifi-ps", &ps, sizeof ps) && ps <= 2u) gWifiPsMode = ps;
++    if (PE_parse_boot_argn("wifi-fast-join", &fj, sizeof fj) && fj != 0) gAir.fast_join = 1u;
++    if (gWifiPsMode) gAir.on_link_ps_reset = wifi_ps_disarm_on_link;
++    native_wifi_power_stats[0] = gWifiPsMode; native_wifi_power_stats[1] = gAir.fast_join;
++    if (gAir.fast_join) nw_wifi_set_scan_budget(19000u);
++  }
+ #if SHENG_WIFI_ETHERNET
+   (void)if_event_stub;
+   // ShengEthernet starts with the late probes, long before the module's firmware is up; it is waited for a little all the same.
+diff --git a/package/WifiScanPolicy.h b/package/WifiScanPolicy.h
+index a371b4a..4d45f8c 100644
+--- a/package/WifiScanPolicy.h
++++ b/package/WifiScanPolicy.h
+@@ -19,17 +19,43 @@
+ 
+ #define SHENG_WIFI_HELD_MS 60000u
+ #define SHENG_WIFI_LINK_SETTLE_MS 15000u
++#define SHENG_WIFI_LINK_SETTLE_FAST_MS 3000u
+ #define SHENG_WIFI_RESCAN_MS 20000u
+ #define SHENG_WIFI_AIR_CHANNELS 64u
++#define SHENG_WIFI_PRIORITY_CHANNELS 20u
+ 
+ // When each channel was last scanned on the air, in ms of a clock that starts above 0; 0: not yet. Zero-initialised.
+ struct sheng_wifi_air {
+     uint64_t every_ms;                           // a scan that named no channel: every channel
+     uint32_t mhz[SHENG_WIFI_AIR_CHANNELS];
+     uint64_t at_ms[SHENG_WIFI_AIR_CHANNELS];
++    uint64_t dhcp_ack_ms;                        // nonzero once DHCP ACK arrived on the current link
++    uint32_t fast_join;                          // wifi-fast-join=1 (default 0: baseline policy)
++    uint32_t scan_round;                         // unconstrained scans issued while disconnected
++    uint32_t fast_scans;                         // prioritized 20-channel scans issued
++    uint32_t fallback_scans;                     // full-band fallback scans issued
++    uint32_t early_settles;                      // scans unlocked early by DHCP ACK (<15 s)
++    void (*on_link_ps_reset)(void);              // optional hook set when wifi-ps!=0 to reset PS on link transitions
+ };
+ enum sheng_wifi_link {ShengWifiLinkNone, ShengWifiLinkJoining, ShengWifiLinkUp};
+ 
++static inline void sheng_wifi_air_on_link(struct sheng_wifi_air *air, bool up)
++{
++    air->dhcp_ack_ms = 0;
++    if (!up) air->scan_round = 0;
++    if (air->on_link_ps_reset) air->on_link_ps_reset();
++}
++
++static inline void sheng_wifi_air_note_dhcp_ack(struct sheng_wifi_air *air, uint64_t now_ms)
++{
++    air->dhcp_ack_ms = now_ms ? now_ms : 1u;
++}
++
++static inline uint64_t sheng_wifi_settle_ms(const struct sheng_wifi_air *air)
++{
++    return (air->fast_join && air->dhcp_ack_ms) ? SHENG_WIFI_LINK_SETTLE_FAST_MS : SHENG_WIFI_LINK_SETTLE_MS;
++}
++
+ static inline bool sheng_wifi_held_stale(uint32_t age_ms) {return age_ms > SHENG_WIFI_HELD_MS;}
+ 
+ // A scan of these channels (count 0: of every channel) went on the air at now_ms. A channel beyond the places takes the oldest one.
+@@ -64,7 +90,7 @@ static inline bool sheng_wifi_scan_on_air(const struct sheng_wifi_air *air, enum
+                                           const uint32_t *mhz, size_t count, uint64_t now_ms)
+ {
+     if (link == ShengWifiLinkNone || !held) return true;
+-    if (link == ShengWifiLinkJoining || link_ms < SHENG_WIFI_LINK_SETTLE_MS) return false;
++    if (link == ShengWifiLinkJoining || link_ms < sheng_wifi_settle_ms(air)) return false;
+     if (sheng_wifi_air_recent(air->every_ms, now_ms)) return false;
+     if (!count) return true;
+     for (size_t i = 0; i < count; ++i) {
+@@ -74,4 +100,60 @@ static inline bool sheng_wifi_scan_on_air(const struct sheng_wifi_air *air, enum
+     }
+     return false;
+ }
++
++// With wifi-fast-join=1, an unconstrained first scan while disconnected probes the 20 common non-DFS 2.4/5 GHz channels
++// first (cutting first-join scan time from ~16 s to ~2-3 s); any subsequent unconstrained scan falls back to all bands.
++static inline void sheng_wifi_air_plan_scan(struct sheng_wifi_air *air, enum sheng_wifi_link link,
++                                            const uint32_t *req_mhz, size_t req_count,
++                                            uint32_t out_mhz[SHENG_WIFI_PRIORITY_CHANNELS],
++                                            const uint32_t **use_mhz, size_t *use_count)
++{
++    static const uint32_t priority[SHENG_WIFI_PRIORITY_CHANNELS] = {
++        2412, 2437, 2462, 5180, 5200, 5220, 5240, 5745, 5765, 5785,
++        5805, 5825, 2417, 2422, 2427, 2432, 2442, 2447, 2452, 2457,
++    };
++    if (air->fast_join && link == ShengWifiLinkNone && !req_count) {
++        if (air->scan_round == 0) {
++            for (size_t i = 0; i < SHENG_WIFI_PRIORITY_CHANNELS; ++i) out_mhz[i] = priority[i];
++            *use_mhz = out_mhz;
++            *use_count = SHENG_WIFI_PRIORITY_CHANNELS;
++            air->scan_round = 1;
++            air->fast_scans++;
++            return;
++        }
++        air->scan_round++;
++        air->fallback_scans++;
++        *use_mhz = NULL;
++        *use_count = 0;
++        return;
++    }
++    *use_mhz = req_count ? req_mhz : NULL;
++    *use_count = req_count;
++}
++
++// Validate an Apple80211 kPowerSave SET payload: either no buffer (req_val in 0..2) or {version=1, value in 0..2}.
++// Returns 0 on success and sets *out_enabled; returns nonzero (EINVAL = 22) on malformed payloads.
++static inline int sheng_wifi_ps_parse_set(uint32_t req_len, int32_t req_val, uint32_t buf_ver, uint32_t buf_val, bool *out_enabled)
++{
++    if (!out_enabled) return 22;
++    if (req_len == 0) {
++        if (req_val < 0 || req_val > 2) return 22;
++        *out_enabled = req_val != 0;
++        return 0;
++    }
++    if (req_len < 8 || buf_ver != 1u || buf_val > 2u) return 22;
++    *out_enabled = buf_val != 0;
++    return 0;
++}
++
++// Whether 802.11 power-save should be active on the radio given boot-arg wifi-ps (0 off, 1 opt-in, 2 forced).
++// Never enables PS before link settle (DHCP ACK + 3 s, or 15 s fallback) so handshake and DHCP frames stay full-rate.
++static inline bool sheng_wifi_ps_desired(uint32_t ps_mode, bool link_up, uint64_t link_ms, bool dhcp_acked, bool daemon_off)
++{
++    if (!ps_mode || !link_up) return false;
++    const uint64_t settle = dhcp_acked ? SHENG_WIFI_LINK_SETTLE_FAST_MS : SHENG_WIFI_LINK_SETTLE_MS;
++    if (link_ms < settle) return false;
++    if (ps_mode == 1u && daemon_off) return false;
++    return true;
++}
+ #endif
+diff --git a/package/tests/wifi_scan_policy_host.c b/package/tests/wifi_scan_policy_host.c
+index d3678ee..9eb2ca5 100644
+--- a/package/tests/wifi_scan_policy_host.c
++++ b/package/tests/wifi_scan_policy_host.c
+@@ -101,6 +101,79 @@ static void more_channels_than_are_remembered_forget_the_oldest(void)
+     CHECK(sheng_wifi_scan_on_air(&air, ShengWifiLinkUp, settled, true, &neighbour, 1, now + SHENG_WIFI_RESCAN_MS + 1));
+ }
+ 
++static unsigned ps_resets;
++static void mock_ps_reset(void) { ++ps_resets; }
++
++static void fast_join_dhcp_ack_shortens_settle_only_when_enabled(void)
++{
++    struct sheng_wifi_air air = {0};
++    const uint64_t now = 500000;
++    // Default off: DHCP ACK does not shorten the 15 s settle window.
++    sheng_wifi_air_note_dhcp_ack(&air, now);
++    CHECK(!sheng_wifi_scan_on_air(&air, ShengWifiLinkUp, SHENG_WIFI_LINK_SETTLE_FAST_MS, true, low, COUNT(low), now));
++    CHECK(sheng_wifi_scan_on_air(&air, ShengWifiLinkUp, SHENG_WIFI_LINK_SETTLE_MS, true, low, COUNT(low), now));
++    // Opt-in wifi-fast-join=1: without DHCP ACK still waits 15 s; with DHCP ACK unlocks at 3 s.
++    air.fast_join = 1;
++    sheng_wifi_air_on_link(&air, true);
++    CHECK(!sheng_wifi_scan_on_air(&air, ShengWifiLinkUp, SHENG_WIFI_LINK_SETTLE_FAST_MS, true, low, COUNT(low), now));
++    sheng_wifi_air_note_dhcp_ack(&air, now);
++    CHECK(!sheng_wifi_scan_on_air(&air, ShengWifiLinkUp, SHENG_WIFI_LINK_SETTLE_FAST_MS - 1, true, low, COUNT(low), now));
++    CHECK(sheng_wifi_scan_on_air(&air, ShengWifiLinkUp, SHENG_WIFI_LINK_SETTLE_FAST_MS, true, low, COUNT(low), now));
++    // Link transitions clear DHCP ACK state and fire on_link_ps_reset so Assoc #2 stays full-rate during DHCP.
++    ps_resets = 0;
++    air.on_link_ps_reset = mock_ps_reset;
++    sheng_wifi_air_on_link(&air, false);
++    CHECK(!air.dhcp_ack_ms && !air.scan_round && ps_resets == 1);
++    sheng_wifi_air_on_link(&air, true);
++    CHECK(!air.dhcp_ack_ms && ps_resets == 2);
++}
++
++static void fast_join_first_scan_prioritizes_then_falls_back(void)
++{
++    struct sheng_wifi_air air = {0};
++    uint32_t buf[SHENG_WIFI_PRIORITY_CHANNELS];
++    const uint32_t *use = NULL;
++    size_t count = 99;
++    // Default off: unconstrained scan stays full-band (NULL, 0).
++    sheng_wifi_air_plan_scan(&air, ShengWifiLinkNone, NULL, 0, buf, &use, &count);
++    CHECK(use == NULL && count == 0 && air.fast_scans == 0);
++    // Opt-in wifi-fast-join=1: round 0 scans 20 priority channels; round 1 falls back to all bands.
++    air.fast_join = 1;
++    sheng_wifi_air_plan_scan(&air, ShengWifiLinkNone, NULL, 0, buf, &use, &count);
++    CHECK(use == buf && count == SHENG_WIFI_PRIORITY_CHANNELS && buf[0] == 2412 && buf[3] == 5180 && air.fast_scans == 1);
++    sheng_wifi_air_plan_scan(&air, ShengWifiLinkNone, NULL, 0, buf, &use, &count);
++    CHECK(use == NULL && count == 0 && air.fallback_scans == 1);
++    // Explicit caller channel list is always preserved.
++    sheng_wifi_air_plan_scan(&air, ShengWifiLinkNone, low, COUNT(low), buf, &use, &count);
++    CHECK(use == low && count == COUNT(low));
++}
++
++static void power_save_ioctl_validation_and_policy(void)
++{
++    bool enabled = false;
++    CHECK(sheng_wifi_ps_parse_set(0, 0, 0, 0, &enabled) == 0 && !enabled);
++    CHECK(sheng_wifi_ps_parse_set(0, 1, 0, 0, &enabled) == 0 && enabled);
++    CHECK(sheng_wifi_ps_parse_set(0, 2, 0, 0, &enabled) == 0 && enabled);
++    CHECK(sheng_wifi_ps_parse_set(0, -1, 0, 0, &enabled) != 0);
++    CHECK(sheng_wifi_ps_parse_set(0, 3, 0, 0, &enabled) != 0);
++    CHECK(sheng_wifi_ps_parse_set(4, 0, 1, 1, &enabled) != 0);
++    CHECK(sheng_wifi_ps_parse_set(8, 0, 2, 1, &enabled) != 0);
++    CHECK(sheng_wifi_ps_parse_set(8, 0, 1, 3, &enabled) != 0);
++    CHECK(sheng_wifi_ps_parse_set(8, 0, 1, 0, &enabled) == 0 && !enabled);
++    CHECK(sheng_wifi_ps_parse_set(8, 0, 1, 1, &enabled) == 0 && enabled);
++    // Default off (mode 0) never desires PS.
++    CHECK(!sheng_wifi_ps_desired(0, true, 60000, true, false));
++    // Mode 1 waits for settle (3 s post-DHCP, 15 s without DHCP) and honors daemon off.
++    CHECK(!sheng_wifi_ps_desired(1, false, 60000, true, false));
++    CHECK(!sheng_wifi_ps_desired(1, true, SHENG_WIFI_LINK_SETTLE_FAST_MS - 1, true, false));
++    CHECK(sheng_wifi_ps_desired(1, true, SHENG_WIFI_LINK_SETTLE_FAST_MS, true, false));
++    CHECK(!sheng_wifi_ps_desired(1, true, SHENG_WIFI_LINK_SETTLE_MS - 1, false, false));
++    CHECK(sheng_wifi_ps_desired(1, true, SHENG_WIFI_LINK_SETTLE_MS, false, false));
++    CHECK(!sheng_wifi_ps_desired(1, true, 60000, true, true));
++    // Mode 2 forces PS post-settle even if daemon requests off.
++    CHECK(sheng_wifi_ps_desired(2, true, SHENG_WIFI_LINK_SETTLE_FAST_MS, true, true));
++}
++
+ int main(void)
+ {
+     a_network_long_unheard_is_not_handed_out();
+@@ -109,6 +182,9 @@ int main(void)
+     on_a_settled_link_channels_just_on_the_air_are_not_scanned_again();
+     a_scan_of_every_channel_counts_for_each();
+     more_channels_than_are_remembered_forget_the_oldest();
++    fast_join_dhcp_ack_shortens_settle_only_when_enabled();
++    fast_join_first_scan_prioritizes_then_falls_back();
++    power_save_ioctl_validation_and_policy();
+     printf("wifi scan policy: %u checks\n", checks);
+     return 0;
+ }
+diff --git a/scripts/build-ath12k-wifi.py b/scripts/build-ath12k-wifi.py
+index 06b330b..570f940 100644
+--- a/scripts/build-ath12k-wifi.py
++++ b/scripts/build-ath12k-wifi.py
+@@ -86,7 +86,7 @@ with ThreadPoolExecutor(8) as pool:
+ keep = {'_nw_wifi_start', '_nw_wifi_step', '_nw_wifi_stop', '_nw_wifi_stats', '_nw_wifi_set_events', '_nw_wifi_scan',
+         '_nw_wifi_scan_frequencies', '_nw_wifi_bss_count',
+         '_nw_wifi_bss_get', '_nw_wifi_connect', '_nw_wifi_disconnect', '_nw_wifi_tx', '_nw_wifi_status_get', '_nw_wifi_where',
+-        '_nw_wifi_power',
++        '_nw_wifi_power', '_nw_wifi_set_power_save', '_nw_wifi_get_power_save', '_nw_wifi_set_scan_budget',
+         '_nw_wifi_tx_packet', '_nw_wifi_link_state',
+         '_nw_wifi_tx_reasons', '_nw_wifi_buffer_stats_get', '_nw_wifi_buffer_pool_configure', '_nw_wifi_buffer_pool_trim',
+         '_nw_wifi_irq_mode', '_nw_wifi_irq_pending', '_nw_wifi_wait_ms', '_nw_wifi_poll'}

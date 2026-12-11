@@ -1,0 +1,41 @@
+diff --git a/package/AppleARMBacklight.cpp b/package/AppleARMBacklight.cpp
+--- a/package/AppleARMBacklight.cpp
++++ b/package/AppleARMBacklight.cpp
+@@ -67,6 +67,14 @@
+ volatile uint64_t gRequest;
+ // 1 while the keyboard cover's lid is closed (sheng_backlight_lid): the level written to the panel is none (LidClamshell.h).
+ volatile uint32_t gLidClosed;
++// Display-off gate hook into GopFramebuffer (weak: inert when GopFramebuffer lacks the gate).
++extern "C" void sheng_display_power(bool on) __attribute__((weak_import));
++volatile uint32_t gPanelDark;
++void notifyDisplayPower(bool dark) {
++    if (!sheng_display_power) return;
++    const uint32_t next = dark ? 1u : 0u;
++    if (__atomic_exchange_n(&gPanelDark, next, __ATOMIC_ACQ_REL) != next) sheng_display_power(!dark);
++}
+ // The lid timer of the running service, armed by sheng_backlight_lid to apply the lid on the work loop.
+ IOTimerEventSource *volatile gLidTimer;
+ // 1 from the system's will-sleep notification (macOS platform sleep) until the display shows frames again after the wake
+@@ -289,6 +297,8 @@
+         gWakeFrames = shownFrames(counted);
+         gWakeAt = now();
+         __atomic_store_n(&gWaking, 1u, __ATOMIC_RELEASE);
++        // Wake the display pipeline before backlight ramps so LidClamshell's 2-frame wake check never deadlocks on display-off-gate>=2.
++        if (!__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) notifyDisplayPower(false);
+         IOLog("sheng backlight: system awake, panel waits for the display\n");
+         if (IOTimerEventSource *timer = gWakeTimer) timer->setTimeoutMS(20);
+         else {__atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE); __atomic_store_n(&gSystemAsleep, 0u, __ATOMIC_RELEASE);
+@@ -297,8 +307,11 @@
+     }
+ #endif
+     void setLevel(uint32_t value) {
+-        target = lid_backlight_level(value, lid_backlight_dark(__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0,
+-                                                              __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0));
++        const bool lidClosed = __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0;
++        const bool asleep = __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0;
++        const bool waking = __atomic_load_n(&gWaking, __ATOMIC_ACQUIRE) != 0;
++        target = lid_backlight_level(value, lid_backlight_dark(lidClosed, asleep));
++        notifyDisplayPower(target == 0 && !(waking && !lidClosed));
+         kick(0); kick(1);
+         armTick();
+     }

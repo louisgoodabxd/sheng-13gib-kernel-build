@@ -1,0 +1,143 @@
+diff --git a/package/TouchLid.h b/package/TouchLid.h
+index 637a1a6..bfca2ce 100644
+--- a/package/TouchLid.h
++++ b/package/TouchLid.h
+@@ -33,4 +33,15 @@ static inline enum touch_lid_action touch_lid_gate_step(struct touch_lid_gate *g
+     return TouchLidDrop;
+ }
+ 
++// A frame's contact count refreshes the controller's 3 s doze timer. A cover closed over the screen presses the panel, so the
++// controller keeps reporting phantom contacts (~120/s); with `touch-lid-suppress=1` those must not count as a finger or the
++// controller never dozes.
++static inline bool touch_lid_contact_counts(bool suppress, bool closed) {return !(suppress && closed);}
++// While phantom frames keep waking the controller, an outstanding doze request is re-armed once per doze period (TouchProbe.cpp),
++// so a closed cover does not leave it awake for good.
++static inline bool touch_doze_reask(bool phantom, uint64_t sinceRequest, uint64_t period) {return phantom && sinceRequest >= period;}
++// Transitioning from suppressed closed cover back to open must refresh the idle timer so opening the lid never immediately fires
++// a stale doze command before the user touches the screen.
++static inline bool touch_lid_resume_reset(bool prevPhantom, bool curPhantom) {return prevPhantom && !curPhantom;}
++
+ #endif
+diff --git a/package/TouchProbe.cpp b/package/TouchProbe.cpp
+index 0812ade..1a4e54d 100644
+--- a/package/TouchProbe.cpp
++++ b/package/TouchProbe.cpp
+@@ -39,6 +39,8 @@ char native_touch_trace[8][120];
+ volatile uint32_t native_touch_loop_step;
+ volatile uint32_t native_touch_stage_req, native_touch_stage_done, native_touch_step, native_touch_frames,
+     native_touch_valid, native_touch_contacts, native_touch_hid_reports;
++// Frames under a closed cover whose phantom contacts were suppressed from refreshing the doze timer (`touch-lid-suppress=1`).
++volatile uint32_t native_touch_lid_skips;
+ volatile int native_touch_error;
+ volatile int native_touch_last_x = -1, native_touch_last_y = -1;
+ // Latest finger set for the HID digitizer source (see NativeHidInput); sequence is odd while being written.
+@@ -451,6 +453,8 @@ volatile bool gScriptedDown;
+ // later frames are dropped, so the cover lying on the glass does not flood WindowServer.
+ touch_lid_gate gTouchLidGate = TOUCH_LID_GATE_INIT;
+ #endif
++// `touch-lid-suppress=1`: the cover's phantom contacts no longer refresh the 3 s doze timer (TouchLid.h). Default OFF.
++static bool gLidSuppress;
+ void publish(unsigned count, const nvt_contact *c) {
+ #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+     if (&native_keyboard_lid_closed) {
+@@ -864,12 +868,14 @@ static void touchThread(void *, wait_result_t) {
+         // frame, the TLMM raises its summary interrupt (SPI 208), the handler acknowledges it and wakes this thread, which then reads the frame. Nothing
+         // wakes while nobody touches the panel. The earlier loop polled the frame counter every 2 ms (int-185: 93 of 300 s of CPU); touch-poll=1
+         // brings that back for diagnosis only, and it is also the fallback if the interrupt cannot be armed (then native_touch_irq_stats[0] says 2).
+-        unsigned pollOnly = 0;
++        unsigned pollOnly = 0, lidSuppress = 0;
+         PE_parse_boot_argn("touch-poll", &pollOnly, sizeof pollOnly);
++        PE_parse_boot_argn("touch-lid-suppress", &lidSuppress, sizeof lidSuppress);
++        gLidSuppress = lidSuppress != 0;
+         initPathTrace();
+-        uint64_t dozeAfter = 0, lastContact = mach_absolute_time(), lastWake = lastContact;
++        uint64_t dozeAfter = 0, lastContact = mach_absolute_time(), lastWake = lastContact, lastDozeAt = 0;
+         nanoseconds_to_absolutetime(3000000000ull, &dozeAfter);
+-        bool dozeAsked = false;
++        bool dozeAsked = false, prevLidPhantom = false;
+         const bool irqArmed = !pollOnly && armTouchIrq(*s);
+         armSpiEngineIrq(*s);
+         uint32_t seen = gTouchIrqEvents;
+@@ -880,6 +886,13 @@ static void touchThread(void *, wait_result_t) {
+                 else thread_block(THREAD_CONTINUE_NULL);
+                 seen = gTouchIrqEvents;
+             }
++            // Read the hall word once per wake. Phantom contacts under a closed cover must not count as a finger (TouchLid.h);
++            // the publish() gate still drops their HID reports.
++            const bool lidClosed = &native_keyboard_lid_closed &&
++                touch_lid_closed_word(__atomic_load_n(&native_keyboard_lid_closed, __ATOMIC_ACQUIRE));
++            const bool lidPhantom = !touch_lid_contact_counts(gLidSuppress, lidClosed && !gScriptedDown);
++            if (touch_lid_resume_reset(prevLidPhantom, lidPhantom)) {lastContact = mach_absolute_time(); dozeAsked = false;}
++            prevLidPhantom = lidPhantom;
+             native_touch_cost[0] = native_touch_cost[0] + 1;
+             for (;;) {   // every frame that is ready now
+                 native_touch_loop_step = 1;
+@@ -944,7 +957,8 @@ static void touchThread(void *, wait_result_t) {
+                 native_touch_hold[13] = static_cast<uint32_t>(s->core->reference_frames);
+                 native_touch_loop_step = 7;
+                 native_touch_frames = native_touch_frames + 1;
+-                if (n > 0 || gScriptedDown) {lastContact = mach_absolute_time(); dozeAsked = false;}
++                if (lidPhantom && n > 0) native_touch_lid_skips = native_touch_lid_skips + 1;
++                else if (n > 0 || gScriptedDown) {lastContact = mach_absolute_time(); dozeAsked = false;}
+                 if (n > 0 || (n == 0 && !gScriptedDown)) {
+                     native_touch_contacts = static_cast<uint32_t>(n);
+                     if (n > 0) {native_touch_last_x = out[0].x; native_touch_last_y = out[0].y;}
+@@ -981,12 +995,15 @@ static void touchThread(void *, wait_result_t) {
+                 // After every wake, whatever it announced. A wake after a silence is the controller coming out of doze: the three
+                 // seconds count from there, so the frames before the finger's first one do not send it back.
+                 const uint64_t now = mach_absolute_time();
+-                if (now - lastWake >= dozeAfter) {lastContact = now; dozeAsked = false;}
++                if (now >= lastWake && now - lastWake >= dozeAfter && !lidPhantom) {lastContact = now; dozeAsked = false;}
+                 lastWake = now;
+                 if (dozeAsked) {
+                     native_touch_doze[2] = native_touch_doze[2] + 1;
+-                } else if (now - lastContact >= dozeAfter && !gScriptedDown) {
++                    const uint64_t sinceDoze = now >= lastDozeAt ? now - lastDozeAt : 0;
++                    if (touch_doze_reask(lidPhantom, sinceDoze, dozeAfter)) dozeAsked = false;
++                } else if (now >= lastContact && now - lastContact >= dozeAfter && !gScriptedDown) {
+                     dozeAsked = true;
++                    lastDozeAt = now;
+                     native_touch_doze[0] = native_touch_doze[0] + 1; native_touch_doze[2] = 0;
+                     if (nvt_set_custom_cmd(&s->chip, 0x01, 0x02)) native_touch_doze[1] = native_touch_doze[1] + 1;
+                 }
+diff --git a/package/tests/touch_lid_host.c b/package/tests/touch_lid_host.c
+index dfb78b2..c5535a0 100644
+--- a/package/tests/touch_lid_host.c
++++ b/package/tests/touch_lid_host.c
+@@ -48,6 +48,27 @@ static void lid_state_word(void)
+     CHECK(!touch_lid_closed_word(2));
+ }
+ 
++static void phantom_contacts_do_not_count(void)
++{
++    CHECK(!touch_lid_contact_counts(true, true));
++    CHECK(touch_lid_contact_counts(true, false));
++    CHECK(touch_lid_contact_counts(false, true));
++    CHECK(touch_lid_contact_counts(false, false));
++}
++
++static void doze_reask_and_resume_reset(void)
++{
++    const uint64_t period = 3000000000ull;
++    CHECK(!touch_doze_reask(false, period + 1, period));
++    CHECK(!touch_doze_reask(true, 0, period));
++    CHECK(!touch_doze_reask(true, period - 1, period));
++    CHECK(touch_doze_reask(true, period, period));
++    CHECK(touch_lid_resume_reset(true, false));
++    CHECK(!touch_lid_resume_reset(false, false));
++    CHECK(!touch_lid_resume_reset(false, true));
++    CHECK(!touch_lid_resume_reset(true, true));
++}
++
+ int main(void)
+ {
+     open_passes();
+@@ -55,6 +76,8 @@ int main(void)
+     opening_passes_and_closing_again_lifts_again();
+     closed_at_first_frame_lifts();
+     lid_state_word();
++    phantom_contacts_do_not_count();
++    doze_reask_and_resume_reset();
+     printf("checks %u\n", checks);
+     return 0;
+ }

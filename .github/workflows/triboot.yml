@@ -1,16 +1,14 @@
 name: Sheng triboot build
 
 # Builds the three tri-boot artifacts on a macOS runner with the upstream
-# (mccding/UniXNU-xiaomipad6spro) tooling and our pinned core/device/uefi checkouts:
+# (louisgoodabxd/UniXNU-xiaomipad6spro) tooling and pinned core/device/uefi checkouts:
 #   1. SILICIUM_UEFI.fd  — EDK II firmware (-D FD_BASE=0xa7100000 -D FD_SIZE=0x300000)
-#   2. selector.bin      — bare-metal pre-UEFI selector (firmware/selector)
+#      with source-level 16 GiB DarwinBoot 0x4000 alignment + post-EBS reclaim +
+#      MemoryMapLib 13 GiB static fallback + ShengBootFlag self-heal (0xA4->0xA1->0x00)
+#   2. selector.bin      — bare-metal pre-UEFI selector (menu-first source fix, 19,873 host tests)
 #   3. boot-triboot.img  — pack_triboot.py(stock boot.img + selector + BootShim+FD)
 # The stock 96 MiB boot.img comes from the release asset of the same repository
 # (tag `triboot-inputs-20261209`), pinned by sha256; nothing large is committed.
-#
-# The tree/package + tree/drivers/DarwinBoot PACKAGES_PATH entries the DSC needs are
-# materialised by the core `unixnu tree` step, which resolves the same OS
-# profile/defconfig pair the FD build uses (macos-27.3-26C5035r / sheng_macos).
 
 on:
   workflow_dispatch:
@@ -101,6 +99,34 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
+
+      - name: Apply source-level 16 GiB DarwinBoot, MemoryMapLib, BootFlag/selector, and ADT guard patches
+        run: |
+          set -euxo pipefail
+          p="$PWD/build/triboot-patches"
+          git -C core submodule update --init -- drivers/DarwinBoot
+
+          git -C tool apply --check --whitespace=error "$p/selector-bootflag-menu-first-9d92edc.patch"
+          git -C tool apply --whitespace=error "$p/selector-bootflag-menu-first-9d92edc.patch"
+
+          git -C core apply --check --whitespace=error "$p/devicetree-16g-guard-d830d23.patch"
+          git -C core apply --whitespace=error "$p/devicetree-16g-guard-d830d23.patch"
+
+          git -C core/drivers/DarwinBoot apply --check --whitespace=error "$p/darwinboot-16g-aligned-8544957.patch"
+          git -C core/drivers/DarwinBoot apply --whitespace=error "$p/darwinboot-16g-aligned-8544957.patch"
+
+          git -C uefi-sheng apply --check --whitespace=error "$p/uefi-sheng-memmap-16g-e0dcc11.patch"
+          git -C uefi-sheng apply --whitespace=error "$p/uefi-sheng-memmap-16g-e0dcc11.patch"
+
+      - name: Host-test patched DarwinBoot, selector bootflag, and MemoryMapLib (fail-fast with Apple clang)
+        env:
+          CC: /usr/bin/clang
+        run: |
+          set -euxo pipefail
+          # Runs BEFORE Homebrew llvm@22 enters GITHUB_PATH so Apple /usr/bin/clang (with macOS SDK sysroot) is used.
+          python3 build/triboot-patches/run-darwinboot-host-tests.py core/drivers/DarwinBoot
+          make -C tool/firmware/selector CC=/usr/bin/clang test
+          python3 uefi-sheng/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/Test/test_memory_map.py
 
       - name: Restore verified Sheng fastboot inputs
         id: firmware-inputs
@@ -203,21 +229,8 @@ jobs:
       - name: Build selector.bin
         run: |
           set -euxo pipefail
-          # No one-shot flag must fall through to the UEFI menu instead of Android,
-          # otherwise SDAM 0xA4 hides the menu until the persistent flag is changed.
-          # One-shot ONCE_ANDROID / ONCE_MACOS and volume-up still win above this.
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path('tool/firmware/selector/bootflag.h')
-          t = p.read_text(encoding='utf-8')
-          old = '\t\tandroid = (v & PIANO_BOOTFLAG_DEFAULT_ANDROID) != 0;'
-          new = '\t\tandroid = 0; /* no one-shot pending: enter the menu */'
-          assert old in t, 'selector bootflag anchor missing'
-          p.write_text(t.replace(old, new), encoding='utf-8', newline='')
-          print('PASS selector falls back to the menu')
-          PY
           make -C tool/firmware/selector clean
-          make -C tool/firmware/selector \
+          make -C tool/firmware/selector all check-relocs \
             AARCH64_CC=aarch64-unknown-linux-gnu-gcc \
             AARCH64_LD=aarch64-unknown-linux-gnu-ld \
             AARCH64_OBJCOPY=aarch64-unknown-linux-gnu-objcopy \
@@ -234,35 +247,10 @@ jobs:
           ls -ld out/sheng/*/*/tree out/sheng/*/*/tree/package out/sheng/*/*/tree/drivers/DarwinBoot
           ls out/sheng/*/*/tree/package/UniXNUPkg | head -5
           ls out/sheng/*/*/tree/drivers/DarwinBoot/DarwinBootPkg | head -5
-
-      - name: Raise the DarwinBoot window bound and the high-bank descriptor to 16 GiB
-        run: |
-          set -euxo pipefail
-          git -C core submodule update --init -- drivers/DarwinBoot
-          python3 - <<'PY'
-          from pathlib import Path
-          ws = Path.cwd()
-
-          # (a) ADT window parser bound: 8 GiB -> 16 GiB (2 MiB alignment unchanged).
-          w = ws / 'core/drivers/DarwinBoot/DarwinBootPkg/Driver/WindowSize.h'
-          t = w.read_text(encoding='utf-8')
-          old = 'size <= 0x200000000ULL'
-          new = 'size <= 0x400000000ULL'
-          assert old in t, 'WindowSize anchor missing'
-          w.write_text(t.replace(old, new), encoding='utf-8', newline='')
-
-          # (b) one conventional run that can hold the 13 GiB window:
-          #     0x8C0000000 + 0x340000000 ends at uefi_high_ram_max_end 0xC00000000.
-          m = ws / 'uefi-sheng/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c'
-          t = m.read_text(encoding='utf-8')
-          old = ('{"DRAM bank 1 high", 0x8C0000000, 0x140000000, AddMem, SYS_MEM, '
-                 'SYS_MEM_CAP, Conv, WRITE_BACK_XN},')
-          new = ('{"DRAM bank 1 high", 0x8C0000000, 0x340000000, AddMem, SYS_MEM, '
-                 'SYS_MEM_CAP, Conv, WRITE_BACK_XN},')
-          assert old in t, 'MemoryMapLib anchor missing'
-          m.write_text(t.replace(old, new), encoding='utf-8', newline='')
-          print('PASS 16 GiB window + high bank')
-          PY
+          # Prove tree/drivers/DarwinBoot points at our patched 16 GiB aligned DarwinBoot.
+          for f in DarwinBootPkg/Driver/DarwinBoot.c DarwinBootPkg/Driver/WindowSize.h; do
+            cmp "drivers/DarwinBoot/$f" out/sheng/*/*/tree/drivers/DarwinBoot/"$f"
+          done
 
       - name: Build SILICIUM_UEFI.fd
         working-directory: tool
@@ -330,7 +318,7 @@ jobs:
           print(f'PASS UEFI: {result}')
           PY
 
-      - name: Pack boot-triboot.img
+      - name: Pack and verify boot-triboot.img
         run: |
           set -euxo pipefail
           mkdir -p artifacts
@@ -348,17 +336,11 @@ jobs:
             --uefi-payload artifacts/uefi-payload.bin \
             -o artifacts/boot-triboot.img
           python3 tool/tooling/firmware/pack_triboot.py verify artifacts/boot-triboot.img
-          python3 - <<'PY'
-          from pathlib import Path
-
-          image = Path('artifacts/boot-triboot.img').read_bytes()
-          names = [line.split()[0] for line in Path('uefi-sheng/triboot-dxe.txt').read_bytes().splitlines()]
-          for name in names:
-              if name not in image:
-                  raise SystemExit(f'Boot image missing raw firmware inventory entry: {name.decode()}')
-          if b'ShengBootGuardDxe' in image:
-              raise SystemExit('Forbidden ShengBootGuardDxe string in boot image')
-          PY
+          python3 build/triboot-patches/verify-triboot-ci.py \
+            artifacts/boot-triboot.img \
+            --stock-boot stock-boot.img \
+            --require-16g \
+            --require-bootflag
           cp stock-boot.img artifacts/stock-boot.img
           (cd artifacts && shasum -a 256 SILICIUM_UEFI.fd selector.bin boot-triboot.img) > artifacts/SHA256SUMS.txt
           cat artifacts/SHA256SUMS.txt

@@ -1,0 +1,15 @@
+diff --git a/scripts/unixnu/devicetree.py b/scripts/unixnu/devicetree.py
+index 7b8d5af..8017bdc 100644
+--- a/scripts/unixnu/devicetree.py
++++ b/scripts/unixnu/devicetree.py
+@@ -318,8 +318,8 @@ def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon
+         raise Error('Pass --unique-chip-id HEX for this board')
+     if options.get('owned_memory_size'):
+         size = int(str(options['owned_memory_size']), 0)
+-        if not 0x10000000 <= size <= 0x200000000 or size % 0x200000:
+-            raise Error('Owned memory must be 256 MiB to 8 GiB in 2 MiB steps')
++        if not 0x10000000 <= size <= 0x400000000 or size % 0x200000:
++            raise Error('Owned memory must be 256 MiB to 16 GiB in 2 MiB steps')
+         chosen.append(('darwinboot-memory-size', struct.pack('<Q', size)))
+     if options.get('root_match_volume_uuid'):
+         volume = str(uuid.UUID(options['root_match_volume_uuid'])).upper()

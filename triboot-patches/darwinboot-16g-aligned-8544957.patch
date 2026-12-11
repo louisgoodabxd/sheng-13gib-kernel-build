@@ -1,0 +1,544 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index 0417112..99ebe4b 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -23,6 +23,12 @@
+ // below still bounds the kernel with everything placed after it.
+ #define KERNEL_LIMIT SIZE_256MB
+ #define MAX_SEGMENTS 64
++#define MAX_EXCLUDED_RANGES 4096
++
++typedef struct {
++  UINT64  Base;
++  UINT64  Size;
++} EXCLUDED_RANGE;
+ 
+ typedef struct {
+   UINT64  Address;
+@@ -270,7 +276,7 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
+ 
+ STATIC
+ BOOLEAN
+-AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked)
++AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, UINTN *ExcludedOffset, UINTN *ExcludedSlots, BOOLEAN *KeepPacked)
+ {
+   UINT32 Properties;
+   UINT32 Children;
+@@ -282,6 +288,8 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+   UINTN  AddonCandidate;
+   UINTN  PolicyCandidate;
+   UINTN  MemoryCandidate;
++  UINTN  ExcludedCandidate;
++  UINTN  ExcludedLength;
+   CONST UINT8 *Name;
+   UINTN  NameLength;
+ 
+@@ -292,6 +300,8 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+   AddonCandidate = MAX_UINTN;
+   PolicyCandidate = MAX_UINTN;
+   MemoryCandidate = MAX_UINTN;
++  ExcludedCandidate = MAX_UINTN;
++  ExcludedLength = 0;
+   if ((Depth > 64) || (Size - *Offset < 8)) { return FALSE; }
+   Properties = U32 (Data + *Offset);
+   Children = U32 (Data + *Offset + 4);
+@@ -333,6 +343,12 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+       if ((MemoryCandidate != MAX_UINTN) || (Length != 8)) { return FALSE; }
+       MemoryCandidate = *Offset;
+     }
++    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "darwinboot-memory-excluded") == 0) {
++      if ((ExcludedCandidate != MAX_UINTN) || (Length < 16) || ((Length & 15) != 0) ||
++          (Length > MAX_EXCLUDED_RANGES * 16)) { return FALSE; }
++      ExcludedCandidate = *Offset;
++      ExcludedLength = Length;
++    }
+     *Offset += Length;
+     if (ALIGN_VALUE (*Offset, 4) > Size) { return FALSE; }
+     *Offset = ALIGN_VALUE (*Offset, 4);
+@@ -362,9 +378,14 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+     *WindowSize = U64 (Data + MemoryCandidate);
+     if (!DarwinWindowSizeValid (*WindowSize)) { return FALSE; }
+   }
++  if (ExcludedCandidate != MAX_UINTN) {
++    if ((Path != 1) || (*ExcludedOffset != MAX_UINTN)) { return FALSE; }
++    *ExcludedOffset = ExcludedCandidate;
++    *ExcludedSlots = ExcludedLength / 16;
++  }
+   if (Children > (Size - *Offset) / 8) { return FALSE; }
+   for (Index = 0; Index < Children; Index++) {
+-    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, WindowSize, KeepPacked)) { return FALSE; }
++    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, WindowSize, ExcludedOffset, ExcludedSlots, KeepPacked)) { return FALSE; }
+   }
+   return TRUE;
+ }
+@@ -493,9 +514,49 @@ DiagDraw (CONST CHAR16 *Text, UINTN Row)
+   }
+ }
+ 
++STATIC
++BOOLEAN
++IsUsableAfterEbs (UINT32 Type)
++{
++  return (Type == EfiConventionalMemory) ||
++         (Type == EfiBootServicesCode) ||
++         (Type == EfiBootServicesData) ||
++         (Type == EfiLoaderCode) ||
++         (Type == EfiLoaderData);
++}
++
++// Compute the lowest address >= Start whose low 21 bits match Kernel->Base so
++// XNU's 2 MiB L2 bootstrap block mappings keep (VirtualBase ^ PhysicalBase) & 0x1fffff == 0.
++STATIC
++BOOLEAN
++AlignCandidate (UINT64 Start, UINT64 LowAlign, UINT64 *Out)
++{
++  UINT64 BaseBlock = Start & ~(UINT64)(BLOCK_SIZE - 1);
++  UINT64 Candidate = BaseBlock + LowAlign;
++
++  if (Candidate < Start) {
++    if (Candidate > MAX_UINT64 - BLOCK_SIZE) { return FALSE; }
++    Candidate += BLOCK_SIZE;
++  }
++  *Out = Candidate;
++  return TRUE;
++}
++
+ STATIC
+ EFI_STATUS
+-AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address)
++AllocateWindow (
++  KERNEL                *Kernel,
++  UINT64                WindowSize,
++  UINT64                UsedBound,
++  EXCLUDED_RANGE        *Excluded,
++  UINTN                 ExcludedSlots,
++  EFI_PHYSICAL_ADDRESS  *Address,
++  UINT64                *AllocatedBytes,
++  UINT64                *OutWindowSize,
++  UINT64                *OutActualSize,
++  UINT64                *OutFlushSize,
++  UINTN                 *OutExcludedCount
++  )
+ {
+   EFI_MEMORY_DESCRIPTOR *Map;
+   EFI_MEMORY_DESCRIPTOR *Descriptor;
+@@ -510,27 +571,236 @@ AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address
+   UINT64                BestStart;
+   UINT64                BestBytes;
+   UINT64                RunBytes;
++  UINT64                LowAlign;
++  UINT64                HeadReserve;
++  UINT64                HeadTotal;
+ 
+   *Address = 0;
++  *AllocatedBytes = 0;
++  *OutWindowSize = WindowSize;
++  *OutActualSize = WindowSize;
++  *OutFlushSize = WindowSize;
++  *OutExcludedCount = 0;
+   Map = NULL;
+   Capacity = 0;
+   BestStart = 0;
+   BestBytes = 0;
++  LowAlign = Kernel->Base & (BLOCK_SIZE - 1);
+   Status = GetMap (&Map, &Capacity, &Size, &Key, &Stride);
+   if (EFI_ERROR (Status)) { if (Map != NULL) { FreePool (Map); } return Status; }
+   Status = EFI_OUT_OF_RESOURCES;
++
++  // Pass 1: exact upstream fast path when one EfiConventionalMemory run fits the full aligned window.
+   for (Offset = 0; Offset + Stride <= Size; Offset += Stride) {
+     Descriptor = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Offset);
+-    if ((Descriptor->Type != EfiConventionalMemory) || (Descriptor->NumberOfPages == 0)) { continue; }
++    if ((Descriptor->Type != EfiConventionalMemory) || (Descriptor->NumberOfPages == 0) ||
++        (Descriptor->NumberOfPages > (MAX_UINT64 - Descriptor->PhysicalStart) / EFI_PAGE_SIZE)) { continue; }
+     End = RunEnd (Map, Size, Stride, Descriptor->PhysicalStart,
+                   Descriptor->PhysicalStart + EFI_PAGES_TO_SIZE (Descriptor->NumberOfPages));
+     RunBytes = End - Descriptor->PhysicalStart;
+     if (RunBytes > BestBytes) { BestBytes = RunBytes; BestStart = Descriptor->PhysicalStart; }
+-    Candidate = ALIGN_VALUE (Descriptor->PhysicalStart, BLOCK_SIZE) + (Kernel->Base & (BLOCK_SIZE - 1));
+-    if ((Candidate < Descriptor->PhysicalStart) || (End < Candidate) || (End - Candidate < WindowSize)) { continue; }
++    if (!AlignCandidate (Descriptor->PhysicalStart, LowAlign, &Candidate) ||
++        (End < Candidate) || (End - Candidate < WindowSize)) { continue; }
+     Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (WindowSize), &Candidate);
+-    if (!EFI_ERROR (Status)) { *Address = Candidate; break; }
++    if (!EFI_ERROR (Status)) {
++      *Address = Candidate;
++      *AllocatedBytes = WindowSize;
++      *OutWindowSize = WindowSize;
++      *OutActualSize = WindowSize;
++      *OutFlushSize = WindowSize;
++      *OutExcludedCount = 0;
++      break;
++    }
+   }
++
++  // Pass 2 & Pass 3: exact-fit high DRAM bank where aligning Candidate by LowAlign (e.g. +0x4000
++  // for Kernel.Base 0xfffffff007004000) or top-down BootServices/Loader allocations shorten the raw
++  // Conventional run below WindowSize. Reserve the contiguous Conventional head (loaded image +
++  // XNU's ARM_VM_EXCLUDED_RESERVE = max(WindowSize/64, 32 MiB)) and reclaim BootServices/Loader
++  // pages after ExitBootServices.
++  //   Pass 2 (AllowMidHoles == FALSE): prefers a single contiguous post-EBS bank with ZERO mid-bank
++  //     holes (only a <= LowAlign tail overhang), so we never span an inter-bank SError/MMIO gap
++  //     like 0x8B9000000..0x8C0000000 when a clean 13 GiB high bank exists at 0x8C0000000.
++  //   Pass 3 (AllowMidHoles == TRUE, requires Excluded != NULL): allows mid-bank reserved holes or
++  //     multi-bank spanning, selecting the candidate with minimum ExcludedBytes (maximum usable RAM).
++  HeadReserve = (WindowSize / 64 > SIZE_32MB) ? (WindowSize / 64) : SIZE_32MB;
++  if (EFI_ERROR (Status) && (UsedBound <= WindowSize) && (HeadReserve <= WindowSize - UsedBound)) {
++    HeadTotal = ALIGN_VALUE (UsedBound + HeadReserve, BLOCK_SIZE);
++    if ((HeadTotal >= UsedBound + HeadReserve) && (HeadTotal <= WindowSize)) {
++      UINTN Pass;
++      for (Pass = 0; (Pass < 2) && EFI_ERROR (Status); Pass++) {
++        BOOLEAN AllowMidHoles = (Pass == 1);
++        BOOLEAN HaveBest = FALSE;
++        UINT64  BestCand = 0;
++        UINT64  BestExclBytes = MAX_UINT64;
++        UINT64  BestLastUsable = 0;
++        UINT64  BestFirstExcl = 0;
++        UINTN   BestCount = MAX_UINTN;
++
++        if (AllowMidHoles && (Excluded == NULL)) { continue; }
++
++        for (Offset = 0; Offset + Stride <= Size; Offset += Stride) {
++          UINT64  WindowEnd;
++          UINT64  Cursor;
++          UINT64  LastUsableEnd;
++          UINT64  FirstExcluded;
++          UINT64  ExcludedBytes;
++          UINTN   Count;
++          BOOLEAN Valid;
++
++          Descriptor = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Offset);
++          if ((Descriptor->Type != EfiConventionalMemory) || (Descriptor->NumberOfPages == 0) ||
++              (Descriptor->NumberOfPages > (MAX_UINT64 - Descriptor->PhysicalStart) / EFI_PAGE_SIZE)) { continue; }
++          End = RunEnd (Map, Size, Stride, Descriptor->PhysicalStart,
++                        Descriptor->PhysicalStart + EFI_PAGES_TO_SIZE (Descriptor->NumberOfPages));
++          if (!AlignCandidate (Descriptor->PhysicalStart, LowAlign, &Candidate) ||
++              (Candidate > MAX_UINT64 - WindowSize) ||
++              (End < Candidate) || (End - Candidate < HeadTotal)) { continue; }
++
++          WindowEnd = Candidate + WindowSize;
++          Cursor = Candidate;
++          LastUsableEnd = Candidate;
++          FirstExcluded = WindowEnd;
++          ExcludedBytes = 0;
++          Count = 0;
++          Valid = TRUE;
++
++          while (Cursor < WindowEnd) {
++            UINT64 BestEnd = Cursor;
++            UINT64 NextStart = WindowEnd;
++            UINTN  Scan;
++
++            for (Scan = 0; Scan + Stride <= Size; Scan += Stride) {
++              EFI_MEMORY_DESCRIPTOR *D = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Scan);
++              UINT64                DStart;
++              UINT64                DEnd;
++              UINT64                Clamped;
++
++              if (!IsUsableAfterEbs (D->Type) || (D->NumberOfPages == 0) ||
++                  (D->NumberOfPages > (MAX_UINT64 - D->PhysicalStart) / EFI_PAGE_SIZE)) { continue; }
++              DStart = D->PhysicalStart;
++              DEnd = DStart + EFI_PAGES_TO_SIZE (D->NumberOfPages);
++              if ((DStart <= Cursor) && (DEnd > Cursor)) {
++                Clamped = (DEnd < WindowEnd) ? DEnd : WindowEnd;
++                if (Clamped > BestEnd) { BestEnd = Clamped; }
++              } else if ((DStart > Cursor) && (DStart < NextStart)) {
++                NextStart = DStart;
++              }
++            }
++
++            if (BestEnd > Cursor) {
++              LastUsableEnd = BestEnd;
++              Cursor = BestEnd;
++            } else if (NextStart < WindowEnd) {
++              UINT64 Gap = NextStart - Cursor;
++              if (!AllowMidHoles || (Cursor < Candidate + HeadTotal) ||
++                  (Excluded == NULL) || (Count >= ExcludedSlots)) {
++                Valid = FALSE;
++                break;
++              }
++              Count++;
++              if (FirstExcluded == WindowEnd) { FirstExcluded = Cursor; }
++              ExcludedBytes += Gap;
++              Cursor = NextStart;
++            } else {
++              UINT64 TailGap = WindowEnd - Cursor;
++              if (TailGap > LowAlign) {
++                Valid = FALSE;
++                break;
++              }
++              if (Excluded != NULL) {
++                if (Count >= ExcludedSlots) { Valid = FALSE; break; }
++                Count++;
++              } else if ((Count != 0) || (FirstExcluded != WindowEnd) ||
++                         (LastUsableEnd - Candidate < HeadTotal) ||
++                         (LastUsableEnd - Candidate <= BLOCK_SIZE)) {
++                Valid = FALSE;
++                break;
++              }
++              if (FirstExcluded == WindowEnd) { FirstExcluded = Cursor; }
++              ExcludedBytes += TailGap;
++              Cursor = WindowEnd;
++            }
++          }
++
++          if (!Valid || (ExcludedBytes > WindowSize / 4)) { continue; }
++          if (!HaveBest || (ExcludedBytes < BestExclBytes) ||
++              ((ExcludedBytes == BestExclBytes) && (Count < BestCount))) {
++            HaveBest = TRUE;
++            BestCand = Candidate;
++            BestExclBytes = ExcludedBytes;
++            BestLastUsable = LastUsableEnd;
++            BestFirstExcl = FirstExcluded;
++            BestCount = Count;
++          }
++        }
++
++        if (HaveBest) {
++          Candidate = BestCand;
++          Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (HeadTotal), &Candidate);
++          if (!EFI_ERROR (Status)) {
++            if (Excluded != NULL) {
++              // Materialize the winning candidate's exact excluded ranges into Excluded[].
++              UINT64 WindowEnd = BestCand + WindowSize;
++              UINT64 Cursor = BestCand;
++              UINTN  Written = 0;
++
++              while (Cursor < WindowEnd) {
++                UINT64 BestEnd = Cursor;
++                UINT64 NextStart = WindowEnd;
++                UINTN  Scan;
++
++                for (Scan = 0; Scan + Stride <= Size; Scan += Stride) {
++                  EFI_MEMORY_DESCRIPTOR *D = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Scan);
++                  UINT64                DStart;
++                  UINT64                DEnd;
++                  UINT64                Clamped;
++
++                  if (!IsUsableAfterEbs (D->Type) || (D->NumberOfPages == 0) ||
++                      (D->NumberOfPages > (MAX_UINT64 - D->PhysicalStart) / EFI_PAGE_SIZE)) { continue; }
++                  DStart = D->PhysicalStart;
++                  DEnd = DStart + EFI_PAGES_TO_SIZE (D->NumberOfPages);
++                  if ((DStart <= Cursor) && (DEnd > Cursor)) {
++                    Clamped = (DEnd < WindowEnd) ? DEnd : WindowEnd;
++                    if (Clamped > BestEnd) { BestEnd = Clamped; }
++                  } else if ((DStart > Cursor) && (DStart < NextStart)) {
++                    NextStart = DStart;
++                  }
++                }
++                if (BestEnd > Cursor) {
++                  Cursor = BestEnd;
++                } else if (NextStart < WindowEnd) {
++                  Excluded[Written].Base = Cursor;
++                  Excluded[Written].Size = NextStart - Cursor;
++                  Written++;
++                  Cursor = NextStart;
++                } else {
++                  Excluded[Written].Base = Cursor;
++                  Excluded[Written].Size = WindowEnd - Cursor;
++                  Written++;
++                  Cursor = WindowEnd;
++                }
++              }
++              *Address = BestCand;
++              *AllocatedBytes = HeadTotal;
++              *OutWindowSize = WindowSize;
++              *OutActualSize = WindowSize - BestExclBytes;
++              *OutFlushSize = BestFirstExcl - BestCand;
++              *OutExcludedCount = Written;
++            } else {
++              *Address = BestCand;
++              *AllocatedBytes = HeadTotal;
++              *OutWindowSize = BestLastUsable - BestCand;
++              *OutActualSize = BestLastUsable - BestCand;
++              *OutFlushSize = BestLastUsable - BestCand;
++              *OutExcludedCount = 0;
++            }
++          }
++        }
++      }
++    }
++  }
++
+   if (EFI_ERROR (Status)) {
+     CHAR16 Line[96];
+     UINTN  Row = 1;
+@@ -577,7 +847,15 @@ Boot (
+   UINT64                          ArgsAddress;
+   UINT64                          TreeAddress;
+   UINT64                          Used;
++  UINT64                          UsedBound;
+   UINT64                          WindowSize;
++  UINT64                          ActualSize;
++  UINT64                          AllocatedBytes;
++  UINT64                          FlushSize;
++  UINTN                           ExcludedOffset;
++  UINTN                           ExcludedSlots;
++  UINTN                           ExcludedCount;
++  EXCLUDED_RANGE                  *Excluded;
+   UINT64                          RamdiskAddress;
+   UINTN                           RamdiskOffset;
+   UINTN                           RamdiskBytes;
+@@ -634,7 +912,14 @@ Boot (
+   PolicySize = 0;
+   TreePath = NULL;
+   Map = NULL;
++  Excluded = NULL;
+   Address = 0;
++  AllocatedBytes = 0;
++  ActualSize = 0;
++  FlushSize = 0;
++  ExcludedOffset = MAX_UINTN;
++  ExcludedSlots = 0;
++  ExcludedCount = 0;
+   Capacity = 0;
+   Status = gBS->HandleProtocol (Request->Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
+   if (EFI_ERROR (Status)) { return Status; }
+@@ -657,11 +942,21 @@ Boot (
+   AddonOffset = MAX_UINTN;
+   PolicyOffset = MAX_UINTN;
+   WindowSize = 0;
++  ExcludedOffset = MAX_UINTN;
++  ExcludedSlots = 0;
+   KeepPacked = FALSE;
+-  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
++  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &ExcludedOffset, &ExcludedSlots, &KeepPacked) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
+   if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
++  if (ExcludedOffset != MAX_UINTN) {
++    for (Index = 0; Index < ExcludedSlots * 16; Index++) {
++      if (((CONST UINT8 *)Tree)[ExcludedOffset + Index] != 0) {
++        Status = EFI_COMPROMISED_DATA;
++        goto Fail;
++      }
++    }
++  }
+   if (Request->Ramdisk != NULL) {
+     if ((RamdiskOffset == MAX_UINTN) || (U64 ((UINT8 *)Tree + RamdiskOffset) != 0) ||
+         (U64 ((UINT8 *)Tree + RamdiskOffset + 8) != 0)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+@@ -722,17 +1017,28 @@ Boot (
+   }
+   Status = ReadBootVideo (Video);
+   if (EFI_ERROR (Status)) { goto Fail; }
+-  Status = AllocateWindow (&Kernel, WindowSize, &Address);
++  RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, EFI_PAGE_SIZE);
++  UsedBound = (Kernel.End - Kernel.Base) + TreeSize + TrustCacheSize + AddonSize + PolicySize + 0x14000ULL;
++  if (RamdiskBytes > MAX_UINT64 - UsedBound) {
++    Status = EFI_BAD_BUFFER_SIZE;
++    goto Fail;
++  }
++  UsedBound += RamdiskBytes;
++  if (ExcludedSlots > 0) {
++    Excluded = AllocateZeroPool (ExcludedSlots * sizeof (*Excluded));
++    if (Excluded == NULL) { Status = EFI_OUT_OF_RESOURCES; goto Fail; }
++  }
++  Status = AllocateWindow (&Kernel, WindowSize, UsedBound, Excluded, ExcludedSlots,
++                           &Address, &AllocatedBytes, &WindowSize, &ActualSize, &FlushSize, &ExcludedCount);
+   if (EFI_ERROR (Status)) { goto Fail; }
+   ArgsAddress = ALIGN_VALUE (Address + Kernel.End - Kernel.Base, SIZE_16KB);
+   TreeAddress = ArgsAddress + EFI_PAGE_SIZE;
+   RamdiskAddress = ALIGN_VALUE (TreeAddress + TreeSize, EFI_PAGE_SIZE);
+-  RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, EFI_PAGE_SIZE);
+   TrustCacheAddress = RamdiskAddress + RamdiskBytes;
+   AddonAddress = ALIGN_VALUE (TrustCacheAddress + TrustCacheSize, SIZE_16KB);
+   PolicyAddress = ALIGN_VALUE (AddonAddress + AddonSize, SIZE_16KB);
+   Used = ALIGN_VALUE (PolicyAddress + PolicySize, SIZE_16KB) - Address;
+-  if (Used > WindowSize - BLOCK_SIZE) {
++  if ((ActualSize <= BLOCK_SIZE) || (Used > ActualSize - BLOCK_SIZE) || (Used > AllocatedBytes)) {
+     Print (L"DARWINBOOT: used %lu window %lu kernel %lu ramdisk %lu\n", (UINT64)Used, (UINT64)WindowSize, (UINT64)(Kernel.End - Kernel.Base), (UINT64)RamdiskBytes);
+     Status = EFI_BAD_BUFFER_SIZE;
+     goto Fail;
+@@ -748,13 +1054,20 @@ Boot (
+   Args->VirtualBase = Kernel.Base;
+   Args->PhysicalBase = Address;
+   Args->MemorySize = WindowSize;
+-  Args->MemorySizeActual = WindowSize;
++  Args->MemorySizeActual = ActualSize;
+   Args->TopOfKernelData = Address + Used;
+   CopyMem (Args->Video, Video, sizeof (Video));
+   Args->DeviceTree = Kernel.Base + TreeAddress - Address;
+   Args->DeviceTreeLength = (UINT32)TreeSize;
+   CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
+   CopyMem ((VOID *)(UINTN)TreeAddress, Tree, TreeSize);
++  if ((Excluded != NULL) && (ExcludedCount > 0)) {
++    for (Index = 0; Index < ExcludedCount; Index++) {
++      WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + ExcludedOffset + Index * 16), Excluded[Index].Base);
++      WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + ExcludedOffset + Index * 16 + 8), Excluded[Index].Size);
++    }
++  }
++  if (Excluded != NULL) { FreePool (Excluded); Excluded = NULL; }
+   if (Request->Ramdisk != NULL) {
+     if (KeepPacked) { CopyMem ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize); }
+     else { CopyRamdisk ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize, RamdiskPacked); }
+@@ -785,8 +1098,8 @@ Boot (
+   Root->Close (Root); Root = NULL;
+   Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
+   if (EFI_ERROR (Status)) { goto Fail; }
+-  Print (L"DARWINBOOT: ARM64 va=0x%lx pa=0x%lx args=0x%lx entry=0x%lx owned=0x%lx\n",
+-         Kernel.Base, Address, ArgsAddress, Address + Kernel.Entry - Kernel.Base, (UINT64)WindowSize);
++  Print (L"DARWINBOOT: ARM64 va=0x%lx pa=0x%lx args=0x%lx entry=0x%lx owned=0x%lx usable=0x%lx excluded=%lu\n",
++         Kernel.Base, Address, ArgsAddress, Address + Kernel.Entry - Kernel.Base, (UINT64)WindowSize, (UINT64)ActualSize, (UINT64)ExcludedCount);
+   Print (L"DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
+          Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]);
+   Print (L"DARWINBOOT: command line: %a\n", CommandLine);
+@@ -821,7 +1134,7 @@ Boot (
+     }
+     Status = gBS->ExitBootServices (mImage, Key);
+     if (!EFI_ERROR (Status)) {
+-      DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4]);
++      DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, FlushSize, Video[0], Video[2] * Video[4]);
+       CpuDeadLoop ();
+     }
+     if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
+@@ -836,8 +1149,9 @@ Fail:
+   if (Addon != NULL) { FreePool (Addon); }
+   if (Policies != NULL) { FreePool (Policies); }
+   if (TreePath != NULL) { FreePool (TreePath); }
++  if (Excluded != NULL) { FreePool (Excluded); }
+   if (Map != NULL) { FreePool (Map); }
+-  if (Address != 0) { gBS->FreePages (Address, EFI_SIZE_TO_PAGES (WindowSize)); }
++  if (Address != 0) { gBS->FreePages (Address, EFI_SIZE_TO_PAGES (AllocatedBytes)); }
+   Print (L"DARWINBOOT: boot refused: %r; firmware retained\n", Status);
+   return Status;
+ }
+diff --git a/DarwinBootPkg/Driver/WindowSize.h b/DarwinBootPkg/Driver/WindowSize.h
+index 055549a..7e722e3 100644
+--- a/DarwinBootPkg/Driver/WindowSize.h
++++ b/DarwinBootPkg/Driver/WindowSize.h
+@@ -4,6 +4,6 @@
+ // Allocation still requires one real conventional-memory run. This is a
+ // parser bound, never a declaration of available RAM or an allocation fallback.
+ static inline int DarwinWindowSizeValid(unsigned long long size) {
+-  return size >= 0x10000000ULL && size <= 0x200000000ULL && !(size & 0x1fffffULL);
++  return size >= 0x10000000ULL && size <= 0x400000000ULL && !(size & 0x1fffffULL);
+ }
+ #endif
+diff --git a/Test/make-fixtures.py b/Test/make-fixtures.py
+index 3841612..49b5482 100644
+--- a/Test/make-fixtures.py
++++ b/Test/make-fixtures.py
+@@ -82,7 +82,7 @@ def main():
+             'unavailable-memory-window': [('darwinboot-memory-size', struct.pack('<Q', 0x40000000))],
+             'small-memory-window': [('darwinboot-memory-size', struct.pack('<Q', 0))],
+             'unaligned-memory-window': [('darwinboot-memory-size', struct.pack('<Q', 0x10001000))],
+-            'large-memory-window': [('darwinboot-memory-size', struct.pack('<Q', 0x200200000))],
++            'large-memory-window': [('darwinboot-memory-size', struct.pack('<Q', 0x400200000))],
+             'duplicate-memory-window': [('darwinboot-memory-size', struct.pack('<Q', 0x20000000))] * 2,
+             'misplaced-memory-window': [('darwinboot-memory-size', struct.pack('<Q', 0x20000000))]}.items():
+         extra_trees[name] = (node('device-tree', properties, [node('chosen')]) if name == 'misplaced-memory-window'
+diff --git a/Test/window-size.c b/Test/window-size.c
+index 12b98ec..7c6c04c 100644
+--- a/Test/window-size.c
++++ b/Test/window-size.c
+@@ -2,8 +2,8 @@
+ #include <assert.h>
+ #include "../DarwinBootPkg/Driver/WindowSize.h"
+ int main(void) {
+- const unsigned long long yes[]={0x10000000ULL,0xe0000000ULL,0x100000000ULL,0x130000000ULL,0x200000000ULL};
+- const unsigned long long no[]={0,0xfffffffULL,0x10000001ULL,0x130001000ULL,0x200200000ULL,~0ULL};
++ const unsigned long long yes[]={0x10000000ULL,0xe0000000ULL,0x100000000ULL,0x130000000ULL,0x200000000ULL,0x340000000ULL,0x400000000ULL};
++ const unsigned long long no[]={0,0xfffffffULL,0x10000001ULL,0x130001000ULL,0x340001000ULL,0x400200000ULL,~0ULL};
+  for(unsigned i=0;i<sizeof(yes)/sizeof(yes[0]);++i)assert(DarwinWindowSizeValid(yes[i]));
+  for(unsigned i=0;i<sizeof(no)/sizeof(no[0]);++i)assert(!DarwinWindowSizeValid(no[i]));
+ }

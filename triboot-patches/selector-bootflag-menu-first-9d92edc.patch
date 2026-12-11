@@ -1,0 +1,74 @@
+diff --git a/firmware/selector/ShengBootFlag.c b/firmware/selector/ShengBootFlag.c
+index bc2221b..438a108 100644
+--- a/firmware/selector/ShengBootFlag.c
++++ b/firmware/selector/ShengBootFlag.c
+@@ -160,11 +160,11 @@ ShengBootFlagAction (
+     UniXNULog ("sheng-bootflag: flag read failed\n");
+     return Status;
+   }
+-  if (piano_bootflag_apply (Old, PIANO_REQ_DEFAULT_ANDROID, &Wanted) != 0) {
++  if (piano_bootflag_apply (Old, PIANO_REQ_ONCE_ANDROID, &Wanted) != 0) {
+     UniXNULog ("sheng-bootflag: byte %02x is not ours, refusing to write\n", Old);
+     return EFI_ACCESS_DENIED;
+   }
+-  if (piano_bootflag_apply (Wanted, PIANO_REQ_ONCE_ANDROID, &Next) != 0) {
++  if (piano_bootflag_apply (Wanted, PIANO_REQ_DEFAULT_MACOS, &Next) != 0) {
+     return EFI_DEVICE_ERROR;
+   }
+   if (((UINT8)Next) == Old) {
+@@ -180,7 +180,7 @@ ShengBootFlagAction (
+     UniXNULog ("sheng-bootflag: read-back mismatch, not resetting\n");
+     return EFI_DEVICE_ERROR;
+   }
+-  UniXNULog ("sheng-bootflag: %02x -> %02x (HyperOS once + default)\n", Old, Back);
++  UniXNULog ("sheng-bootflag: %02x -> %02x (HyperOS once, menu default)\n", Old, Back);
+   return EFI_SUCCESS;
+ }
+ 
+diff --git a/firmware/selector/bootflag.h b/firmware/selector/bootflag.h
+index 21fee29..a92dce8 100644
+--- a/firmware/selector/bootflag.h
++++ b/firmware/selector/bootflag.h
+@@ -157,7 +157,7 @@ static inline struct piano_sel_out piano_select(const struct piano_sel_in *in)
+ 	else if (v & PIANO_BOOTFLAG_ONCE_MACOS)
+ 		android = 0;
+ 	else
+-		android = (v & PIANO_BOOTFLAG_DEFAULT_ANDROID) != 0;
++		android = 0; /* no one-shot pending: enter the UEFI menu (source form of 0x2B68) */
+ 	if (in->key_up)
+ 		android = !android;
+ 	o.target = android ? PIANO_TARGET_ANDROID : PIANO_TARGET_MACOS;
+diff --git a/firmware/selector/tests/test_bootflag.c b/firmware/selector/tests/test_bootflag.c
+index 919fb57..522aba2 100644
+--- a/firmware/selector/tests/test_bootflag.c
++++ b/firmware/selector/tests/test_bootflag.c
+@@ -94,8 +94,8 @@ static void test_named(void)
+ 		{ "no UEFI payload -> stock", { 1, 0, 0, 0, 0, 1, 0xA1 }, PIANO_TARGET_STOCK, 0, 0 },
+ 		{ "once android -> Android, consumed to 0x00", { 1, 0, 1, 0, 0, 1, 0xA1 }, PIANO_TARGET_ANDROID, 1, 0x00 },
+ 		{ "once android + vol-up -> macOS, consumed", { 1, 0, 1, 0, 1, 1, 0xA1 }, PIANO_TARGET_MACOS, 1, 0x00 },
+-		{ "default android -> Android, nothing written", { 1, 0, 1, 0, 0, 1, 0xA4 }, PIANO_TARGET_ANDROID, 0, 0 },
+-		{ "default android + vol-up -> macOS", { 1, 0, 1, 0, 1, 1, 0xA4 }, PIANO_TARGET_MACOS, 0, 0 },
++		{ "stale 0xA4 without one-shot -> UEFI menu (0x2B68 semantics)", { 1, 0, 1, 0, 0, 1, 0xA4 }, PIANO_TARGET_MACOS, 0, 0 },
++		{ "stale 0xA4 + vol-up -> Android", { 1, 0, 1, 0, 1, 1, 0xA4 }, PIANO_TARGET_ANDROID, 0, 0 },
+ 		{ "default android + once macos -> macOS, back to 0xA4", { 1, 0, 1, 0, 0, 1, 0xA6 }, PIANO_TARGET_MACOS, 1, 0xA4 },
+ 		{ "default android + once android -> Android, 0xA4", { 1, 0, 1, 0, 0, 1, 0xA5 }, PIANO_TARGET_ANDROID, 1, 0xA4 },
+ 		{ "once macos on default macos -> macOS, 0x00", { 1, 0, 1, 0, 0, 1, 0xA2 }, PIANO_TARGET_MACOS, 1, 0x00 },
+@@ -113,6 +113,18 @@ static void test_named(void)
+ 			CHECK(o.new_flag == c[i].nf, "%s: new %#x", c[i].name, o.new_flag);
+ 		CHECK(o.if_write_fails == PIANO_TARGET_MACOS, "%s: fail-safe", c[i].name);
+ 	}
++	/* Verify menu-action self-heal: 0xA4 -> 0xA1 (ONCE_ANDROID + DEFAULT_MACOS) -> selector consumes to 0x00 */
++	{
++		unsigned wanted = 0, next = 0;
++		CHECK(piano_bootflag_apply(0xA4, PIANO_REQ_ONCE_ANDROID, &wanted) == 0 && wanted == 0xA5, "0xA4->0xA5");
++		CHECK(piano_bootflag_apply(wanted, PIANO_REQ_DEFAULT_MACOS, &next) == 0 && next == 0xA1, "0xA5->0xA1");
++		struct piano_sel_in in1 = { 1, 0, 1, 0, 0, 1, next };
++		struct piano_sel_out o1 = piano_select(&in1);
++		CHECK(o1.target == PIANO_TARGET_ANDROID && o1.write_flag == 1 && o1.new_flag == 0x00, "0xA1 -> Android + 0x00");
++		struct piano_sel_in in2 = { 1, 0, 1, 0, 0, 1, o1.new_flag };
++		struct piano_sel_out o2 = piano_select(&in2);
++		CHECK(o2.target == PIANO_TARGET_MACOS && o2.write_flag == 0, "0x00 -> UEFI menu");
++	}
+ 	printf("named cases: %u\n", i);
+ }
+ 
