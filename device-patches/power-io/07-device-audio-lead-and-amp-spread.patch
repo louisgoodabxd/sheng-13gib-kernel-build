@@ -44,7 +44,8 @@ index 43e65d4..a2cdbdb 100644
 @@ -75,6 +77,21 @@ constexpr uint32_t kPeriodBytes = kPeriodFrames * kChannels * 2, kSlots = 8, kBu
  // late (i539: write-ahead -734..6738 frames with a 120 ms safety offset), and each late cycle was a gap; a run raises it when the DSP's
  // queue needs more (syncPlayback).
- constexpr uint32_t kInFlight = 4, kLeadFrames = 30 * kPeriodFrames, kKeepMs = 5000;
+-constexpr uint32_t kInFlight = 4, kLeadFrames = 30 * kPeriodFrames, kKeepMs = 5000;
++constexpr uint32_t kInFlight = 4, kKeepMs = 5000;
 +// audio-lead-ms=60..500: opt-in playback lead floor (default 300 ms keeps baseline safety margin).
 +static uint32_t gLeadMsParsed, gLeadFloor, gLeadCap;
 +static void initLeadConfig() {
