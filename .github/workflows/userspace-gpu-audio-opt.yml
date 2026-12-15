@@ -1,0 +1,292 @@
+name: Sheng macOS 27 Userspace GPU & Audio Opt
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_userspace_opt:
+        description: 'Apply -O3 -mtune=cortex-x3 + ThinLTO userspace compiler optimizations'
+        required: false
+        default: true
+        type: boolean
+      enable_plugin_thinlto:
+        description: 'Set SHENG_PLUGIN_THINLTO=1 for Metal plugin C/ObjC++ ThinLTO'
+        required: false
+        default: false
+        type: boolean
+      enable_turnip_thinlto:
+        description: 'Set SHENG_TURNIP_THINLTO=1 for Turnip Meson ThinLTO'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sheng-userspace-opt-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  userspace:
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Check out build repo
+        uses: actions/checkout@v4
+        with:
+          path: build
+
+      - name: Check out device sources
+        uses: actions/checkout@v4
+        with:
+          repository: louisgoodabxd/UniXNU-sheng
+          ref: 4727ca4891dfccbc86e062fce2f06f9d5714314c
+          path: device
+          submodules: recursive
+
+      - name: Check out core sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 137740473de6ce9026484f69eb3c5d1703cf77ee
+          path: UniXNU
+          submodules: recursive
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Cache Cargo, Mesa venv, and Metal bridge target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            UniXNU/build/m2v-target
+            UniXNU/.cache/mesa-venv
+          key: userspace-opt-${{ runner.os }}-${{ hashFiles('UniXNU/scripts/data/adreno-compiler-inputs.json', 'UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/scripts/requirements-adreno-compiler.txt', 'UniXNU/drivers/AdrenoMetal/bridge/**', 'UniXNU/drivers/AdrenoMetal/shaders/**') }}
+          restore-keys: |
+            userspace-opt-${{ runner.os }}-
+
+      - name: Install host build tools
+        run: |
+          set -euo pipefail
+          brew install bison glslang shaderc spirv-tools ninja llvm
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
+          export PATH="/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/llvm/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            brew install rustup
+          fi
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            if command -v rustup-init >/dev/null 2>&1; then
+              rustup-init -y --no-modify-path --profile minimal --default-toolchain none
+              hash -r
+            else
+              echo "rustup is not available after brew install rustup" >&2
+              exit 1
+            fi
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          bison --version
+          glslangValidator --version
+          glslc --version
+          spirv-val --version
+          llvm-as --version
+          llvm-objcopy --version
+          cargo +1.98.0 --version
+
+      - name: Probe host clang -mtune flag for SM8550
+        run: |
+          set -euo pipefail
+          if xcrun --sdk macosx clang -target arm64e-apple-macos27.0 -mtune=cortex-x3 -x c - -c -o /dev/null <<< 'int x;' 2>/dev/null; then
+            echo "SHENG_MTUNE_FLAG=-mtune=cortex-x3" >> "$GITHUB_ENV"
+            SHENG_MTUNE_FLAG="-mtune=cortex-x3"
+          elif xcrun --sdk macosx clang -target arm64e-apple-macos27.0 -mtune=cortex-a710 -x c - -c -o /dev/null <<< 'int x;' 2>/dev/null; then
+            echo "SHENG_MTUNE_FLAG=-mtune=cortex-a710" >> "$GITHUB_ENV"
+            SHENG_MTUNE_FLAG="-mtune=cortex-a710"
+          else
+            echo "SHENG_MTUNE_FLAG=" >> "$GITHUB_ENV"
+            SHENG_MTUNE_FLAG=""
+          fi
+          echo "Probed SHENG_MTUNE_FLAG=${SHENG_MTUNE_FLAG:-<none>}"
+          echo "SHENG_TURNIP_THINLTO=${{ inputs.enable_turnip_thinlto && '1' || '0' }}"
+
+      - name: Apply userspace compiler optimizations
+        if: ${{ inputs.enable_userspace_opt != false }}
+        run: |
+          set -euo pipefail
+          python3 build/userspace-opt/apply_userspace_compiler_opts.py \
+            --check-only --core UniXNU --device device
+          python3 build/userspace-opt/apply_userspace_compiler_opts.py \
+            --core UniXNU --device device
+          check_output="$(python3 build/userspace-opt/apply_userspace_compiler_opts.py \
+            --check-only --core UniXNU --device device 2>&1)"
+          printf '%s\n' "$check_output"
+          printf '%s\n' "$check_output" | grep -q "ALREADY APPLIED"
+
+      - name: Stage Mesa and metal2vulkan sources
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import shutil
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          root = Path.cwd()
+          sys.path.insert(0, str(root / 'scripts'))
+          from mesa_patch_identity import validate_recorded_patches
+
+
+          def fetch_pinned(destination: Path, commit: str, urls: list[str]) -> None:
+              shutil.rmtree(destination, ignore_errors=True)
+              errors = []
+              for url in urls:
+                  if not url:
+                      continue
+                  shutil.rmtree(destination, ignore_errors=True)
+                  destination.parent.mkdir(parents=True, exist_ok=True)
+                  print(f'Fetching {url} @ {commit} -> {destination}', flush=True)
+                  try:
+                      subprocess.run(
+                          ['git', 'init', '-q', str(destination)],
+                          check=True, capture_output=True, text=True,
+                      )
+                      subprocess.run(
+                          ['git', '-C', str(destination), 'fetch', '--depth=1', url, commit],
+                          check=True, capture_output=True, text=True,
+                      )
+                      subprocess.run(
+                          ['git', '-C', str(destination), 'checkout', '--detach', 'FETCH_HEAD'],
+                          check=True, capture_output=True, text=True,
+                      )
+                      head = subprocess.check_output(
+                          ['git', '-C', str(destination), 'rev-parse', 'HEAD'], text=True
+                      ).strip()
+                      if head != commit:
+                          raise RuntimeError(f'HEAD {head} != {commit}')
+                      print(f'  checked out {head}', flush=True)
+                      return
+                  except (subprocess.CalledProcessError, RuntimeError) as exc:
+                      if isinstance(exc, subprocess.CalledProcessError):
+                          raw = (exc.stderr or exc.stdout or '').strip().splitlines()
+                          detail = raw[-1] if raw else str(exc)
+                      else:
+                          detail = str(exc)
+                      errors.append(f'{url}: {detail}')
+                      print(f'  failed: {detail}', flush=True)
+              raise SystemExit(f'Unable to fetch {destination}: ' + '; '.join(errors))
+
+
+          mesa_pins = json.loads((root / 'scripts/data/adreno-compiler-inputs.json').read_text())
+          mesa_pin = mesa_pins['mesa']
+          mesa = root / '.cache/mesa-work'
+          fetch_pinned(
+              mesa,
+              mesa_pin['commit'],
+              [mesa_pin.get('mirror', ''), mesa_pin['repository']],
+          )
+          for patch_rel in mesa_pins['patches']:
+              patch = root / patch_rel
+              if not patch.is_file():
+                  raise SystemExit(f'Missing recorded Mesa patch: {patch}')
+              print(f'Applying {patch_rel}', flush=True)
+              subprocess.run(['git', '-C', str(mesa), 'apply', str(patch)], check=True)
+          validate_recorded_patches(root, mesa, mesa_pins)
+          print(
+              f'PASS: Mesa {mesa_pin["commit"]} + {len(mesa_pins["patches"])} recorded patches validated',
+              flush=True,
+          )
+
+          metal_pins = json.loads((root / 'scripts/data/gpu-metal-vulkan-inputs.json').read_text())
+          translator = metal_pins['translator']
+          fetch_pinned(
+              root / '.cache/gpu-reference/metal2vulkan',
+              translator['commit'],
+              ['https://github.com/UniXNU/metal2vulkan.git'],
+          )
+          PY
+
+      - name: Create Mesa Python virtual environment
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          if [ ! -x .cache/mesa-venv/bin/python ]; then
+            python3 -m venv .cache/mesa-venv
+          fi
+          .cache/mesa-venv/bin/python -m pip install --disable-pip-version-check \
+            -r scripts/requirements-adreno-compiler.txt
+
+      - name: Build Turnip Vulkan ICD (macos27 arm64e)
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          SHENG_TURNIP_THINLTO=${{ inputs.enable_turnip_thinlto && '1' || '0' }} \
+            python3 scripts/build-turnip-darwin.py --target macos27
+
+      - name: Build Adreno Metal plugin, bridge, and Shader Cache app (macos27 arm64e)
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          SHENG_PLUGIN_THINLTO=${{ inputs.enable_plugin_thinlto && '1' || '0' }} \
+            python3 scripts/build-adreno-metal-plugin.py --target macos27 --no-replay
+
+      - name: Build Sheng Audio HAL (macos27 arm64e)
+        run: |
+          set -euo pipefail
+          cd device && python3 scripts/build-sheng-audio-hal.py "$GITHUB_WORKSPACE/out-audio" arm64e-apple-macos27.0
+
+      - name: Stage and audit userspace artifacts
+        run: |
+          set -euo pipefail
+          rm -rf dist-userspace
+          mkdir -p dist-userspace
+          plugin_out="UniXNU/build/adreno-metal-plugin-macos27"
+          bridge_out="UniXNU/build/adreno-metal-bridge/macos27"
+          audio_out="out-audio"
+          cp -R "$plugin_out/NativeAdrenoMetal.bundle" dist-userspace/
+          cp "$plugin_out/adrenoprobed" dist-userspace/
+          if [ -d "$plugin_out/Shader Cache.app" ]; then
+            cp -R "$plugin_out/Shader Cache.app" dist-userspace/
+          fi
+          cp "$plugin_out/trust.json" dist-userspace/plugin-trust.json
+          cp "$bridge_out/libadreno_metal_bridge.a" dist-userspace/
+          cp "$bridge_out/libadreno_metal_bridge.a.json" dist-userspace/
+          cp -R "$audio_out/ShengAudio.driver" dist-userspace/
+          cp "$audio_out/trust.json" dist-userspace/audio-trust.json
+          python3 build/tests/audit_userspace_artifacts.py \
+            --plugin dist-userspace/NativeAdrenoMetal.bundle \
+            --bridge dist-userspace/libadreno_metal_bridge.a \
+            --audio dist-userspace/ShengAudio.driver \
+            --json-out dist-userspace/audit-report.json
+          (
+            cd dist-userspace
+            find . -type f ! -name 'SHA256SUMS.txt' -print | LC_ALL=C sort | while IFS= read -r file; do
+              shasum -a 256 "$file"
+            done > SHA256SUMS.txt
+          )
+
+      - name: Upload userspace artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-macos27-userspace-opt
+          path: dist-userspace/
+          if-no-files-found: error
+
+      - name: Upload userspace build logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: userspace-build-logs
+          path: |
+            UniXNU/.cache/mesa-tu-macos27-*.log
+            UniXNU/build/adreno-metal-bridge/*.log
+          if-no-files-found: warn

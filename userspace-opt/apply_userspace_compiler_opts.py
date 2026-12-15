@@ -30,9 +30,12 @@ CORE_FILES = [
                 "id": "turnip-cross-flags",
                 "old": "    flags = ['-target', triple, '-isysroot', sdk, '-fstack-protector-strong']\n",
                 "new": (
+                    "    mtune = os.environ.get('SHENG_MTUNE_FLAG', '-mtune=cortex-x3')\n"
                     "    flags = ['-target', triple, '-isysroot', sdk, '-fstack-protector-strong',\n"
-                    "             '-O3', '-mtune=cortex-x3', '-fno-math-errno', '-fno-trapping-math']\n"
-                    "    link_flags = flags + ['-Wl,-dead_strip']\n"
+                    "             '-O3', '-fno-math-errno', '-fno-trapping-math', '-mno-outline-atomics']\n"
+                    "    if mtune:\n"
+                    "        flags.append(mtune)\n"
+                    "    link_flags = ['-target', triple, '-isysroot', sdk, '-fstack-protector-strong', '-Wl,-dead_strip']\n"
                 ),
             },
             {
@@ -55,8 +58,9 @@ CORE_FILES = [
                 "new": (
                     "    # Thin LTO across Mesa/Turnip translation units (cross targets only; the host keeps debugoptimized).\n"
                     "    options += ['-Dlibunwind=disabled', '-Dlmsensors=disabled', '-Dvalgrind=disabled', '-Dexpat=disabled',\n"
-                    "                '-Dzstd=disabled', '-Dbuildtype=release', '-Db_ndebug=true',\n"
-                    "                '-Db_lto=true', '-Db_lto_mode=thin']\n"
+                    "                '-Dzstd=disabled', '-Dbuildtype=release', '-Db_ndebug=true']\n"
+                    "    if os.environ.get('SHENG_TURNIP_THINLTO', '1') != '0':\n"
+                    "        options += ['-Db_lto=true', '-Db_lto_mode=thin']\n"
                 ),
             },
         ],
@@ -68,16 +72,23 @@ CORE_FILES = [
                 "id": "air-nir-cross-flags",
                 "old": "flags=['-target','arm64-apple-ios17.0','-isysroot',sdk,'-fstack-protector-strong']\n",
                 "new": (
+                    "mtune=os.environ.get('SHENG_MTUNE_FLAG','-mtune=cortex-x3')\n"
                     "flags=['-target','arm64-apple-ios17.0','-isysroot',sdk,'-fstack-protector-strong',"
-                    "'-mtune=cortex-x3','-fno-math-errno','-fno-trapping-math']\n"
+                    "'-fno-math-errno','-fno-trapping-math','-mno-outline-atomics']\n"
+                    "if mtune:flags.append(mtune)\n"
                 ),
             },
             {
                 "id": "air-nir-release-lto",
-                "old": "    '-Dbuildtype=debugoptimized','-Db_ndebug=false','-Doffline-air-nir-dir='+str(ROOT/'kits/AirNir'),\n",
+                "old": (
+                    "    '-Dbuildtype=debugoptimized','-Db_ndebug=false','-Doffline-air-nir-dir='+str(ROOT/'kits/AirNir'),\n"
+                    "    '-Doffline-air-nir-llvm-config='+str(wrapper)]\n"
+                ),
                 "new": (
-                    "    '-Dbuildtype=release','-Db_ndebug=true','-Db_lto=true','-Db_lto_mode=thin',"
-                    "'-Doffline-air-nir-dir='+str(ROOT/'kits/AirNir'),\n"
+                    "    '-Dbuildtype=release','-Db_ndebug=true','-Doffline-air-nir-dir='+str(ROOT/'kits/AirNir'),\n"
+                    "    '-Doffline-air-nir-llvm-config='+str(wrapper)]\n"
+                    "if os.environ.get('SHENG_AIR_NIR_THINLTO', '1') != '0':\n"
+                    "    options+=['-Db_lto=true','-Db_lto_mode=thin']\n"
                 ),
             },
         ],
@@ -97,10 +108,13 @@ CORE_FILES = [
                     "        '-fstack-protector-strong']\n"
                 ),
                 "new": (
-                    "# Keep -g: rust-pac-rewrite.py (arm64e) consumes the linker map/dSYM symbols, and strip -x below removes\n"
-                    "# the debug/symbol tables from the shipped bundle anyway. Never -ffast-math (Metal shader math must stay IEEE-safe).\n"
-                    "base = ['xcrun', 'clang', '-target', {'ios': 'arm64-apple-ios17.0', 'ios27': 'arm64e-apple-ios27.0', 'macos27': 'arm64e-apple-macos27.0'}[args.target], '-isysroot', sdk, '-O3', '-g', '-mtune=cortex-x3', '-fno-math-errno', '-fno-trapping-math', '-Wall', '-Wextra', '-Werror',\n"
-                    "        '-fstack-protector-strong']\n"
+                    "# Keep -g for crash symbolication (rust-pac-rewrite.py consumes the linker map, not dSYM); strip -x below\n"
+                    "# strips debug/symbol tables from the shipped bundle. Never -ffast-math (Metal shader math must stay IEEE-safe).\n"
+                    "base = ['xcrun', 'clang', '-target', {'ios': 'arm64-apple-ios17.0', 'ios27': 'arm64e-apple-ios27.0', 'macos27': 'arm64e-apple-macos27.0'}[args.target], '-isysroot', sdk, '-O3', '-g', '-fno-math-errno', '-fno-trapping-math', '-Wall', '-Wextra', '-Werror',\n"
+                    "        '-fstack-protector-strong', '-mno-outline-atomics']\n"
+                    "mtune = os.environ.get('SHENG_MTUNE_FLAG', '-mtune=cortex-x3')\n"
+                    "if mtune:\n"
+                    "    base.append(mtune)\n"
                     "if os.environ.get('SHENG_PLUGIN_THINLTO') == '1':\n"
                     "    base += ['-flto=thin']\n"
                 ),
@@ -124,15 +138,25 @@ DEVICE_FILES = [
         "rel": "scripts/build-sheng-audio-hal.py",
         "edits": [
             {
+                "id": "audio-hal-import-os",
+                "old": "import json\nimport plistlib\n",
+                "new": "import json\nimport os\nimport plistlib\n",
+            },
+            {
                 "id": "audio-hal-opt-flags-dead-strip",
                 "old": (
                     "    subprocess.run(['xcrun', 'clang', '-target', target, '-isysroot', mac if macos else ios, '-I', tmp, '-I', str(PACKAGE), '-O2', '-g0',\n"
                     "                    '-Wall', '-Wextra', '-Werror', '-bundle', '-fvisibility=hidden', '-framework', 'CoreFoundation', '-framework', 'IOKit',\n"
+                    "                    str(ROOT / 'hal/ShengAudioPlugIn.c'), '-o', str(executable)], check=True)\n"
                 ),
                 "new": (
-                    "    subprocess.run(['xcrun', 'clang', '-target', target, '-isysroot', mac if macos else ios, '-I', tmp, '-I', str(PACKAGE), '-O3', '-g0',\n"
-                    "                    '-mtune=cortex-x3', '-fno-math-errno', '-fno-trapping-math', '-Wl,-dead_strip',\n"
-                    "                    '-Wall', '-Wextra', '-Werror', '-bundle', '-fvisibility=hidden', '-framework', 'CoreFoundation', '-framework', 'IOKit',\n"
+                    "    mtune = os.environ.get('SHENG_MTUNE_FLAG', '-mtune=cortex-x3')\n"
+                    "    audio_flags = ['xcrun', 'clang', '-target', target, '-isysroot', mac if macos else ios, '-I', tmp, '-I', str(PACKAGE), '-O3', '-g0',\n"
+                    "                   '-fno-math-errno', '-fno-trapping-math', '-mno-outline-atomics', '-Wl,-dead_strip',\n"
+                    "                   '-Wall', '-Wextra', '-Werror', '-bundle', '-fvisibility=hidden', '-framework', 'CoreFoundation', '-framework', 'IOKit']\n"
+                    "    if mtune:\n"
+                    "        audio_flags.append(mtune)\n"
+                    "    subprocess.run(audio_flags + [str(ROOT / 'hal/ShengAudioPlugIn.c'), '-o', str(executable)], check=True)\n"
                 ),
             },
         ],
