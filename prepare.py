@@ -69,3 +69,95 @@ for patch in extra_patches:
     if entry not in lines:
         lines.append(entry)
 series.write_text('\n'.join(lines) + '\n')
+
+
+def replace_once_text(path: Path, old: str, new: str, label: str) -> None:
+    text = path.read_text(encoding='utf-8')
+    if text.count(old) != 1:
+        raise SystemExit(f'{path}: expected 1 match for {label}, found {text.count(old)}')
+    path.write_text(text.replace(old, new, 1), encoding='utf-8')
+    print(f'compiler-opt: patched {path.name} ({label})')
+
+
+# 0. Disable UBSan minimal runtime in macOS profile (backport core 4e9ef64 onto pinned 13774047)
+macos_cfg = core / 'profiles/os/macos-27.3-26C5035r/configs/macos.config'
+macos_cfg_text = macos_cfg.read_text(encoding='utf-8')
+if 'CONFIG_XNU_UBSAN_MINIMAL_RUNTIME' not in macos_cfg_text:
+    macos_cfg.write_text(macos_cfg_text.rstrip('\n') + '\nCONFIG_XNU_UBSAN_MINIMAL_RUNTIME="DEBUG"\n', encoding='utf-8')
+    print('compiler-opt: enabled CONFIG_XNU_UBSAN_MINIMAL_RUNTIME="DEBUG" in macos.config')
+
+# 1. XNU core hot objects -> -O2 + UBSAN_MINIMAL_RUNTIME plumbing (keeps rest of XNU at -Os for __TEXT budget)
+xnu_build = core / 'scripts/build-xnu-4k-baseline.sh'
+replace_once_text(
+    xnu_build,
+    '  BUILD_LTO=0 BOUND_CHECKS=0 BUILD_WERROR="${XNU_BUILD_WERROR:-0}" MAKEJOBS=-j"${JOBS:-4}" \\',
+    '  BUILD_LTO=0 BOUND_CHECKS=0 ${XNU_UBSAN_MINIMAL_RUNTIME:+UBSAN_MINIMAL_RUNTIME="$XNU_UBSAN_MINIMAL_RUNTIME"} BUILD_WERROR="${XNU_BUILD_WERROR:-0}" MAKEJOBS=-j"${JOBS:-4}" \\',
+    'UBSAN_MINIMAL_RUNTIME passthrough',
+)
+replace_once_text(
+    xnu_build,
+    'EXTRA_MAKE_ARGS+=("ubc_subr.o_CFLAGS_ADD=-DXNU_NATIVE_CS_HASH_CACHE=$CS_HASH_CACHE_MODE")',
+    'EXTRA_MAKE_ARGS+=("ubc_subr.o_CFLAGS_ADD=-DXNU_NATIVE_CS_HASH_CACHE=$CS_HASH_CACHE_MODE -O2")',
+    'ubc_subr.o -O2',
+)
+replace_once_text(
+    xnu_build,
+    'EXTRA_MAKE_ARGS+=("zalloc.o_CFLAGS_ADD=-DXNU_ZONE_PGZ_ALIGNMENT_PROBE=$ZONE_PGZ_PROBE")',
+    'EXTRA_MAKE_ARGS+=("zalloc.o_CFLAGS_ADD=-DXNU_ZONE_PGZ_ALIGNMENT_PROBE=$ZONE_PGZ_PROBE -O2")',
+    'zalloc.o -O2',
+)
+replace_once_text(
+    xnu_build,
+    '  EXTRA_MAKE_ARGS+=("copyio.o_CFLAGS_ADD=-march=armv8.1-a")',
+    '  EXTRA_MAKE_ARGS+=("copyio.o_CFLAGS_ADD=-march=armv8.1-a -O2")',
+    'copyio.o -O2',
+)
+replace_once_text(
+    xnu_build,
+    'EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_BOOT_PROGRESS=$BOOT_PROGRESS"',
+    'EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_BOOT_PROGRESS=$BOOT_PROGRESS"\n'
+    'for _hot_obj in vm_fault.o pmap.o sched_prim.o ipc_kmsg.o; do\n'
+    '  EXTRA_MAKE_ARGS+=("${_hot_obj}_CFLAGS_ADD=-O2")\n'
+    'done',
+    'vm_fault/pmap/sched_prim/ipc_kmsg -O2',
+)
+
+# 2. corecrypto (pure-C SHA256/AES/ChaCha20) -> -O3 + optional SM8550 mtune (no FP/NEON)
+replace_once_text(
+    core / 'scripts/build-corecrypto-14.py',
+    "           '-mkernel', '-ffreestanding', '-fno-builtin', '-fno-stack-check', '-std=gnu99', '-fblocks', '-O2',\n"
+    "           '-fno-vectorize', '-fno-slp-vectorize', '-mno-implicit-float',",
+    "           '-mkernel', '-ffreestanding', '-fno-builtin', '-fno-stack-check', '-std=gnu99', '-fblocks', '-O3',\n"
+    "           '-fno-vectorize', '-fno-slp-vectorize', '-mno-implicit-float',\n"
+    "           *([__import__('os').environ['SHENG_MTUNE_FLAG']] if __import__('os').environ.get('SHENG_MTUNE_FLAG') else []),",
+    'corecrypto -O3 + mtune',
+)
+
+# 3. libpthread-kernel -> -O3 + optional SM8550 mtune (no FP/NEON, keeps ABI macros intact)
+replace_once_text(
+    core / 'scripts/build-libpthread-kernel.py',
+    "                   '-std=gnu11', '-fblocks', '-O2', '-mno-implicit-float',",
+    "                   '-std=gnu11', '-fblocks', '-O3', '-fno-vectorize', '-fno-slp-vectorize', '-mno-implicit-float',\n"
+    "                   *([os.environ['SHENG_MTUNE_FLAG']] if os.environ.get('SHENG_MTUNE_FLAG') else []),",
+    'libpthread-kernel -O3 + mtune',
+)
+
+# 4. ShengUfs / RamBlock / VerifiedRoot (vroot SHA256 + block I/O) -> -O3 (no FP/NEON)
+replace_once_text(
+    core / 'scripts/build-sheng-source-storage.py',
+    "    flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',\n"
+    "             '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1']",
+    "    flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',\n"
+    "             '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1',\n"
+    "             '-O3', '-fno-vectorize', '-fno-slp-vectorize']",
+    'sheng-source-storage -O3',
+)
+
+# 5. NativeAdrenoAccelerator (GPU submit hotpath) -> -O3 (no FP/NEON)
+replace_once_text(
+    core / 'scripts/build-adreno740-accelerator.py',
+    "        '-I', str(ROOT / '.cache/xnu-work/osfmk')]",
+    "        '-O3', '-fno-vectorize', '-fno-slp-vectorize', '-mgeneral-regs-only',\n"
+    "        '-I', str(ROOT / '.cache/xnu-work/osfmk')]",
+    'adreno740-accelerator -O3',
+)

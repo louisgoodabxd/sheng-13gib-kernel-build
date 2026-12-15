@@ -204,10 +204,10 @@ jobs:
           clang++ -std=c++17 -Wall -Wextra -Werror -Wno-unused-function -O1 -g -fsanitize=address,undefined \
             UniXNU/drivers/RamBlock/Test/direct.cpp -o "$tmpdir/ramblock_direct"
           "$tmpdir/ramblock_direct"
-          clang++ -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+          clang++ -std=c++17 -Wall -Wextra -Werror -Wno-unused-function -O1 -g -fsanitize=address,undefined \
             device/drivers/ShengUfs/tests/RootCommands.cpp -o "$tmpdir/ufs_cmds"
           "$tmpdir/ufs_cmds"
-          clang++ -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+          clang++ -std=c++17 -Wall -Wextra -Werror -Wno-unused-function -O1 -g -fsanitize=address,undefined \
             device/drivers/ShengUfs/tests/RootWindowRead.cpp -o "$tmpdir/ufs_winread"
           "$tmpdir/ufs_winread"
           clang -std=c11 -fsyntax-only -Wall -Wextra -Werror \
@@ -260,6 +260,17 @@ jobs:
       - name: Compile and prelink XNU
         working-directory: UniXNU
         run: |
+          # Probe SM8550 microarchitecture tuning flag supported by Apple Clang arm64e (zero ABI risk)
+          SHENG_MTUNE_FLAG=""
+          for cpu in cortex-x3 cortex-a710; do
+            if xcrun --sdk iphoneos clang -arch arm64e -mtune="$cpu" -x c -c /dev/null -o /dev/null 2>/dev/null; then
+              SHENG_MTUNE_FLAG="-mtune=$cpu"
+              break
+            fi
+          done
+          export SHENG_MTUNE_FLAG
+          export XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding ${SHENG_MTUNE_FLAG}"
+          echo "Compiler tuning: SHENG_MTUNE_FLAG=${SHENG_MTUNE_FLAG:-<none>}"
           ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
           ./unixnu fetch --os macos-27
           python3 ../device/scripts/extract-files.py --device ../device
