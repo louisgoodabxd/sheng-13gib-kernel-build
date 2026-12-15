@@ -19,7 +19,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 CPU_TYPE_ARM64 = 0x0100000C
 CPU_SUBTYPE_MASK = 0x00FFFFFF
@@ -780,12 +780,25 @@ def audit_audio_bundle(audit: Auditor, audio_dir: Path) -> Optional[Dict[str, An
 # ar archive / bridge static archive
 # ---------------------------------------------------------------------------
 
-def iter_ar_members(data: bytes) -> List[Tuple[str, bytes]]:
+AR_SYMDEF_NAMES = {
+    "__.SYMDEF",
+    "__.SYMDEF SORTED",
+    "__.SYMDEF_64",
+    "__.SYMDEF_64 SORTED",
+}
+
+
+def is_ar_symdef_name(name: str) -> bool:
+    """Return True for BSD/Mach-O archive symbol-table pseudo-members."""
+    stripped = name.strip()
+    return stripped in AR_SYMDEF_NAMES or stripped.startswith("__.SYMDEF")
+
+
+def _iter_ar_records(data: bytes) -> Iterator[Tuple[str, str, bytes]]:
     if not data.startswith(b"!<arch>\n"):
         raise MachOError("not a Unix ar archive")
     pos = 8
     longnames: Optional[bytes] = None
-    members: List[Tuple[str, bytes]] = []
 
     def resolve_long(offset: int) -> str:
         if longnames is None or offset < 0 or offset >= len(longnames):
@@ -820,7 +833,8 @@ def iter_ar_members(data: bytes) -> List[Tuple[str, bytes]]:
         if raw_name == "//":
             longnames = body
             continue
-        if raw_name in ("/", "/SYM64/", "__.SYMDEF", "__.SYMDEF SORTED"):
+        if raw_name in ("/", "/SYM64/"):
+            yield ("symdef", raw_name, body)
             continue
         if raw_name.startswith("/") and raw_name[1:].isdigit():
             name = resolve_long(int(raw_name[1:]))
@@ -835,8 +849,31 @@ def iter_ar_members(data: bytes) -> List[Tuple[str, bytes]]:
             body = body[nlen:]
         else:
             name = raw_name.rstrip("/")
-        members.append((name, body))
-    return members
+        if is_ar_symdef_name(name):
+            yield ("symdef", name, body)
+        else:
+            yield ("member", name, body)
+
+
+def iter_ar_members(data: bytes) -> List[Tuple[str, bytes]]:
+    """Return real archive members, skipping symbol-table pseudo-members."""
+    return [
+        (name, body)
+        for kind, name, body in _iter_ar_records(data)
+        if kind == "member"
+    ]
+
+
+def parse_ar_archive(data: bytes) -> Tuple[List[Tuple[str, bytes]], List[str]]:
+    """Return (real members, symdef pseudo-member names)."""
+    members: List[Tuple[str, bytes]] = []
+    symdef_names: List[str] = []
+    for kind, name, body in _iter_ar_records(data):
+        if kind == "symdef":
+            symdef_names.append(name)
+        else:
+            members.append((name, body))
+    return members, symdef_names
 
 
 def audit_bridge_archive(audit: Auditor, bridge_path: Path) -> Dict[str, Any]:
@@ -856,12 +893,16 @@ def audit_bridge_archive(audit: Auditor, bridge_path: Path) -> Dict[str, Any]:
     audit.add("bridge.exists", True, "%s (%d bytes)" % (bridge_path, len(data)))
 
     try:
-        members = iter_ar_members(data)
+        members, symdef_names = parse_ar_archive(data)
     except (MachOError, struct.error, ValueError) as exc:
         audit.fail("bridge.parse", str(exc))
         return result
-    audit.add("bridge.parse", True, "members=%d" % len(members))
-    audit.add("bridge.nonempty", bool(members), "member_count=%d" % len(members))
+    symdef_detail = " symdef_members=%d" % len(symdef_names)
+    if symdef_names:
+        symdef_detail += " (%s)" % ", ".join(symdef_names[:4])
+    audit.add("bridge.parse", True, "members=%d%s" % (len(members), symdef_detail))
+    audit.add("bridge.nonempty", bool(members),
+              "member_count=%d symdef_members=%d" % (len(members), len(symdef_names)))
     if not members:
         return result
 
@@ -947,11 +988,14 @@ def audit_bridge_archive(audit: Auditor, bridge_path: Path) -> Dict[str, Any]:
         "file_size": len(data),
         "file_sha256": hashlib.sha256(data).hexdigest(),
         "member_count": len(members),
+        "symdef_members": len(symdef_names),
+        "symdef_member_names": symdef_names,
         "valid_object_count": valid_objects,
         "members": member_reports,
         "metrics": {
             "file_size": len(data),
             "member_count": len(members),
+            "symdef_members": len(symdef_names),
             "member_bytes": total_member_bytes,
         },
         "debug_sections": all_debug,
