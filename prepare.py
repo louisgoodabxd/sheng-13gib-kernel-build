@@ -88,12 +88,13 @@ if 'CONFIG_XNU_UBSAN_MINIMAL_RUNTIME' not in macos_cfg_text:
 
 # 1. XNU core hot objects -> -O2 + UBSAN_MINIMAL_RUNTIME plumbing (keeps rest of XNU at -Os for __TEXT budget)
 xnu_build = core / 'scripts/build-xnu-4k-baseline.sh'
-replace_once_text(
-    xnu_build,
-    '  BUILD_LTO=0 BOUND_CHECKS=0 BUILD_WERROR="${XNU_BUILD_WERROR:-0}" MAKEJOBS=-j"${JOBS:-4}" \\',
-    '  BUILD_LTO=0 BOUND_CHECKS=0 ${XNU_UBSAN_MINIMAL_RUNTIME:+UBSAN_MINIMAL_RUNTIME="$XNU_UBSAN_MINIMAL_RUNTIME"} BUILD_WERROR="${XNU_BUILD_WERROR:-0}" MAKEJOBS=-j"${JOBS:-4}" \\',
-    'UBSAN_MINIMAL_RUNTIME passthrough',
-)
+if 'XNU_UBSAN_MINIMAL_RUNTIME' not in xnu_build.read_text(encoding='utf-8'):
+    replace_once_text(
+        xnu_build,
+        '  BUILD_LTO=0 BOUND_CHECKS=0 BUILD_WERROR="${XNU_BUILD_WERROR:-0}" MAKEJOBS=-j"${JOBS:-4}" \\',
+        '  BUILD_LTO=0 BOUND_CHECKS=0 ${XNU_UBSAN_MINIMAL_RUNTIME:+UBSAN_MINIMAL_RUNTIME="$XNU_UBSAN_MINIMAL_RUNTIME"} BUILD_WERROR="${XNU_BUILD_WERROR:-0}" MAKEJOBS=-j"${JOBS:-4}" \\',
+        'UBSAN_MINIMAL_RUNTIME passthrough',
+    )
 replace_once_text(
     xnu_build,
     'EXTRA_MAKE_ARGS+=("ubc_subr.o_CFLAGS_ADD=-DXNU_NATIVE_CS_HASH_CACHE=$CS_HASH_CACHE_MODE")',
