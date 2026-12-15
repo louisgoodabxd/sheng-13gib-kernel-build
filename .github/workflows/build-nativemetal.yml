@@ -40,7 +40,7 @@ jobs:
           git remote add origin https://github.com/UniXNU/UniXNU.git
           git fetch --depth 1 --filter=blob:none origin "$UNIXNU_COMMIT"
           git sparse-checkout init --cone
-          git sparse-checkout set scripts
+          git sparse-checkout set scripts patches/mesa
           git checkout -q FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$UNIXNU_COMMIT"
           test -f scripts/make-gpu-addon.py
@@ -64,6 +64,12 @@ jobs:
           test "$(git rev-parse HEAD)" = "$MESA_COMMIT"
           test "$(git rev-parse HEAD^{tree})" = "$MESA_TREE"
           echo "Mesa commit/tree verified"
+          git apply ../UniXNU/patches/mesa/ir3-fragment-consts-leave-pipeline-space.patch
+          git apply ../UniXNU/patches/mesa/ir3-darwin-build-id.patch
+          git apply ../UniXNU/patches/mesa/ir3-portable-asm-roundtrip.patch
+          git apply --include=src/util/os_misc.c ../UniXNU/patches/mesa/mesa-darwin-os-misc-sysctl.patch
+          grep -q "max_const_frag == compiler->max_const_pipeline" src/freedreno/ir3/ir3_shader.h
+          echo "Applied 4 UniXNU Mesa compiler patches (incl. ir3-fragment-consts-leave-pipeline-space)"
 
       - name: Install Meson tooling
         shell: bash
@@ -83,7 +89,7 @@ jobs:
           path: |
             .venv
             mesa-build
-          key: mesa-arm64e-macos15-${{ env.MESA_COMMIT }}-v5-o3-x3-nir
+          key: mesa-arm64e-macos15-${{ env.MESA_COMMIT }}-v6-o3-x3-nir-ir3const
 
       - name: Configure Mesa cross file (arm64e)
         shell: bash
@@ -259,6 +265,8 @@ jobs:
           done
           xcrun --sdk macosx libtool -static -o build/lib/libpm4_a740.a "${PM4_OBJS[@]}"
 
+          # Bump AIR cache compiler suffix so stale unpatched constlen=512 .nmir3 entries are bypassed
+          python3 -c 'from pathlib import Path; p=Path("NativeMetal/cpp/air-to-nir/src/air_to_nir_cabi.cpp"); t=p.read_text(); old="+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d"; assert old in t; p.write_text(t.replace(old, old+"-ir3const", 1))'
           # AIR to NIR
           AIR_SRCS=(mtlb_parser.cpp bitcode_reader.cpp air_metadata.cpp air_to_nir.cpp ir3_pipeline.cpp air_to_nir_cabi.cpp air_cache.cpp)
           AIR_OBJS=()
