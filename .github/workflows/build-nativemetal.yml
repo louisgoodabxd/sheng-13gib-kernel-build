@@ -214,7 +214,7 @@ jobs:
           cd NativeMetal
           cargo --version
           rustc --version
-          RUSTFLAGS="-C opt-level=3 -C lto=fat -C codegen-units=1" cargo build --release -p native-metal-v2-ffi --target aarch64-apple-darwin
+          CARGO_PROFILE_RELEASE_OPT_LEVEL=3 CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 cargo build --release -p native-metal-v2-ffi --target aarch64-apple-darwin
           test -s target/aarch64-apple-darwin/release/libnative_metal_v2_ffi.a
 
       - name: Build arm64e native_metal libs (pm4, air-to-nir, compiler-shim)
