@@ -259,6 +259,20 @@ jobs:
           print(f'PASS: ThinLTO arm64e ld -r collapse validated ({path.stat().st_size} bytes)')
           PYTHON
 
+          # 7. 1-second fail-fast -fmacro-prefix-map smoke test
+          mkdir -p "$tmpdir/long/path/.cache/xnu-work"
+          printf 'const char *f(void) { return __FILE__; }\n' > "$tmpdir/long/path/.cache/xnu-work/test.c"
+          mapped="$(xcrun --sdk iphoneos clang -arch arm64e -fmacro-prefix-map="$tmpdir/long/path/.cache/xnu-work/=xnu/" -E -P "$tmpdir/long/path/.cache/xnu-work/test.c")"
+          if ! printf '%s\n' "$mapped" | grep -Fq '"xnu/test.c"'; then
+            echo "FAIL: __FILE__ was not remapped to xnu/test.c: $mapped" >&2
+            exit 1
+          fi
+          if printf '%s\n' "$mapped" | grep -Fq "$tmpdir"; then
+            echo "FAIL: __FILE__ still contains workspace tmpdir: $mapped" >&2
+            exit 1
+          fi
+          echo "PASS: -fmacro-prefix-map remapped __FILE__ to xnu/test.c"
+
       - name: Install build tools
         run: |
           brew install dtc llvm lld llvm@22 lld@22 cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw
@@ -297,8 +311,18 @@ jobs:
           if xcrun --sdk iphoneos clang -arch arm64e -mno-outline-atomics -x c -c /dev/null -o /dev/null 2>/dev/null; then
             MNO_OUTLINE_ATOMICS="-mno-outline-atomics"
           fi
-          export XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding ${SHENG_MTUNE_FLAG} ${MNO_OUTLINE_ATOMICS}"
+          # Remap workspace paths in __FILE__ to reclaim __TEXT,__cstring budget (3 disjoint prefixes only)
+          WORKSPACE_ROOT="$(cd .. && pwd -P)"
+          XNU_TREE="${WORKSPACE_ROOT}/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree"
+          PREFIX_MAP_FLAGS=""
+          if xcrun --sdk iphoneos clang -arch arm64e -fmacro-prefix-map=/tmp/a=b -x c -c /dev/null -o /dev/null 2>/dev/null; then
+            PREFIX_MAP_FLAGS="-fmacro-prefix-map=${XNU_TREE}/.cache/xnu-work/=xnu/ -fmacro-prefix-map=${XNU_TREE}/build/xnu/ios-obj/EXPORT_HDRS/=xnu/ -fmacro-prefix-map=${WORKSPACE_ROOT}/device/=device/"
+          elif xcrun --sdk iphoneos clang -arch arm64e -ffile-prefix-map=/tmp/a=b -x c -c /dev/null -o /dev/null 2>/dev/null; then
+            PREFIX_MAP_FLAGS="-ffile-prefix-map=${XNU_TREE}/.cache/xnu-work/=xnu/ -ffile-prefix-map=${XNU_TREE}/build/xnu/ios-obj/EXPORT_HDRS/=xnu/ -ffile-prefix-map=${WORKSPACE_ROOT}/device/=device/"
+          fi
+          export XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding ${SHENG_MTUNE_FLAG} ${MNO_OUTLINE_ATOMICS} ${PREFIX_MAP_FLAGS}"
           echo "Compiler tuning: SHENG_MTUNE_FLAG=${SHENG_MTUNE_FLAG:-<none>} MNO_OUTLINE_ATOMICS=${MNO_OUTLINE_ATOMICS:-<unsupported>}"
+          echo "PREFIX_MAP_FLAGS=${PREFIX_MAP_FLAGS:-<none>}"
           echo "Stage-2 flags: SHENG_CORECRYPTO_THINLTO=${SHENG_CORECRYPTO_THINLTO:-1} SHENG_XNU_HOT_O2=${SHENG_XNU_HOT_O2:-1} SHENG_COLD_OZ_MOUTLINE=${SHENG_COLD_OZ_MOUTLINE:-1} SHENG_ENABLE_ORDER_FILE=${SHENG_ENABLE_ORDER_FILE:-1} SHENG_MNO_OUTLINE_ATOMICS=${SHENG_MNO_OUTLINE_ATOMICS:-1} SHENG_VROOT_SHRINK_OZ=${SHENG_VROOT_SHRINK_OZ:-1}"
           ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
           ./unixnu fetch --os macos-27
