@@ -3,7 +3,7 @@
 
 This module is loaded by ``prepare.py`` immediately after its Stage-1 edits and
 keeps the historical public API (``PatchError``, ``apply``, ``check_only``,
-``main``).  It wires the nine build scripts to the Stage-3 sibling modules in
+``main``).  It wires the twelve build scripts to the Stage-3 sibling modules in
 this directory (loaded by path, so no ``sys.path`` setup is required):
 
   * ``stage3_xnu_lists``   -- XNU hot ``-O3`` / cold ``-Oz -moutline`` lists
@@ -24,6 +24,7 @@ Environment gates and defaults:
   SHENG_CORECRYPTO_THINLTO=1   corecrypto archive-scoped ThinLTO
   SHENG_LIBPTHREAD_THINLTO=1   libpthread archive-scoped ThinLTO
   SHENG_DRIVER_O3=1            driver/kernel objects -> -O3 (no vectorize)
+  SHENG_IRIS_O2=1              use -O2 instead of -Os for QcomIris
   SHENG_VROOT_SHRINK_OZ=1      VerifiedRoot objects -> -Oz -moutline
   SHENG_COLD_STORAGE_OZ=1      cold storage objects -> -Oz -moutline
   SHENG_ATH12K_STRIP_DEBUG=0   keep ath12k debug symbols unless explicitly 1
@@ -82,6 +83,9 @@ ARM_DRIVER_SCRIPT = "scripts/build-arm-driver.py"
 ADRENO_KITS_SCRIPT = "scripts/build-adreno740-kits.py"
 GOP_DRIVER_SCRIPT = "scripts/build-gop-legacy-display-27.py"
 ATH12K_SCRIPT = "scripts/build-ath12k-wifi.py"
+SOURCE_DRIVERS_SCRIPT = "scripts/build-sheng-source-drivers.py"
+QCA_BT_SCRIPT = "scripts/build-qca-bluetooth.py"
+QCOM_IRIS_SCRIPT = "scripts/build-qcom-iris.py"
 
 DRIVER_SCRIPTS = (
     ADRENO_ACCEL_SCRIPT,
@@ -89,6 +93,9 @@ DRIVER_SCRIPTS = (
     ADRENO_KITS_SCRIPT,
     GOP_DRIVER_SCRIPT,
     ATH12K_SCRIPT,
+    SOURCE_DRIVERS_SCRIPT,
+    QCA_BT_SCRIPT,
+    QCOM_IRIS_SCRIPT,
 )
 
 TARGETS = (
@@ -101,6 +108,9 @@ TARGETS = (
     (ADRENO_KITS_SCRIPT, "device"),
     (GOP_DRIVER_SCRIPT, "device"),
     (ATH12K_SCRIPT, "device"),
+    (SOURCE_DRIVERS_SCRIPT, "core"),
+    (QCA_BT_SCRIPT, "device"),
+    (QCOM_IRIS_SCRIPT, "device"),
 )
 
 COLD_STORAGE_SOURCES = (
@@ -133,7 +143,9 @@ _SOURCE_STORAGE_FLAGS_NEW = (
     "             '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1',\n"
     "             '-fno-vectorize', '-fno-slp-vectorize']\n"
     "    if os.environ.get('SHENG_MNO_OUTLINE_ATOMICS', '1') != '0':\n"
-    "        flags.append('-mno-outline-atomics')"
+    "        flags.append('-mno-outline-atomics')\n"
+    "    if os.environ.get('SHENG_MTUNE_FLAG'):\n"
+    "        flags.append(os.environ['SHENG_MTUNE_FLAG'])"
 )
 
 _SOURCE_STORAGE_LOOP_OLD = (
@@ -266,6 +278,24 @@ def _transform(name: str, text: str, order_expr: str) -> tuple[str, bool]:
         )
     if name == ATH12K_SCRIPT:
         return patch_ath12k(text)
+    if name == SOURCE_DRIVERS_SCRIPT:
+        return _call_sibling(
+            "sheng-source-drivers",
+            stage3_drivers_o3.patch_source_drivers,
+            text,
+        )
+    if name == QCA_BT_SCRIPT:
+        return _call_sibling(
+            "qca-bluetooth",
+            stage3_drivers_o3.patch_qca_bluetooth,
+            text,
+        )
+    if name == QCOM_IRIS_SCRIPT:
+        return _call_sibling(
+            "qcom-iris",
+            stage3_drivers_o3.patch_qcom_iris,
+            text,
+        )
     raise PatchError(f"unknown Stage-3 target: {name}")
 
 
@@ -321,6 +351,7 @@ def _verify_source_storage(text: str) -> None:
 
     required_markers = (
         "SHENG_MNO_OUTLINE_ATOMICS",
+        "SHENG_MTUNE_FLAG",
         "SHENG_VROOT_SHRINK_OZ",
         "SHENG_COLD_STORAGE_OZ",
         "cold_storage_sources = {",

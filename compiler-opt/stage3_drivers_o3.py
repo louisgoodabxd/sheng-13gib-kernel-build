@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stage-3 kernel-driver optimization patches for UniXNU / UniXNU-sheng.
 
-This module patches the five driver/kernel build scripts with idempotent,
+This module patches the eight driver/kernel build scripts with idempotent,
 exactly-anchored transforms:
 
   * core/scripts/build-arm-driver.py
@@ -9,10 +9,15 @@ exactly-anchored transforms:
   * device/scripts/build-gop-legacy-display-27.py
   * device/scripts/build-ath12k-wifi.py
   * core/scripts/build-adreno740-accelerator.py
+  * core/scripts/build-sheng-source-drivers.py
+  * device/scripts/build-qca-bluetooth.py
+  * device/scripts/build-qcom-iris.py
 
 Environment gates and safe defaults:
   SHENG_DRIVER_O3=1            promote driver objects to -O3 (no vectorization)
   SHENG_MNO_OUTLINE_ATOMICS=1  add -mno-outline-atomics where safe (default 1)
+  SHENG_IRIS_O2=1              use -O2 instead of -Os for QcomIris (default 1)
+  SHENG_MTUNE_FLAG             optional -mtune flag propagated to all drivers
 
 Every function accepts either the raw CI-pinned script or a copy already
 prepared by Stage-1 prepare.py / Stage-2 compiler optimizations, verifies its
@@ -60,15 +65,18 @@ _ARM_FLAGS = (
     "    command += ['-O3', '-fno-vectorize', '-fno-slp-vectorize']\n"
     "if os.environ.get('SHENG_MNO_OUTLINE_ATOMICS', '1') != '0':\n"
     "    command += ['-mno-outline-atomics']\n"
+    "if os.environ.get('SHENG_MTUNE_FLAG'):\n"
+    "    command += [os.environ['SHENG_MTUNE_FLAG']]\n"
 )
 
 
 def patch_arm_driver(text: str) -> tuple[str, bool]:
-    """Add -O3 (no vectorize) and -mno-outline-atomics to build-arm-driver.py."""
+    """Add -O3 (no vectorize), -mno-outline-atomics and mtune to build-arm-driver.py."""
     if (
         "import json\nimport os\n" in text
         and "SHENG_DRIVER_O3" in text
         and "SHENG_MNO_OUTLINE_ATOMICS" in text
+        and "SHENG_MTUNE_FLAG" in text
     ):
         return text, False
     changed = False
@@ -104,15 +112,18 @@ _KITS_FLAGS = (
     "            command.append('-mgeneral-regs-only')\n"
     "    if os.environ.get('SHENG_MNO_OUTLINE_ATOMICS', '1') != '0':\n"
     "        command.append('-mno-outline-atomics')\n"
+    "    if os.environ.get('SHENG_MTUNE_FLAG'):\n"
+    "        command += [os.environ['SHENG_MTUNE_FLAG']]\n"
 )
 
 
 def patch_adreno_kits(text: str) -> tuple[str, bool]:
-    """Add driver -O3 / C -mgeneral-regs-only / -mno-outline-atomics to adreno kits."""
+    """Add driver -O3 / C -mgeneral-regs-only / -mno-outline-atomics / mtune to adreno kits."""
     if (
         "import hashlib, json, os, subprocess, sys\n" in text
         and "SHENG_DRIVER_O3" in text
         and "SHENG_MNO_OUTLINE_ATOMICS" in text
+        and "SHENG_MTUNE_FLAG" in text
     ):
         return text, False
     changed = False
@@ -152,6 +163,7 @@ _GOP_CPP_NEW = (
     "            # SHENG_GOP_CPP_O3\n"
     "            *(['-O3', '-fno-vectorize', '-fno-slp-vectorize', '-mno-outline-atomics'] "
     "if os.environ.get('SHENG_DRIVER_O3', '1') != '0' else []),\n"
+    "            *([os.environ['SHENG_MTUNE_FLAG']] if os.environ.get('SHENG_MTUNE_FLAG') else []),\n"
     "            *extra]\n"
 )
 
@@ -166,15 +178,26 @@ _GOP_C_NEW = (
     "        cmd += ['-Oz', '-moutline']\n"
     "    elif os.environ.get('SHENG_DRIVER_O3', '1') != '0':\n"
     "        cmd += ['-O3', '-fno-vectorize', '-fno-slp-vectorize', '-mno-outline-atomics']\n"
+    "    if os.environ.get('SHENG_MTUNE_FLAG'):\n"
+    "        cmd += [os.environ['SHENG_MTUNE_FLAG']]\n"
     "    cmd += ['-Wall', '-Wextra', '-Werror', '-mgeneral-regs-only', '-I', "
     "str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / 'kits/sheng')]\n"
 )
 
+_GOP_IRIS_ANCHOR = (
+    "    compile_cpp(src, IRIS_OUT / (src.stem + '.o'), iris_flags + ('-Os',))   # native text is short of room\n"
+)
+_GOP_IRIS_NEW = (
+    "    compile_cpp(src, IRIS_OUT / (src.stem + '.o'), iris_flags + (('-O2',) "
+    "if os.environ.get('SHENG_IRIS_O2', '1') != '0' else ('-Os',)))   # SHENG_IRIS_O2\n"
+)
+
 
 def patch_gop_driver_o3(text: str) -> tuple[str, bool]:
-    """Patch compile_cpp and compile_c independently (distinct idempotency markers)."""
+    """Patch compile_cpp, compile_c and the IRIS -O2/-Os gate independently."""
     cpp_changed = False
     c_changed = False
+    iris_changed = False
     if _GOP_CPP_MARKER not in text:
         text = _replace_unique(
             text,
@@ -191,7 +214,15 @@ def patch_gop_driver_o3(text: str) -> tuple[str, bool]:
             "build-gop-legacy-display-27: compile_c cold/warm O3",
         )
         c_changed = True
-    return text, (cpp_changed or c_changed)
+    if "SHENG_IRIS_O2" not in text:
+        text = _replace_unique(
+            text,
+            _GOP_IRIS_ANCHOR,
+            _GOP_IRIS_NEW,
+            "build-gop-legacy-display-27: iris SHENG_IRIS_O2 gate",
+        )
+        iris_changed = True
+    return text, (cpp_changed or c_changed or iris_changed)
 
 
 # ---------------------------------------------------------------------------
@@ -276,11 +307,19 @@ _ACC_ATOMICS = (
     "if os.environ.get('SHENG_MNO_OUTLINE_ATOMICS', '1') != '0':\n"
     "    cmd.append('-mno-outline-atomics')\n"
 )
+_ACC_MTUNE = (
+    "if os.environ.get('SHENG_MTUNE_FLAG'):\n"
+    "    cmd.append(os.environ['SHENG_MTUNE_FLAG'])\n"
+)
 
 
 def patch_adreno_accel(text: str) -> tuple[str, bool]:
-    """Add gated -O3 and preserve/apply the Stage-2 -mno-outline-atomics gate."""
-    if "SHENG_DRIVER_O3" in text and "SHENG_MNO_OUTLINE_ATOMICS" in text:
+    """Add gated -O3, preserve/apply Stage-2 atomics gate and propagate mtune."""
+    if (
+        "SHENG_DRIVER_O3" in text
+        and "SHENG_MNO_OUTLINE_ATOMICS" in text
+        and "SHENG_MTUNE_FLAG" in text
+    ):
         return text, False
     changed = False
     if "SHENG_DRIVER_O3" not in text:
@@ -307,6 +346,143 @@ def patch_adreno_accel(text: str) -> tuple[str, bool]:
             "build-adreno740-accelerator: -mno-outline-atomics",
         )
         changed = True
+    if "SHENG_MTUNE_FLAG" not in text:
+        text = _replace_unique(
+            text,
+            _ACC_OSFMK_TAIL,
+            _ACC_OSFMK_TAIL + _ACC_MTUNE,
+            "build-adreno740-accelerator: SHENG_MTUNE_FLAG",
+        )
+        changed = True
+    return text, changed
+
+
+# ---------------------------------------------------------------------------
+# 6. core/scripts/build-sheng-source-drivers.py
+# ---------------------------------------------------------------------------
+
+_SD_EXTRA_ANCHOR = "    extra = ['-I', str(tree / '.cache/xnu-work/osfmk')]\n"
+_SD_EXTRA_NEW = (
+    "    extra = ['-I', str(tree / '.cache/xnu-work/osfmk'),\n"
+    "             *(['-O3', '-fno-vectorize', '-fno-slp-vectorize'] if os.environ.get('SHENG_DRIVER_O3', '1') != '0' else []),\n"
+    "             *(['-mno-outline-atomics'] if os.environ.get('SHENG_MNO_OUTLINE_ATOMICS', '1') != '0' else []),\n"
+    "             *([os.environ['SHENG_MTUNE_FLAG']] if os.environ.get('SHENG_MTUNE_FLAG') else [])]\n"
+)
+
+
+def patch_source_drivers(text: str) -> tuple[str, bool]:
+    """Promote hot HID/Touch/Buttons/GeniSPI/NVT driver compiles to -O3."""
+    if (
+        "import os\n" in text
+        and "SHENG_DRIVER_O3" in text
+        and "SHENG_MNO_OUTLINE_ATOMICS" in text
+        and "SHENG_MTUNE_FLAG" in text
+    ):
+        return text, False
+    changed = False
+    if "import os\n" not in text:
+        text = _replace_unique(
+            text,
+            "import json\n",
+            "import json\nimport os\n",
+            "build-sheng-source-drivers: import os",
+        )
+        changed = True
+    if "SHENG_DRIVER_O3" not in text:
+        text = _replace_unique(
+            text,
+            _SD_EXTRA_ANCHOR,
+            _SD_EXTRA_NEW,
+            "build-sheng-source-drivers: driver -O3/atomics/mtune extra flags",
+        )
+        changed = True
+    return text, changed
+
+
+# ---------------------------------------------------------------------------
+# 7. device/scripts/build-qca-bluetooth.py
+# ---------------------------------------------------------------------------
+
+_QB_ANCHOR = (
+    "    obj=out/(source.stem+'.o');cc=list(base);cc[cc.index('-xc')+1]=str(source);cc[cc.index('-o')+1]=str(obj)\n"
+)
+_QB_FLAGS = (
+    "    if os.environ.get('SHENG_DRIVER_O3', '1') != '0':\n"
+    "        cc = [arg for arg in cc if arg not in ('-Oz', '-moutline')]\n"
+    "        cc += ['-O3', '-fno-vectorize', '-fno-slp-vectorize']\n"
+    "    if os.environ.get('SHENG_MNO_OUTLINE_ATOMICS', '1') != '0':\n"
+    "        cc += ['-mno-outline-atomics']\n"
+    "    if os.environ.get('SHENG_MTUNE_FLAG'):\n"
+    "        cc += [os.environ['SHENG_MTUNE_FLAG']]\n"
+)
+
+
+def patch_qca_bluetooth(text: str) -> tuple[str, bool]:
+    """Strip inherited cold -Oz/-moutline and promote hot Bluetooth/SoC objects to -O3."""
+    if (
+        "import argparse,hashlib,json,os,subprocess,sys" in text
+        and "SHENG_DRIVER_O3" in text
+        and "SHENG_MNO_OUTLINE_ATOMICS" in text
+        and "SHENG_MTUNE_FLAG" in text
+    ):
+        return text, False
+    changed = False
+    if "import argparse,hashlib,json,os,subprocess,sys" not in text and "import os\n" not in text:
+        text = _replace_unique(
+            text,
+            "import argparse,hashlib,json,subprocess,sys\n",
+            "import argparse,hashlib,json,os,subprocess,sys\n",
+            "build-qca-bluetooth: import os",
+        )
+        changed = True
+    if "SHENG_DRIVER_O3" not in text:
+        text = _replace_unique(
+            text,
+            _QB_ANCHOR,
+            _QB_ANCHOR + _QB_FLAGS,
+            "build-qca-bluetooth: strip cold -Oz/-moutline + -O3 flags",
+        )
+        changed = True
+    return text, changed
+
+
+# ---------------------------------------------------------------------------
+# 8. device/scripts/build-qcom-iris.py
+# ---------------------------------------------------------------------------
+
+_QI_IMPORT_OLD = "import argparse, hashlib, json, subprocess, sys\n"
+_QI_IMPORT_NEW = "import argparse, hashlib, json, os, subprocess, sys\n"
+_QI_FLAGS_ANCHOR = (
+    "    # -Os: the kernel's native text has little room left below the collection data.\n"
+    "    cmd += ['-Os', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-mgeneral-regs-only'] + ['-I' + str(d) for d in includes]\n"
+)
+_QI_FLAGS_NEW = (
+    "    # SHENG_IRIS_O2: restore -O2 now that kernel native text has headroom; 0 reverts to -Os.\n"
+    "    cmd += [\n"
+    "        *(('-O2', '-fno-vectorize', '-fno-slp-vectorize') if os.environ.get('SHENG_IRIS_O2', '1') != '0' else ('-Os',)),\n"
+    "        *(['-mno-outline-atomics'] if os.environ.get('SHENG_MNO_OUTLINE_ATOMICS', '1') != '0' else []),\n"
+    "        *([os.environ['SHENG_MTUNE_FLAG']] if os.environ.get('SHENG_MTUNE_FLAG') else []),\n"
+    "    ]\n"
+    "    cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-mgeneral-regs-only'] + ['-I' + str(d) for d in includes]\n"
+)
+
+
+def patch_qcom_iris(text: str) -> tuple[str, bool]:
+    """Restore -O2 (gated by SHENG_IRIS_O2) and add driver flags to build-qcom-iris.py."""
+    if (
+        "import argparse, hashlib, json, os, subprocess, sys" in text
+        and "SHENG_IRIS_O2" in text
+        and "SHENG_MNO_OUTLINE_ATOMICS" in text
+        and "SHENG_MTUNE_FLAG" in text
+    ):
+        return text, False
+    changed = False
+    if "import argparse, hashlib, json, os, subprocess, sys" not in text:
+        text = _replace_unique(text, _QI_IMPORT_OLD, _QI_IMPORT_NEW, "build-qcom-iris: import os")
+        changed = True
+    if "SHENG_IRIS_O2" not in text:
+        text = _replace_unique(text, _QI_FLAGS_ANCHOR, _QI_FLAGS_NEW, "build-qcom-iris: SHENG_IRIS_O2 flags")
+        changed = True
     return text, changed
 
 
@@ -319,6 +495,7 @@ EXPECTED_DRIVER_MARKERS: dict[str, list[str]] = {
         "import json\nimport os\n",
         "SHENG_DRIVER_O3",
         "SHENG_MNO_OUTLINE_ATOMICS",
+        "SHENG_MTUNE_FLAG",
         "'-O3', '-fno-vectorize', '-fno-slp-vectorize'",
         "'-mno-outline-atomics'",
         "check_object(destination.read_bytes(), component)",
@@ -327,6 +504,7 @@ EXPECTED_DRIVER_MARKERS: dict[str, list[str]] = {
         "import hashlib, json, os, subprocess, sys",
         "SHENG_DRIVER_O3",
         "SHENG_MNO_OUTLINE_ATOMICS",
+        "SHENG_MTUNE_FLAG",
         "'-O3', '-fno-vectorize', '-fno-slp-vectorize'",
         "'-mgeneral-regs-only'",
         "'-mno-outline-atomics'",
@@ -337,8 +515,10 @@ EXPECTED_DRIVER_MARKERS: dict[str, list[str]] = {
         "SHENG_GOP_CPP_O3",
         "SHENG_GOP_C_O3",
         "SHENG_DRIVER_O3",
+        "SHENG_MTUNE_FLAG",
+        "SHENG_IRIS_O2",
         "if os.environ.get('SHENG_DRIVER_O3', '1') != '0' else [])",
-        "iris_flags + ('-Os',)",
+        "iris_flags + (('-O2',) if os.environ.get('SHENG_IRIS_O2', '1') != '0' else ('-Os',))",
         "_cold = Path(src).name in ('Wn8030Firmware.c', 'AdspFirmware.c', 'QcomMdt.c')",
         "'-Oz', '-moutline'",
         "'-O3', '-fno-vectorize', '-fno-slp-vectorize', '-mno-outline-atomics'",
@@ -359,9 +539,39 @@ EXPECTED_DRIVER_MARKERS: dict[str, list[str]] = {
     "scripts/build-adreno740-accelerator.py": [
         "SHENG_DRIVER_O3",
         "SHENG_MNO_OUTLINE_ATOMICS",
+        "SHENG_MTUNE_FLAG",
         "'-O3', '-fno-vectorize', '-fno-slp-vectorize'",
         "'-mno-outline-atomics'",
         "subprocess.run(cmd, cwd=record['directory'], check=True)",
+    ],
+    "scripts/build-sheng-source-drivers.py": [
+        "import os\n",
+        "SHENG_DRIVER_O3",
+        "SHENG_MNO_OUTLINE_ATOMICS",
+        "SHENG_MTUNE_FLAG",
+        "'-O3', '-fno-vectorize', '-fno-slp-vectorize'",
+        "'-mno-outline-atomics'",
+        "extra + flags",
+    ],
+    "scripts/build-qca-bluetooth.py": [
+        "import argparse,hashlib,json,os,subprocess,sys",
+        "SHENG_DRIVER_O3",
+        "SHENG_MNO_OUTLINE_ATOMICS",
+        "SHENG_MTUNE_FLAG",
+        "cc = [arg for arg in cc if arg not in ('-Oz', '-moutline')]",
+        "'-O3', '-fno-vectorize', '-fno-slp-vectorize'",
+        "'-mno-outline-atomics'",
+        "-Wno-sign-compare",
+    ],
+    "scripts/build-qcom-iris.py": [
+        "import argparse, hashlib, json, os, subprocess, sys",
+        "SHENG_IRIS_O2",
+        "SHENG_MNO_OUTLINE_ATOMICS",
+        "SHENG_MTUNE_FLAG",
+        "('-O2', '-fno-vectorize', '-fno-slp-vectorize')",
+        "'-Os'",
+        "'-mno-outline-atomics'",
+        "'-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-mgeneral-regs-only'",
     ],
 }
 
@@ -376,6 +586,9 @@ def verify_driver_o3(name: str, text: str) -> None:
     for marker in EXPECTED_DRIVER_MARKERS[name]:
         if marker not in text:
             raise PatchError(f"{name}: missing expected marker {marker!r}")
+
+    if "-fno-jump-tables" in text:
+        raise PatchError(f"{name}: -fno-jump-tables must not be present")
 
     if name == "scripts/build-arm-driver.py":
         if text.count("check_object(destination.read_bytes(), component)") != 1:
@@ -414,10 +627,18 @@ def verify_driver_o3(name: str, text: str) -> None:
             raise PatchError("build-gop-legacy-display-27: compile_cpp gate must appear once before *extra")
         if text.index(gate) > extra_pos:
             raise PatchError("build-gop-legacy-display-27: compile_cpp gate must precede *extra")
-        if text.count("iris_flags + ('-Os',)") != 1:
-            raise PatchError("build-gop-legacy-display-27: iris -Os override must remain intact")
-        if text.index("iris_flags + ('-Os',)") < text.index("def compile_c("):
+        iris_call = "iris_flags + (('-O2',) if os.environ.get('SHENG_IRIS_O2', '1') != '0' else ('-Os',))"
+        if text.count(iris_call) != 1:
+            raise PatchError("build-gop-legacy-display-27: iris SHENG_IRIS_O2 gate missing")
+        if "iris_flags + ('-Os',)" in text:
+            raise PatchError("build-gop-legacy-display-27: old forced -Os iris call still present")
+        if text.index(iris_call) < text.index("def compile_c("):
             raise PatchError("build-gop-legacy-display-27: iris override moved unexpectedly")
+        mtune_line = "*([os.environ['SHENG_MTUNE_FLAG']] if os.environ.get('SHENG_MTUNE_FLAG') else []),"
+        if text.count(mtune_line) != 1:
+            raise PatchError("build-gop-legacy-display-27: compile_cpp mtune gate missing")
+        if text.index(mtune_line) > extra_pos:
+            raise PatchError("build-gop-legacy-display-27: compile_cpp mtune gate must precede *extra")
         if text.count("_cold = Path(src).name in ('Wn8030Firmware.c', 'AdspFirmware.c', 'QcomMdt.c')") != 1:
             raise PatchError("build-gop-legacy-display-27: compile_c _cold definition missing")
         if text.count("elif os.environ.get('SHENG_DRIVER_O3', '1') != '0':") != 1:
@@ -436,8 +657,38 @@ def verify_driver_o3(name: str, text: str) -> None:
     elif name == "scripts/build-adreno740-accelerator.py":
         if _ACC_STAGE1_LINE in text:
             raise PatchError("build-adreno740-accelerator: ungated Stage-1 -O3 line still present")
-        if text.count("SHENG_DRIVER_O3") < 1 or text.count("SHENG_MNO_OUTLINE_ATOMICS") < 1:
+        if (
+            text.count("SHENG_DRIVER_O3") < 1
+            or text.count("SHENG_MNO_OUTLINE_ATOMICS") < 1
+            or text.count("SHENG_MTUNE_FLAG") < 1
+        ):
             raise PatchError("build-adreno740-accelerator: missing gates")
+
+    elif name == "scripts/build-sheng-source-drivers.py":
+        if "extra + flags" not in text:
+            raise PatchError("build-sheng-source-drivers: extra + flags call changed")
+        gate_pos = text.index("SHENG_DRIVER_O3")
+        if gate_pos < text.index("def compile_command("):
+            raise PatchError("build-sheng-source-drivers: gate must be in main extra flags")
+        if gate_pos > text.index("compile_command(source_record"):
+            raise PatchError("build-sheng-source-drivers: gate must precede compile_command call")
+
+    elif name == "scripts/build-qca-bluetooth.py":
+        strip = "cc = [arg for arg in cc if arg not in ('-Oz', '-moutline')]"
+        if strip not in text:
+            raise PatchError("build-qca-bluetooth: cold -Oz/-moutline stripping missing")
+        if "-Wno-sign-compare" not in text:
+            raise PatchError("build-qca-bluetooth: -Wno-sign-compare must remain")
+        if text.index("SHENG_DRIVER_O3") > text.index(strip):
+            raise PatchError("build-qca-bluetooth: strip must be guarded by SHENG_DRIVER_O3")
+
+    elif name == "scripts/build-qcom-iris.py":
+        if "cmd += ['-Os'," in text:
+            raise PatchError("build-qcom-iris: unconditioned -Os still present")
+        if "SHENG_IRIS_O2', '1'" not in text:
+            raise PatchError("build-qcom-iris: SHENG_IRIS_O2 gate missing")
+        if "('-O2', '-fno-vectorize', '-fno-slp-vectorize')" not in text:
+            raise PatchError("build-qcom-iris: gated -O2 flag group missing")
 
 
 # ---------------------------------------------------------------------------
@@ -463,6 +714,14 @@ _TARGETS = [
         "scripts/build-adreno740-accelerator.py",
         patch_adreno_accel,
     ),
+    (
+        "scripts/build-sheng-source-drivers.py",
+        "core",
+        "scripts/build-sheng-source-drivers.py",
+        patch_source_drivers,
+    ),
+    ("scripts/build-qca-bluetooth.py", "device", "scripts/build-qca-bluetooth.py", patch_qca_bluetooth),
+    ("scripts/build-qcom-iris.py", "device", "scripts/build-qcom-iris.py", patch_qcom_iris),
 ]
 
 
@@ -481,6 +740,10 @@ def _check_and_idempotent(name: str, raw: str, transform, label: str) -> None:
         raise PatchError(f"{name}: {label} first run left text byte-identical")
     compile(patched, name, "exec")
     verify_driver_o3(name, patched)
+    if "-fno-jump-tables" in patched:
+        raise PatchError(f"{name}: {label} generated script contains -fno-jump-tables")
+    if "SHENG_MTUNE_FLAG" not in patched:
+        raise PatchError(f"{name}: {label} generated script missing SHENG_MTUNE_FLAG")
     again, changed2 = transform(patched)
     if changed2 or again != patched:
         raise PatchError(f"{name}: {label} second run not idempotent (changed={changed2})")
@@ -527,7 +790,7 @@ def self_test(core: Path, device: Path) -> int:
             stage2 = _replace_unique(stage2, _ATH_OLD_FLAGS, _ATH_NEW_FLAGS, "self-test: simulate Stage-2 ath flags")
             _check_and_idempotent(name, stage2, transform, "stage2-prepared")
 
-    print("PASS stage3_drivers_o3 self-test: 5 scripts raw + Stage-1/Stage-2 prepared variants")
+    print("PASS stage3_drivers_o3 self-test: 8 scripts raw + Stage-1/Stage-2 prepared variants")
     return 0
 
 
