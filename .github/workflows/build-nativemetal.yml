@@ -293,6 +293,34 @@ jobs:
             NativeMetal/target/aarch64-apple-darwin/release/libnative_metal_v2_ffi.a \
             build/lib/libnative_metal_v2_ffi_pac.a
           test -s build/lib/libnative_metal_v2_ffi_pac.a
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+          p = Path('build/lib/libnative_metal_v2_ffi_pac.a')
+          data = bytearray(p.read_bytes())
+          assert data[:8] == b'!<arch>\n'
+          pos = 8
+          patched = 0
+          while pos + 60 <= len(data):
+              hdr = data[pos:pos+60]
+              name = hdr[:16].decode('ascii', 'ignore')
+              size = int(hdr[48:58].decode('ascii').strip())
+              body_start = pos + 60
+              obj_start = body_start
+              if name.startswith('#1/'):
+                  nlen = int(name[3:].strip())
+                  obj_start += nlen
+              if obj_start + 12 <= body_start + size:
+                  magic, cputype, subtype = struct.unpack_from('<III', data, obj_start)
+                  if magic == 0xfeedfacf and cputype == 0x0100000c and subtype == 0:
+                      struct.pack_into('<I', data, obj_start + 8, 2)  # CPU_SUBTYPE_ARM64E
+                      patched += 1
+              pos = body_start + size + (size & 1)
+          p.write_bytes(data)
+          print(f'Patched {patched} arm64->arm64e Mach-O members in {p}')
+          assert patched > 0
+          PY
+          xcrun --sdk macosx ranlib build/lib/libnative_metal_v2_ffi_pac.a
           echo "PAC-redefined Rust archive: $(ls -lh build/lib/libnative_metal_v2_ffi_pac.a)"
 
       - name: Compile NativeAdrenoMetalV2.mm and RustPacBoundary.c, link bundle
