@@ -25,7 +25,7 @@ diff --git a/package/BootLog.c b/package/BootLog.c
  static const char boot_log_dc_fmt_00[] __attribute__((section("__DATA_CONST,__const"))) = "[gpu preempt] %s trig %u done %u skip %u fault %u disjoint %u wptr %u last %uus | loaded %u flight %u cntl %x | check %x %x %x %x %x f%u | dead %u rescues %u | rec0 rptr %x wptr %x err %x info %x | rec1 rptr %x wptr %x err %x info %x | cpsw irq %u last %x | switches logged %u | nudges %u";
  static const char boot_log_dc_fmt_01[] __attribute__((section("__DATA_CONST,__const"))) = "[swap stats] validated %u kicks %u refused(in flight %u not ready %u no head %u latch %u) fence waits %u copy %u blank %u flips %u latches %u retires %u slow %u longest %uus max depth %u | rings tl=%u stall=%u dcvs=%u | scanout waits deadline %u int %u other %u woken %u";
  static const char boot_log_dc_fmt_02[] __attribute__((section("__DATA_CONST,__const"))) = "[maint walk] submissions=%llu visited=%llu held=%llu | completions=%llu visited=%llu | reclassified=%llu reassert visited=%llu | sync skipped map=%u unmap=%u | sync audit n=%u lines=%u dirty=%u stale=%u distrusted=%u fail=%x | all=%u";
-@@ -426,6 +434,30 @@
+@@ -426,6 +434,31 @@
  extern volatile uint32_t native_cpufreq_boosts __attribute__((weak_import));
  extern volatile uint32_t native_cpufreq_frame[2] __attribute__((weak_import));
  extern volatile uint32_t native_cpufreq_throttle[9] __attribute__((weak_import));
@@ -35,6 +35,7 @@ diff --git a/package/BootLog.c b/package/BootLog.c
 +// gpu-display: GMU GX idle OOB state machine and DPU screen-off gate telemetry
 +extern volatile uint32_t native_gpu_oob[12] __attribute__((weak_import));
 +extern volatile uint32_t native_legacy_screenoff[8] __attribute__((weak_import));
++extern volatile uint64_t native_legacy_last_display_wait __attribute__((weak_import));
 +// power-io: Wi-Fi PS/fast-join, APFS TRIM v2, UFS 1 MiB bounce, touch lid gate, audio lead, sleep storm guard
 +extern volatile uint32_t native_wifi_power_stats[8] __attribute__((weak_import));
 +extern volatile uint32_t native_data_trim_enabled __attribute__((weak_import));

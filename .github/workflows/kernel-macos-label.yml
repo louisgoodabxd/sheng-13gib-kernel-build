@@ -231,7 +231,7 @@ jobs:
           stubs = ns['weak_defaults'](Path('device/package/BootLog.c'))
           for sym in (
               'native_cpufreq_lmh', 'native_cpufreq_cap', 'native_gpu_oob',
-              'native_legacy_screenoff', 'native_wifi_power_stats',
+              'native_legacy_screenoff', 'native_legacy_last_display_wait', 'native_wifi_power_stats',
               'native_data_trim_enabled', 'native_ufs_unmap_cap',
               'native_ufs_bounce_stats', 'native_touch_lid_skips',
               'native_audio_lead_cfg', 'sheng_sleep_storm_stats',
