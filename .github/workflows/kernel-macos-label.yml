@@ -201,7 +201,7 @@ jobs:
           clang++ -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
             UniXNU/drivers/RamBlock/Test/persist.cpp -o "$tmpdir/ramblock_persist"
           "$tmpdir/ramblock_persist"
-          clang++ -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+          clang++ -std=c++17 -Wall -Wextra -Werror -Wno-unused-function -O1 -g -fsanitize=address,undefined \
             UniXNU/drivers/RamBlock/Test/direct.cpp -o "$tmpdir/ramblock_direct"
           "$tmpdir/ramblock_direct"
           clang++ -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
