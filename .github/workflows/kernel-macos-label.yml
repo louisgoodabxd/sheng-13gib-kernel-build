@@ -100,10 +100,6 @@ jobs:
             --check-repo UniXNU/drivers/GopFramebuffer
           git -C UniXNU/drivers/GopFramebuffer apply --whitespace=error /tmp/display-off-gate-96c1834.patch
 
-          # 6. VerifiedRoot: pure scalar 8x-unrolled GPR SHA-256 (0 FP/NEON)
-          git -C UniXNU/kits/VerifiedRoot apply --check --whitespace=error "$dp/power-io/09-verifiedroot-fast-scalar-sha256.patch"
-          git -C UniXNU/kits/VerifiedRoot apply --whitespace=error "$dp/power-io/09-verifiedroot-fast-scalar-sha256.patch"
-
           # 7. Core @ 13774047: relaxed-atomic boot-arg cache + JOBS parallelization
           git -C UniXNU apply --check --whitespace=error "$dp/xnu-hotpaths/01-core-bootarg-relaxed-cache-13774047.patch"
           git -C UniXNU apply --whitespace=error "$dp/xnu-hotpaths/01-core-bootarg-relaxed-cache-13774047.patch"
@@ -223,11 +219,6 @@ jobs:
           clang++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror \
             -I device/drivers/Ath12kWifi/include -x c++ device/drivers/Ath12kWifi/include/nw_abi.h
 
-          # 4b. VerifiedRoot scalar 8x-unrolled SHA-256 host test (14 vectors, ASan+UBSan, -Werror)
-          clang -std=c11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -DVR_XNU_SHA256_HOST_TEST -I . \
-            build/tests/test_vroot_scalar_sha256.c -o "$tmpdir/test_vroot_scalar_sha256"
-          "$tmpdir/test_vroot_scalar_sha256"
-
           # 5. Verify BootLog.c weak_defaults() emits clean C11 with zero missing symbols
           python3 - <<'PYTHON'
           import re
@@ -308,7 +299,7 @@ jobs:
           fi
           export XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding ${SHENG_MTUNE_FLAG} ${MNO_OUTLINE_ATOMICS}"
           echo "Compiler tuning: SHENG_MTUNE_FLAG=${SHENG_MTUNE_FLAG:-<none>} MNO_OUTLINE_ATOMICS=${MNO_OUTLINE_ATOMICS:-<unsupported>}"
-          echo "Stage-2 flags: SHENG_CORECRYPTO_THINLTO=${SHENG_CORECRYPTO_THINLTO:-1} SHENG_XNU_HOT_O2=${SHENG_XNU_HOT_O2:-1} SHENG_COLD_OZ_MOUTLINE=${SHENG_COLD_OZ_MOUTLINE:-1} SHENG_ENABLE_ORDER_FILE=${SHENG_ENABLE_ORDER_FILE:-1} SHENG_MNO_OUTLINE_ATOMICS=${SHENG_MNO_OUTLINE_ATOMICS:-1}"
+          echo "Stage-2 flags: SHENG_CORECRYPTO_THINLTO=${SHENG_CORECRYPTO_THINLTO:-1} SHENG_XNU_HOT_O2=${SHENG_XNU_HOT_O2:-1} SHENG_COLD_OZ_MOUTLINE=${SHENG_COLD_OZ_MOUTLINE:-1} SHENG_ENABLE_ORDER_FILE=${SHENG_ENABLE_ORDER_FILE:-1} SHENG_MNO_OUTLINE_ATOMICS=${SHENG_MNO_OUTLINE_ATOMICS:-1} SHENG_VROOT_SHRINK_OZ=${SHENG_VROOT_SHRINK_OZ:-1}"
           ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
           ./unixnu fetch --os macos-27
           python3 ../device/scripts/extract-files.py --device ../device

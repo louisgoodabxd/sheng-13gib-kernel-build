@@ -11,6 +11,7 @@ Environment gates and safe defaults:
   SHENG_COLD_OZ_MOUTLINE=1     cold kdp/dtrace/panic/debug .o -> -Oz -moutline (default 1)
   SHENG_ENABLE_ORDER_FILE=1    Apple ld64 -Wl,-order_file,<abs path> (default 1)
   SHENG_CORECRYPTO_THINLTO=1   archive-scoped ThinLTO for corecrypto (default 1)
+  SHENG_VROOT_SHRINK_OZ=1      VerifiedRoot storage objects -> -Oz -moutline (default 1)
   SHENG_ATH12K_STRIP_DEBUG=0   strip CONFIG_ATH12K_DEBUG (default 0; see note below)
   SHENG_MNO_OUTLINE_ATOMICS=1  add -mno-outline-atomics where safe (default 1)
 
@@ -163,14 +164,16 @@ def patch_corecrypto(text: str) -> tuple[str, bool]:
 # XNU build script
 # ---------------------------------------------------------------------------
 
+HOT_VM_OBJECTS = (
+    "vm_fault.o vm_map.o vm_object.o vm_pageout.o vm_compressor.o vm_resident.o"
+)
 HOT_OBJECTS = (
-    "vm_fault.o pmap.o sched_prim.o ipc_kmsg.o vm_map.o vm_object.o "
-    "vm_pageout.o vm_compressor.o vfs_subr.o vfs_cache.o vfs_vnops.o ipc_mqueue.o "
-    "ipc_right.o locks_arm.o sleh.o thread_act.o turnstile.o"
+    "pmap.o sched_prim.o ipc_kmsg.o vfs_subr.o vfs_cache.o vfs_vnops.o "
+    "ipc_mqueue.o ipc_right.o locks_arm.o sleh.o thread_act.o turnstile.o "
+    "mach_msg.o ipc_port.o syscall_subr.o"
 )
 COLD_OBJECTS = (
-    "kdp.o kdp_machdep.o kdp_udp.o kdp_core.o dtrace.o debug.o "
-    "kern_debug.o panic_dialog.o"
+    "kdp.o kdp_machdep.o kdp_udp.o kdp_core.o dtrace.o debug.o kern_debug.o"
 )
 
 
@@ -229,17 +232,25 @@ def patch_xnu(text: str, order_expr: str) -> tuple[str, bool]:
     changed |= did
 
     hot_cold_block = (
-        "# Stage-2: hot XNU objects -> -O2 (pack hot paths into contiguous iTLB pages)\n"
+        "# Stage-2: hot VM objects -> preserve XNU's -DVM_UNSAFE_TYPES + -O2\n"
         'if [ "${SHENG_XNU_HOT_O2:-1}" = "1" ]; then\n'
-        "  for _hot_obj in " + HOT_OBJECTS.replace(" vm_pageout", " \\\n      vm_pageout").replace(
-            " ipc_right", " \\\n      ipc_right"
-        ) + "; do\n"
+        "  for _hot_vm_obj in "
+        + HOT_VM_OBJECTS.replace(" vm_compressor", " \\\n      vm_compressor")
+        + "; do\n"
+        '    EXTRA_MAKE_ARGS+=("${_hot_vm_obj}_CFLAGS_ADD=-DVM_UNSAFE_TYPES -O2")\n'
+        "  done\n"
+        "# Stage-2: other collision-free hot XNU objects -> -O2\n"
+        "  for _hot_obj in "
+        + HOT_OBJECTS.replace(" ipc_right", " \\\n      ipc_right").replace(
+            " turnstile", " \\\n      turnstile"
+        )
+        + "; do\n"
         '    EXTRA_MAKE_ARGS+=("${_hot_obj}_CFLAGS_ADD=-O2")\n'
         "  done\n"
         "fi\n"
         "# Stage-2: cold diagnostic/KDP/panic/dtrace objects -> -Oz -moutline (reclaim __TEXT_EXEC)\n"
         'if [ "${SHENG_COLD_OZ_MOUTLINE:-1}" = "1" ]; then\n'
-        "  for _cold_obj in " + COLD_OBJECTS.replace(" kern_debug", " \\\n      kern_debug") + "; do\n"
+        "  for _cold_obj in " + COLD_OBJECTS + "; do\n"
         '    EXTRA_MAKE_ARGS+=("${_cold_obj}_CFLAGS_ADD=-Oz -moutline")\n'
         "  done\n"
         "fi\n"
@@ -252,7 +263,7 @@ def patch_xnu(text: str, order_expr: str) -> tuple[str, bool]:
     boot_line = 'EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_BOOT_PROGRESS=$BOOT_PROGRESS"\n'
     text, did = _patch(
         text,
-        "_cold_obj",
+        "_hot_vm_obj",
         [
             (old_stage1_loop, hot_cold_block),
             (boot_line, boot_line + hot_cold_block),
@@ -296,21 +307,58 @@ def patch_libpthread(text: str) -> tuple[str, bool]:
 
 
 def patch_source_storage(text: str) -> tuple[str, bool]:
-    if "SHENG_MNO_OUTLINE_ATOMICS" in text:
+    if "SHENG_VROOT_SHRINK_OZ" in text:
         return text, False
-    staged = "             '-O3', '-fno-vectorize', '-fno-slp-vectorize']\n"
-    raw = "             '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1']\n"
-    addition = (
+    raw_flags = (
+        "    flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',\n"
+        "             '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1']\n"
+    )
+    staged_flags = (
+        "    flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',\n"
+        "             '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1',\n"
+        "             '-O3', '-fno-vectorize', '-fno-slp-vectorize']\n"
+    )
+    new_flags = (
+        "    flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',\n"
+        "             '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1',\n"
+        "             '-fno-vectorize', '-fno-slp-vectorize']\n"
         "    if os.environ.get('SHENG_MNO_OUTLINE_ATOMICS', '1') != '0':\n"
         "        flags.append('-mno-outline-atomics')\n"
     )
-    for old in (staged, raw):
+    old_loop = (
+        "    for source in sources:\n"
+        "        record = (bsd if source.name in bsd_sources else c) if source.suffix == '.c' else cpp\n"
+        "        output = out / (source.stem + '.o')\n"
+        "        command = build.compile_command(record, source, output, includes, flags)\n"
+    )
+    new_loop = (
+        "    for source in sources:\n"
+        "        record = (bsd if source.name in bsd_sources else c) if source.suffix == '.c' else cpp\n"
+        "        output = out / (source.stem + '.o')\n"
+        "        if os.environ.get('SHENG_VROOT_SHRINK_OZ', '1') != '0' and 'VerifiedRoot' in str(source):\n"
+        "            source_opt = ['-Oz', '-moutline']\n"
+        "        else:\n"
+        "            source_opt = ['-O3']\n"
+        "        command = build.compile_command(record, source, output, includes, [*flags, *source_opt])\n"
+    )
+
+    replaced_flags = False
+    for old in (staged_flags, raw_flags):
         count = text.count(old)
         if count > 1:
-            raise PatchError(f"sheng-source-storage -mno-outline-atomics: anchor occurred {count} times")
+            raise PatchError(f"sheng-source-storage flags: anchor occurred {count} times")
         if count == 1:
-            return text.replace(old, old + addition, 1), True
-    raise PatchError("sheng-source-storage -mno-outline-atomics: no unique anchor found")
+            text = text.replace(old, new_flags, 1)
+            replaced_flags = True
+            break
+    if not replaced_flags:
+        raise PatchError("sheng-source-storage flags: no unique raw/Stage-1 anchor found")
+    if text.count(old_loop) != 1:
+        raise PatchError(
+            f"sheng-source-storage compile loop: expected 1 anchor, found {text.count(old_loop)}"
+        )
+    text = text.replace(old_loop, new_loop, 1)
+    return text, True
 
 
 def patch_adreno(text: str) -> tuple[str, bool]:
@@ -394,11 +442,26 @@ EXPECTED_MARKERS = {
         "SHENG_ORDER_FLAGS",
         "-Wl,-order_file,",
         "pcb.o_CFLAGS_ADD=-march=armv8.1-a -O2",
+        "_hot_vm_obj",
+        "_hot_obj",
         "_cold_obj",
+        "-DVM_UNSAFE_TYPES -O2",
+        "vm_resident.o",
+        "mach_msg.o",
+        "ipc_port.o",
+        "syscall_subr.o",
         "kdp.o",
     ],
     "scripts/build-libpthread-kernel.py": ["SHENG_MNO_OUTLINE_ATOMICS", "-mno-outline-atomics"],
-    "scripts/build-sheng-source-storage.py": ["SHENG_MNO_OUTLINE_ATOMICS", "-mno-outline-atomics"],
+    "scripts/build-sheng-source-storage.py": [
+        "SHENG_MNO_OUTLINE_ATOMICS",
+        "-mno-outline-atomics",
+        "SHENG_VROOT_SHRINK_OZ",
+        "source_opt = ['-Oz', '-moutline']",
+        "source_opt = ['-O3']",
+        "'VerifiedRoot' in str(source)",
+        "[*flags, *source_opt]",
+    ],
     "scripts/build-adreno740-accelerator.py": ["SHENG_MNO_OUTLINE_ATOMICS", "-mno-outline-atomics"],
     "scripts/build-ath12k-wifi.py": [
         "SHENG_ATH12K_STRIP_DEBUG",
@@ -438,6 +501,21 @@ def _verify_output(name: str, text: str) -> None:
     if name == "scripts/build-xnu-4k-baseline.sh":
         if "for _hot_obj in vm_fault.o pmap.o sched_prim.o ipc_kmsg.o; do" in text:
             raise PatchError("xnu: old 4-object Stage-1 loop still present")
+        if "panic_dialog.o" in text:
+            raise PatchError("xnu: nonexistent panic_dialog.o must not be referenced")
+        if text.count("for _hot_vm_obj in ") != 1 or text.count("for _hot_obj in ") != 1:
+            raise PatchError("xnu: expected exactly one VM hot loop and one non-VM hot loop")
+    if name == "scripts/build-sheng-source-storage.py":
+        flags_start = text.find("    flags = [")
+        flags_end = text.find("]", flags_start)
+        if flags_start < 0 or flags_end < 0:
+            raise PatchError("sheng-source-storage: flags declaration not found")
+        flags_block = text[flags_start:flags_end]
+        if "-O3" in flags_block:
+            raise PatchError("sheng-source-storage: global flags must not contain -O3")
+        for required in ("-fno-vectorize", "-fno-slp-vectorize"):
+            if required not in flags_block:
+                raise PatchError(f"sheng-source-storage: global flags missing {required}")
     if name == "scripts/build-ath12k-wifi.py":
         if "SHENG_ATH12K_STRIP_DEBUG', '0'" not in text:
             raise PatchError("ath12k: strip-debug gate must default to 0")
@@ -626,12 +704,17 @@ def check_only(core: Path, device: Path, ci_root: Path) -> None:
             _validate_syntax(name, updated)
             _verify_output(name, updated)
             if name == "scripts/build-xnu-4k-baseline.sh":
+                if updated.count("for _hot_vm_obj in ") != 1:
+                    raise PatchError("xnu: VM hot loop duplicated on Stage-1 prepared tree")
                 if updated.count("for _hot_obj in ") != 1:
                     raise PatchError("xnu: hot loop duplicated on Stage-1 prepared tree")
                 if updated.count("for _cold_obj in ") != 1:
                     raise PatchError("xnu: cold loop duplicated on Stage-1 prepared tree")
                 if updated.count("if [ \"${SHENG_ENABLE_ORDER_FILE:-1}\"") != 1:
                     raise PatchError("xnu: order gate duplicated on Stage-1 prepared tree")
+            if name == "scripts/build-sheng-source-storage.py":
+                if "SHENG_VROOT_SHRINK_OZ" not in updated:
+                    raise PatchError("sheng-source-storage: Stage-1 compatible output missing shrink gate")
             if name == "scripts/build-corecrypto-14.py":
                 for required in ("-O3", "-flto=thin", "-mno-outline-atomics"):
                     if required not in updated:
