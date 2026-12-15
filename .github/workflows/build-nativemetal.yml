@@ -83,7 +83,7 @@ jobs:
           path: |
             .venv
             mesa-build
-          key: mesa-arm64e-macos15-${{ env.MESA_COMMIT }}-v4-o3-x3
+          key: mesa-arm64e-macos15-${{ env.MESA_COMMIT }}-v5-o3-x3-nir
 
       - name: Configure Mesa cross file (arm64e)
         shell: bash
@@ -153,7 +153,8 @@ jobs:
               --cross-file mesa-arm64e.cross \
               --wrap-mode=nodownload \
               -Dgallium-drivers= \
-              -Dvulkan-drivers= \
+              -Dvulkan-drivers=freedreno \
+              -Dfreedreno-kmds=kgsl \
               -Dplatforms= \
               -Dglx=disabled \
               -Degl=disabled \
@@ -205,7 +206,7 @@ jobs:
             src/util/blake3/libblake3.a; do
             test -s "mesa-build/$lib"
           done
-          echo "All 11 Mesa static archives built"
+          test "$(stat -f%z mesa-build/src/compiler/nir/libnir.a)" -gt 1000000 && echo "All 11 Mesa static archives built (libnir.a verified > 1MB)"
 
       - name: Build libnative_metal_v2_ffi.a (Rust)
         shell: bash
