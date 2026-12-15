@@ -193,10 +193,11 @@ _stage2.apply(core=core, device=device, ci_root=Path(__file__).resolve().parent)
 legacy_disp_json = device / 'scripts/legacy-display-26C5035r.json'
 if legacy_disp_json.is_file():
     disp_map = json.loads(legacy_disp_json.read_text(encoding='utf-8'))
-    if '_native_legacy_relbufinfo_notify_dispatch' not in disp_map:
-        disp_map['_native_legacy_relbufinfo_notify_dispatch'] = '0xfffffe000ac2e780'
+    bindings = disp_map.get('bindings')
+    if isinstance(bindings, dict) and '_native_legacy_relbufinfo_notify_dispatch' not in bindings:
+        bindings['_native_legacy_relbufinfo_notify_dispatch'] = '0xfffffe000ac2e780'
         legacy_disp_json.write_text(json.dumps(disp_map, indent=2) + '\n', encoding='utf-8')
-        print('core-46e7331-compat: added _native_legacy_relbufinfo_notify_dispatch to legacy-display-26C5035r.json')
+        print('core-46e7331-compat: added _native_legacy_relbufinfo_notify_dispatch to legacy-display-26C5035r.json bindings')
 
 bootlog_c = device / 'package/BootLog.c'
 if bootlog_c.is_file():
