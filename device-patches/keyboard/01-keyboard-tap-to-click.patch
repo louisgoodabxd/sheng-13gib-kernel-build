@@ -1,0 +1,615 @@
+diff --git a/board.toml b/board.toml
+index e4dcc1d..02c0df6 100644
+--- a/board.toml
++++ b/board.toml
+@@ -239,7 +239,8 @@ ramdisk_max_bytes = 199229440
+ # cs-lazy=1 authenticates a 16 KiB signed block when one of its pages is first used instead of reading every image whole when
+ # its signature is added (about 30 s of every boot for the dyld shared cache).
+ # keyboard-lone=1 takes a single touchpad contact as the finger although the controller gives it no confidence (it does
+-# so for the first seconds of use on macOS). thermal=1 logs the SoC temperatures beside the firmware's frequency limit, and thermal-level=1 gives
++# so for the first seconds of use on macOS). keyboard-tap=0 turns off touchpad tap-to-click (one finger left, two right).
++# thermal=1 logs the SoC temperatures beside the firmware's frequency limit, and thermal-level=1 gives
+ # macOS its thermal pressure level from them (the service thermalmonitord reads). board-clock=7 runs the calendar from the
+ # PMIC counter plus the offset stored in the PMIC, and stores it when the system sets the time.
+ "kernel_args" = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "offline-hid-input=1", "offline-hid-home=1", "touch=4", "touch-hid=1", "buttons=1", "keyboard=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "backlight=1", "cpufreq=4", "dpu-scanout=2", "no-lc=1", "vsync=120", "vsync-fixed=1", "usb=1", "adsp=2", "audio=12", "wifi=5", "apfs-boot-shim=1", "ethernet=1", "bluetooth=1", "fb-half=2", "gpu-power=9", "gpu-metal=1", "fb-gpu=1", "fb-bgra=1", "gpu-dcvs=1", "gpu-addon=1", "timebase-hz=24000000", "ca-triple-buffer=1", "ca-free-wakeup=1", "uefi-watchdog=1", "ci-mps=0"]
+diff --git a/package/KeyboardCover.cpp b/package/KeyboardCover.cpp
+index b01f054..d7b5b8e 100644
+--- a/package/KeyboardCover.cpp
++++ b/package/KeyboardCover.cpp
+@@ -16,8 +16,9 @@
+ // macOS takes the same keyboard and consumer keys, but neither of the other two: Keyboard Power is its power key (held down for as long
+ // as the cover is open: the display dimmed and slept, and no key did anything), and its HID event driver makes no pointer events from a
+ // touchpad's finger collections ("createEventForDigitizerCollection generates null event"; only Apple's own trackpads have a driver).
+-// There the device is a keyboard and a pointer: the touchpad report becomes relative motion, scroll steps and two buttons
+-// (Wn8030.c wn8030_pointer_report_at, with each report's arrival time), and the folded cover is silenced by KeyboardProbe.cpp alone.
++// There the device is a keyboard and a pointer: the touchpad report becomes relative motion, scroll steps, two buttons and
++// tap-to-click (Wn8030.c wn8030_pointer_report_at, with each report's arrival time), and the folded cover is silenced by
++// KeyboardProbe.cpp alone.
+ #include <IOKit/hid/IOHIDDevice.h>
+ #include <kern/clock.h>
+ #include "Wn8030.h"
+@@ -45,7 +46,7 @@ namespace {
+     0x09, 0x31, 0x26, 0xef, 0x07, 0x46, 0x2b, 0x02, 0x81, 0x02, \
+     0x65, 0x00, 0x55, 0x00, 0x45, 0x00, \
+     0xc0,
+-#if NATIVE_COVER_POINTER
++#if NATIVE_COVER_POINTER && defined(__APPLE__)
+ #define COVER_CONST __attribute__((section("__DATA_CONST,__const")))
+ #else
+ #define COVER_CONST
+@@ -155,15 +156,20 @@ public:
+         if (!gate || !bytes || !length || length > kLongestReport) return;
+ #if NATIVE_COVER_POINTER
+         // Called from the probe's thread only, which owns the pointer state.
+-        uint8_t moved[WN8030_POINTER_REPORT];
++        uint8_t moved[WN8030_POINTER_REPORTS][WN8030_POINTER_REPORT];
+         if (bytes[0] == kTouchpadId) {
+             if (length != WN8030_TOUCHPAD_REPORT) return;
+             uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+             const uint32_t now = static_cast<uint32_t>(ns / 1000000);
+-            length = wn8030_pointer_report_at(&pointer, bytes, now, moved);
++            const unsigned reports = wn8030_pointer_report_at(&pointer, bytes, now, moved);
+             publishTiming(now);
+-            if (!length) return;
+-            bytes = moved;
++            for (unsigned i = 0; i < reports; ++i) {
++                uint8_t copy[kLongestReport];
++                memcpy(copy, moved[i], WN8030_POINTER_REPORT);
++                gate->runAction(&ShengKeyboardCover::submitAction, copy,
++                                reinterpret_cast<void *>(uintptr_t(WN8030_POINTER_REPORT)));
++            }
++            return;
+         }
+ #endif
+         uint8_t copy[kLongestReport];
+diff --git a/package/KeyboardProbe.cpp b/package/KeyboardProbe.cpp
+index e41bca1..24f4696 100644
+--- a/package/KeyboardProbe.cpp
++++ b/package/KeyboardProbe.cpp
+@@ -862,6 +862,8 @@ extern "C" void sheng_keyboard_probe(void) {
+     PE_parse_boot_argn("keyboard-khz", &khz, sizeof khz);
+     uint32_t lone = 0;
+     if (PE_parse_boot_argn("keyboard-lone", &lone, sizeof lone)) wn8030_keep_lone_contact = lone == 1;
++    uint32_t tap = 1;
++    if (PE_parse_boot_argn("keyboard-tap", &tap, sizeof tap)) wn8030_tap_to_click = tap != 0;
+     PE_parse_boot_argn("keyboard-backlight", &backlight, sizeof backlight);
+     kb->khz = khz == 100 || khz == 400 ? khz : 1000;
+     kb->backlight = static_cast<uint8_t>(backlight > WN8030_BACKLIGHT_MAX ? WN8030_BACKLIGHT_MAX : backlight);
+diff --git a/package/Wn8030.c b/package/Wn8030.c
+index fa5722a..9e14563 100644
+--- a/package/Wn8030.c
++++ b/package/Wn8030.c
+@@ -256,14 +256,23 @@ unsigned wn8030_gap_bucket(uint32_t ms)
+     return bucket;
+ }
+ 
++int wn8030_tap_to_click = 1;
++
++static void pointer_put(uint8_t out[WN8030_POINTER_REPORT], uint8_t buttons, int32_t x, int32_t y, int32_t wheel, int32_t pan)
++{
++    out[0] = WN8030_POINTER_ID; out[1] = buttons;
++    put_le16(out + 2, (uint16_t)(int16_t)x); put_le16(out + 4, (uint16_t)(int16_t)y);
++    out[6] = (uint8_t)(int8_t)wheel; out[7] = (uint8_t)(int8_t)pan;
++}
++
+ unsigned wn8030_pointer_report(struct wn8030_pointer *state, const uint8_t touchpad[WN8030_TOUCHPAD_REPORT],
+-                               uint8_t out[WN8030_POINTER_REPORT])
++                               uint8_t out[WN8030_POINTER_REPORTS][WN8030_POINTER_REPORT])
+ {
+     return wn8030_pointer_report_at(state, touchpad, state->at_ms, out);
+ }
+ 
+ unsigned wn8030_pointer_report_at(struct wn8030_pointer *state, const uint8_t touchpad[WN8030_TOUCHPAD_REPORT], uint32_t now_ms,
+-                                  uint8_t out[WN8030_POINTER_REPORT])
++                                  uint8_t out[WN8030_POINTER_REPORTS][WN8030_POINTER_REPORT])
+ {
+     /* A report this long after the one before is a new touch, whatever contact ids it carries (unsigned: the count may wrap). */
+     const int paused = now_ms - state->at_ms > WN8030_POINTER_GAP_MS;
+@@ -285,6 +294,18 @@ unsigned wn8030_pointer_report_at(struct wn8030_pointer *state, const uint8_t to
+         ++fingers;
+     }
+     if (fingers) {x /= (int32_t)fingers; y /= (int32_t)fingers;}
++    const uint8_t was_fingers = state->fingers;
++    const int buttons_now = (touchpad[1] & 3u) != 0;
++    if (fingers && (!was_fingers || paused)) {
++        /* A pause while a finger still reads down can be a lost lift: the next report starts a new touch for the tap too. */
++        state->down_ms = now_ms;
++        state->travel = 0;
++        state->most = (uint8_t)fingers;
++        state->pressed = (uint8_t)buttons_now;
++    } else if (was_fingers) {
++        if (fingers > state->most) state->most = (uint8_t)fingers;
++        if (buttons_now) state->pressed = 1;
++    }
+     int same = fingers == state->fingers;
+     for (uint32_t f = 0; same && f < fingers; ++f) same = ids[f] == state->ids[f];
+     /* Fingers that came, went or changed places, or come back after a pause, start from where they are: no jump. */
+@@ -293,6 +314,7 @@ unsigned wn8030_pointer_report_at(struct wn8030_pointer *state, const uint8_t to
+         /* In the report as it arrives here Y grows away from the user (seen on the tablet: with Y taken as growing downwards the
+          * pointer went down when the finger went up), so the pointer's Y is its negative and moving up scrolls up. */
+         const int32_t dx = x - state->x, dy = state->y - y;
++        state->travel += (uint32_t)(dx < 0 ? -dx : dx) + (uint32_t)(dy < 0 ? -dy : dy);
+         if (fingers == 1) {state->move_x += dx; state->move_y += dy;}
+         else {state->scroll_x += dx; state->scroll_y -= dy;}
+     }
+@@ -307,14 +329,27 @@ unsigned wn8030_pointer_report_at(struct wn8030_pointer *state, const uint8_t to
+         buttons |= state->click;
+     } else state->click = 0;
+     if (touchpad[1] & 2u) buttons |= 2u;
++    /* A touch that lifts soon with little travel and no button pressed is a tap: one finger left, two fingers right. */
++    uint8_t tapped = 0;
++    if (!fingers && was_fingers && wn8030_tap_to_click && !state->pressed && !buttons && !state->buttons &&
++        state->most >= 1 && state->most <= 2 && now_ms - state->down_ms <= WN8030_TAP_MS &&
++        state->travel <= WN8030_TAP_TRAVEL)
++        tapped = state->most == 2 ? 2u : 1u;
+     const int32_t mx = pointer_take(&state->move_x, 1, 32767), my = pointer_take(&state->move_y, 1, 32767);
+     const int32_t sy = pointer_take(&state->scroll_y, WN8030_SCROLL_COUNTS, 127), sx = pointer_take(&state->scroll_x, WN8030_SCROLL_COUNTS, 127);
+-    if (!mx && !my && !sx && !sy && buttons == state->buttons) return 0;
+-    state->buttons = buttons;
+-    ++state->sent;
+-    out[0] = WN8030_POINTER_ID; out[1] = buttons;
+-    put_le16(out + 2, (uint16_t)(int16_t)mx); put_le16(out + 4, (uint16_t)(int16_t)my);
+-    out[6] = (uint8_t)(int8_t)sy; out[7] = (uint8_t)(int8_t)sx;
+-    return WN8030_POINTER_REPORT;
++    unsigned count = 0;
++    if (mx || my || sx || sy || buttons != state->buttons) {
++        state->buttons = buttons;
++        pointer_put(out[count++], buttons, mx, my, sy, sx);
++        ++state->sent;
++    }
++    if (tapped && !count) {
++        /* tapped implies !fingers && was_fingers and no pending movement, so this cannot follow a normal report. */
++        pointer_put(out[count++], tapped, 0, 0, 0, 0);
++        pointer_put(out[count++], 0, 0, 0, 0, 0);
++        state->sent += 2;
++        ++state->taps;
++    }
++    return count;
+ }
+ 
+diff --git a/package/Wn8030.h b/package/Wn8030.h
+index 404693c..256826e 100644
+--- a/package/Wn8030.h
++++ b/package/Wn8030.h
+@@ -149,11 +149,17 @@ extern struct wn8030_census native_keyboard_census;
+  * pointers): one finger moves the pointer, two or more scroll, the click is the left button and with two fingers down the right one.
+  * A click keeps the button it began as until it ends, however many fingers are down by then: one press is one button. Movement is
+  * taken between two reports with the same touching contacts only, so a finger that came, went or was replaced does not jump.
+- * `touchpad` is a report wn8030_touchpad_report has already processed (palms lifted); its Y grows away from the user. `out` gets a pointer report: the
+- * ID, the buttons, X and Y as signed 16-bit counts, then the vertical and horizontal scroll steps as signed bytes. Returns its length,
+- * or 0 when nothing changed. */
++ * `touchpad` is a report wn8030_touchpad_report has already processed (palms lifted); its Y grows away from the user. `out` gets up to
++ * WN8030_POINTER_REPORTS pointer reports: the ID, the buttons, X and Y as signed 16-bit counts, then the vertical and horizontal
++ * scroll steps as signed bytes. Returns the number of reports (0, 1 or 2). A quick touch with little travel and no button pressed
++ * is a tap: its press and release reports follow (one finger left, two right), unless wn8030_tap_to_click is off. A report more
++ * than WN8030_POINTER_GAP_MS after the one before begins a new touch, for tap-to-click as well as motion. */
+ #define WN8030_POINTER_ID 0x1au
+ #define WN8030_POINTER_REPORT 8u
++#define WN8030_POINTER_REPORTS 2u
++#define WN8030_TAP_MS 220u
++#define WN8030_TAP_TRAVEL 150u
++extern int wn8030_tap_to_click;
+ /* The bucket of a gap between two touchpad reports (wn8030_gap_bucket): under 10, 20, 30, 45, 60, 100, 250 ms, then the rest. */
+ #define WN8030_GAP_BUCKETS 8u
+ struct wn8030_pointer {
+@@ -164,21 +170,26 @@ struct wn8030_pointer {
+     int32_t move_x, move_y;  /* motion not yet sent, in controller counts */
+     int32_t scroll_x, scroll_y;
+     uint32_t at_ms;          /* when the report before arrived (wn8030_pointer_report_at) */
++    uint32_t down_ms;        /* when the touch began */
++    uint32_t travel;         /* movement of the touch so far, in controller counts */
++    uint8_t most;            /* most fingers down at once in the touch */
++    uint8_t pressed;         /* a button was pressed during the touch */
+     /* The timing record (wn8030_pointer_report_at): touchpad reports, pointer reports sent, touches the pause rule restarted, and
+      * the gaps before reports that follow one with a finger down, by wn8030_gap_bucket. */
+-    uint32_t reports, sent, restarts;
++    uint32_t reports, sent, restarts, taps;
+     uint32_t gaps[WN8030_GAP_BUCKETS];
+ };
+ unsigned wn8030_gap_bucket(uint32_t ms);
+ unsigned wn8030_pointer_report(struct wn8030_pointer *state, const uint8_t touchpad[WN8030_TOUCHPAD_REPORT],
+-                               uint8_t out[WN8030_POINTER_REPORT]);
++                               uint8_t out[WN8030_POINTER_REPORTS][WN8030_POINTER_REPORT]);
+ /* The same with the report's arrival time in milliseconds (any origin; the count may wrap). A report more than
+  * WN8030_POINTER_GAP_MS after the one before starts from where the fingers are, like a new touch, and drops what was pending: the
+  * controller can keep a finger's contact id across a lift and the next touch, and when the report of the lift is lost the touch
+- * would read as one leap from where the finger lifted to where it landed. While a finger moves, reports come about every 13 ms. */
++ * would read as one leap from where the finger lifted to where it landed. The same pause starts a new touch for tap-to-click, so
++ * a lost lift cannot carry its finger count, time or travel into the next tap. While a finger moves, reports come about every 13 ms. */
+ #define WN8030_POINTER_GAP_MS 60u
+ unsigned wn8030_pointer_report_at(struct wn8030_pointer *state, const uint8_t touchpad[WN8030_TOUCHPAD_REPORT], uint32_t now_ms,
+-                                  uint8_t out[WN8030_POINTER_REPORT]);
++                                  uint8_t out[WN8030_POINTER_REPORTS][WN8030_POINTER_REPORT]);
+ 
+ /* The reports that release every key, consumer usage and finger (input gated off). */
+ void wn8030_release_reports(uint8_t keyboard[WN8030_KEYBOARD_REPORT], uint8_t consumer[WN8030_CONSUMER_REPORT],
+diff --git a/package/tests/keyboard_cover_host.cpp b/package/tests/keyboard_cover_host.cpp
+index 904c545..dcb4aaa 100644
+--- a/package/tests/keyboard_cover_host.cpp
++++ b/package/tests/keyboard_cover_host.cpp
+@@ -107,6 +107,24 @@ int main() {
+     CHECK(words[4 + WN8030_GAP_BUCKETS + 6] == 1234);
+     CHECK(touch(2213, 2516) == 6);
+     CHECK(record()[1] == 5);         // within the second: the record is not sent again
++    // Lifting this touch more than 220 ms after its last report is not a tap; a fresh short touch that lifts with little
++    // travel is, and the device submits its press and release.
++    {
++        uint8_t lift[WN8030_TOUCHPAD_REPORT] = {WN8030_TOUCHPAD_ID};
++        hostClockNs = 2450ULL * 1000000ULL;
++        const size_t beforeLift = reports.size();
++        cover->submit(lift, sizeof lift);
++        CHECK(reports.size() == beforeLift);
++        CHECK(touch(4000, 1000) == 0);
++        CHECK(touch(4013, 1004) == 4);
++        const size_t before = reports.size();
++        hostClockNs = 4050ULL * 1000000ULL;
++        cover->submit(lift, sizeof lift);
++        CHECK(reports.size() == before + 2);
++        const std::vector<uint8_t> down = {WN8030_POINTER_ID, 1, 0, 0, 0, 0, 0, 0};
++        const std::vector<uint8_t> up = {WN8030_POINTER_ID, 0, 0, 0, 0, 0, 0, 0};
++        CHECK(reports[before] == down && reports[before + 1] == up);
++    }
+     const size_t stamped = reports.size();
+ #else
+     const size_t stamped = 3001;
+diff --git a/package/tests/wn8030_host.c b/package/tests/wn8030_host.c
+index 262c436..604bf48 100644
+--- a/package/tests/wn8030_host.c
++++ b/package/tests/wn8030_host.c
+@@ -30,6 +30,22 @@ static uint8_t *load(const char *path, uint32_t *size)
+     return p;
+ }
+ 
++/* The existing pointer cases predate tap-to-click: they expect at most one report and out to hold it. */
++static unsigned pointer_one_at(struct wn8030_pointer *st, const uint8_t r[WN8030_TOUCHPAD_REPORT], uint32_t now, uint8_t out[WN8030_POINTER_REPORT])
++{
++    uint8_t reports[WN8030_POINTER_REPORTS][WN8030_POINTER_REPORT];
++    const unsigned n = wn8030_pointer_report_at(st, r, now, reports);
++    if (n == 1) memcpy(out, reports[0], WN8030_POINTER_REPORT);
++    return n == 1 ? WN8030_POINTER_REPORT : n == 0 ? 0 : WN8030_POINTER_REPORT + 1;
++}
++static unsigned pointer_one(struct wn8030_pointer *st, const uint8_t r[WN8030_TOUCHPAD_REPORT], uint8_t out[WN8030_POINTER_REPORT])
++{
++    uint8_t reports[WN8030_POINTER_REPORTS][WN8030_POINTER_REPORT];
++    const unsigned n = wn8030_pointer_report(st, r, reports);
++    if (n == 1) memcpy(out, reports[0], WN8030_POINTER_REPORT);
++    return n == 1 ? WN8030_POINTER_REPORT : n == 0 ? 0 : WN8030_POINTER_REPORT + 1;
++}
++
+ int main(int argc, char **argv)
+ {
+     uint8_t out[1 + WN8030_DATA_COMMAND_BYTES];
+@@ -174,75 +190,75 @@ int main(int argc, char **argv)
+                                      f[4] = (uint8_t)(y); f[5] = (uint8_t)((y) >> 8);} while (0)
+ #define S16(p) ((int16_t)((p)[0] | (p)[1] << 8))
+         FINGER(0, 1, 3, 1000, 1000);
+-        CHECK(wn8030_pointer_report(&st, r, o) == 0);                       /* the first touch does not move */
++        CHECK(pointer_one(&st, r, o) == 0);                       /* the first touch does not move */
+         FINGER(0, 1, 3, 1021, 990);
+-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && o[0] == WN8030_POINTER_ID && S16(o + 2) == 21 && S16(o + 4) == 10 && !o[6] && !o[7]);   /* Y falling by 10: the pointer goes down */
++        CHECK(pointer_one(&st, r, o) == WN8030_POINTER_REPORT && o[0] == WN8030_POINTER_ID && S16(o + 2) == 21 && S16(o + 4) == 10 && !o[6] && !o[7]);   /* Y falling by 10: the pointer goes down */
+         FINGER(0, 1, 3, 1022, 990);                                         /* one raw count is visible immediately */
+-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && S16(o + 2) == 1 && S16(o + 4) == 0);
++        CHECK(pointer_one(&st, r, o) == WN8030_POINTER_REPORT && S16(o + 2) == 1 && S16(o + 4) == 0);
+         FINGER(1, 1, 4, 1500, 990);
+-        CHECK(wn8030_pointer_report(&st, r, o) == 0);                       /* a second finger does not jump */
++        CHECK(pointer_one(&st, r, o) == 0);                       /* a second finger does not jump */
+         FINGER(0, 1, 3, 1022, 1090); FINGER(1, 1, 4, 1500, 1090);
+-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && (int8_t)o[6] == 2 && !S16(o + 2) && !S16(o + 4));   /* away from the user by 100: two steps up */
++        CHECK(pointer_one(&st, r, o) == WN8030_POINTER_REPORT && (int8_t)o[6] == 2 && !S16(o + 2) && !S16(o + 4));   /* away from the user by 100: two steps up */
+         r[1] = 1;
+-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 2);   /* click with two fingers: right */
++        CHECK(pointer_one(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 2);   /* click with two fingers: right */
+         r[1] = 0; FINGER(1, 0, 0, 0, 0);
+-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 0 && !S16(o + 2) && !S16(o + 4));
++        CHECK(pointer_one(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 0 && !S16(o + 2) && !S16(o + 4));
+         r[1] = 1;
+-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 1);   /* click with one finger: left */
++        CHECK(pointer_one(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 1);   /* click with one finger: left */
+ 
+         /* One press is one button. A second finger landing during a left click leaves it left; when the click ends and begins
+          * again with both fingers down it is right, and stays right while one of them lifts before the click ends. */
+         FINGER(1, 1, 4, 1500, 1090);
+-        CHECK(wn8030_pointer_report(&st, r, o) == 0 && st.buttons == 1);
++        CHECK(pointer_one(&st, r, o) == 0 && st.buttons == 1);
+         r[1] = 0;
+-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 0);
++        CHECK(pointer_one(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 0);
+         r[1] = 1;
+-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 2);
++        CHECK(pointer_one(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 2);
+         FINGER(1, 0, 0, 0, 0);
+-        CHECK(wn8030_pointer_report(&st, r, o) == 0 && st.buttons == 2);
++        CHECK(pointer_one(&st, r, o) == 0 && st.buttons == 2);
+         FINGER(0, 0, 0, 0, 0);
+-        CHECK(wn8030_pointer_report(&st, r, o) == 0 && st.buttons == 2);                 /* no finger left, the pad still pressed */
++        CHECK(pointer_one(&st, r, o) == 0 && st.buttons == 2);                 /* no finger left, the pad still pressed */
+         r[1] = 0;
+-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 0);
++        CHECK(pointer_one(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 0);
+         r[1] = 2;                                                                        /* the report's second button is the right one */
+-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 2);
++        CHECK(pointer_one(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 2);
+         r[1] = 0;
+-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 0);
++        CHECK(pointer_one(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 0);
+ 
+         /* Every one-count sample is sent, including diagonals and a reversal. */
+         memset(&st, 0, sizeof st);
+         FINGER(0, 1, 7, 500, 500);
+-        CHECK(wn8030_pointer_report(&st, r, o) == 0);
++        CHECK(pointer_one(&st, r, o) == 0);
+         int total = 0;
+         for (int i = 1; i <= 101; ++i) {
+             FINGER(0, 1, 7, 500 + i, 500 + i);
+-            CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT);
++            CHECK(pointer_one(&st, r, o) == WN8030_POINTER_REPORT);
+             CHECK(S16(o + 2) == 1 && S16(o + 4) == -1);
+             total += S16(o + 2);
+         }
+         CHECK(total == 101 && st.move_x == 0 && st.move_y == 0);
+         FINGER(0, 1, 7, 600, 602);
+-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && S16(o + 2) == -1 && S16(o + 4) == -1);
++        CHECK(pointer_one(&st, r, o) == WN8030_POINTER_REPORT && S16(o + 2) == -1 && S16(o + 4) == -1);
+         FINGER(0, 1, 7, 597, 605);
+-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && S16(o + 2) == -3 && S16(o + 4) == -3);
++        CHECK(pointer_one(&st, r, o) == WN8030_POINTER_REPORT && S16(o + 2) == -3 && S16(o + 4) == -3);
+         /* Another contact in the finger's place starts without a jump or a remainder. */
+         FINGER(0, 1, 8, 2500, 100);
+-        CHECK(wn8030_pointer_report(&st, r, o) == 0 && st.move_x == 0);
++        CHECK(pointer_one(&st, r, o) == 0 && st.move_x == 0);
+         FINGER(0, 1, 8, 2504, 100);
+-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && S16(o + 2) == 4 && !S16(o + 4));
+-        CHECK(wn8030_pointer_report(&st, r, o) == 0);  /* genuinely unchanged samples remain suppressed */
++        CHECK(pointer_one(&st, r, o) == WN8030_POINTER_REPORT && S16(o + 2) == 4 && !S16(o + 4));
++        CHECK(pointer_one(&st, r, o) == 0);  /* genuinely unchanged samples remain suppressed */
+         /* Equal-rate paths retain all nonzero samples at every angle, including alternating (1,0)/(0,1). */
+         for (int path = 0; path < 4; ++path) {
+             memset(&st, 0, sizeof st);
+             int x = 1000, y = 1000, tx = 0, ty = 0;
+             FINGER(0, 1, 8, x, y);
+-            CHECK(wn8030_pointer_report(&st, r, o) == 0);
++            CHECK(pointer_one(&st, r, o) == 0);
+             for (int i = 0; i < 300; ++i) {
+                 const int dx = path == 1 ? 0 : path == 3 ? (i & 1) : 1;
+                 const int dy = path == 0 ? 0 : path == 3 ? !(i & 1) : 1;
+                 x += dx; y += dy;
+                 FINGER(0, 1, 8, x, y);
+-                CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT);
++                CHECK(pointer_one(&st, r, o) == WN8030_POINTER_REPORT);
+                 CHECK(S16(o + 2) == dx && S16(o + 4) == -dy);
+                 tx += S16(o + 2); ty += S16(o + 4);
+             }
+@@ -252,71 +268,71 @@ int main(int argc, char **argv)
+         /* Scroll: 48 counts a step, the rest kept; more steps than a report holds go out with the next reports. */
+         memset(&st, 0, sizeof st);
+         FINGER(0, 1, 1, 1000, 1000); FINGER(1, 1, 2, 1400, 1000);
+-        CHECK(wn8030_pointer_report(&st, r, o) == 0);
++        CHECK(pointer_one(&st, r, o) == 0);
+         FINGER(0, 1, 1, 1000, 1047); FINGER(1, 1, 2, 1400, 1047);
+-        CHECK(wn8030_pointer_report(&st, r, o) == 0 && st.scroll_y == 47);
++        CHECK(pointer_one(&st, r, o) == 0 && st.scroll_y == 47);
+         FINGER(0, 1, 1, 1000, 1048); FINGER(1, 1, 2, 1400, 1048);
+-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && (int8_t)o[6] == 1 && !o[7] && st.scroll_y == 0);
++        CHECK(pointer_one(&st, r, o) == WN8030_POINTER_REPORT && (int8_t)o[6] == 1 && !o[7] && st.scroll_y == 0);
+         FINGER(0, 1, 1, 1000 - 50, 1048 - 100); FINGER(1, 1, 2, 1400 - 50, 1048 - 100);
+-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && (int8_t)o[6] == -2 && (int8_t)o[7] == -1 &&
++        CHECK(pointer_one(&st, r, o) == WN8030_POINTER_REPORT && (int8_t)o[6] == -2 && (int8_t)o[7] == -1 &&
+               st.scroll_y == -4 && st.scroll_x == -2 && !S16(o + 2) && !S16(o + 4));
+         /* The same two fingers in the other slots: the same contacts, no new start and no step. */
+         FINGER(0, 1, 2, 1350, 948); FINGER(1, 1, 1, 950, 948);
+-        CHECK(wn8030_pointer_report(&st, r, o) == 0 && st.scroll_y == -4 && st.scroll_x == -2);
++        CHECK(pointer_one(&st, r, o) == 0 && st.scroll_y == -4 && st.scroll_x == -2);
+         /* One of the two replaced by another contact within one report: a new start although two fingers stay down. */
+         FINGER(1, 1, 5, 2950, 1948);
+-        CHECK(wn8030_pointer_report(&st, r, o) == 0 && st.scroll_y == -4 && st.scroll_x == -2);
++        CHECK(pointer_one(&st, r, o) == 0 && st.scroll_y == -4 && st.scroll_x == -2);
+         FINGER(0, 1, 2, 1350, 1948);
+-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && (int8_t)o[6] == 10 && !o[7]);   /* 500 up at the centre, less the 4 pending */
++        CHECK(pointer_one(&st, r, o) == WN8030_POINTER_REPORT && (int8_t)o[6] == 10 && !o[7]);   /* 500 up at the centre, less the 4 pending */
+         /* The whole pad's height in one report: 127 steps now, the remaining ones next. */
+         memset(&st, 0, sizeof st);
+         FINGER(0, 1, 1, 1000, 0); FINGER(1, 1, 2, 1400, 0);
+-        CHECK(wn8030_pointer_report(&st, r, o) == 0);
++        CHECK(pointer_one(&st, r, o) == 0);
+         FINGER(0, 1, 1, 1000, 2031); FINGER(1, 1, 2, 1400, 2031);
+-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && (int8_t)o[6] == 42 && st.scroll_y == 2031 - 42 * 48);
++        CHECK(pointer_one(&st, r, o) == WN8030_POINTER_REPORT && (int8_t)o[6] == 42 && st.scroll_y == 2031 - 42 * 48);
+         st.scroll_y += 200 * 48;
+-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && (int8_t)o[6] == 127);
+-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && (int8_t)o[6] == 73 && st.scroll_y == 2031 - 42 * 48);
++        CHECK(pointer_one(&st, r, o) == WN8030_POINTER_REPORT && (int8_t)o[6] == 127);
++        CHECK(pointer_one(&st, r, o) == WN8030_POINTER_REPORT && (int8_t)o[6] == 73 && st.scroll_y == 2031 - 42 * 48);
+         /* A finger lifting ends the scroll: what was pending does not become pointer movement. */
+         FINGER(1, 0, 0, 0, 0);
+-        CHECK(wn8030_pointer_report(&st, r, o) == 0 && !st.scroll_y && !st.move_x && !st.move_y);
++        CHECK(pointer_one(&st, r, o) == 0 && !st.scroll_y && !st.move_x && !st.move_y);
+ 
+         /* Reports with their arrival time. The controller can keep a finger's contact id across a lift and a new touch, and the
+          * report of the lift may never arrive: the touch then reads as one finger that leapt from where it lifted to where it landed.
+          * A report more than WN8030_POINTER_GAP_MS after the one before starts from where the finger is, as a new touch does. */
+         memset(&st, 0, sizeof st); memset(r, 0, sizeof r); r[0] = WN8030_TOUCHPAD_ID;
+         FINGER(0, 1, 3, 1000, 1000);
+-        CHECK(wn8030_pointer_report_at(&st, r, 5000, o) == 0);
++        CHECK(pointer_one_at(&st, r, 5000, o) == 0);
+         FINGER(0, 1, 3, 1013, 1000);                                        /* 13 ms later, the usual interval while moving */
+-        CHECK(wn8030_pointer_report_at(&st, r, 5013, o) == WN8030_POINTER_REPORT && S16(o + 2) == 13 && !S16(o + 4));
++        CHECK(pointer_one_at(&st, r, 5013, o) == WN8030_POINTER_REPORT && S16(o + 2) == 13 && !S16(o + 4));
+         FINGER(0, 1, 3, 2500, 300);                                         /* the same id 150 ms later, far away: a new touch */
+-        CHECK(wn8030_pointer_report_at(&st, r, 5163, o) == 0 && !st.move_x && !st.move_y && st.x == 2500 && st.y == 300);
++        CHECK(pointer_one_at(&st, r, 5163, o) == 0 && !st.move_x && !st.move_y && st.x == 2500 && st.y == 300);
+         FINGER(0, 1, 3, 2504, 300);                                         /* and it moves on from there */
+-        CHECK(wn8030_pointer_report_at(&st, r, 5176, o) == WN8030_POINTER_REPORT && S16(o + 2) == 4 && !S16(o + 4));
++        CHECK(pointer_one_at(&st, r, 5176, o) == WN8030_POINTER_REPORT && S16(o + 2) == 4 && !S16(o + 4));
+         FINGER(0, 1, 3, 2510, 300);                                         /* exactly the limit apart: still the same touch */
+-        CHECK(wn8030_pointer_report_at(&st, r, 5176 + WN8030_POINTER_GAP_MS, o) == WN8030_POINTER_REPORT && S16(o + 2) == 6);
++        CHECK(pointer_one_at(&st, r, 5176 + WN8030_POINTER_GAP_MS, o) == WN8030_POINTER_REPORT && S16(o + 2) == 6);
+         FINGER(0, 1, 3, 2600, 300);                                         /* one millisecond past it: a new touch */
+-        CHECK(wn8030_pointer_report_at(&st, r, 5177 + 2 * WN8030_POINTER_GAP_MS, o) == 0 && st.x == 2600);
++        CHECK(pointer_one_at(&st, r, 5177 + 2 * WN8030_POINTER_GAP_MS, o) == 0 && st.x == 2600);
+         /* The millisecond count wraps: 13 ms across the wrap is 13 ms. */
+         memset(&st, 0, sizeof st);
+         FINGER(0, 1, 3, 1000, 1000);
+-        CHECK(wn8030_pointer_report_at(&st, r, 0xfffffff8u, o) == 0);
++        CHECK(pointer_one_at(&st, r, 0xfffffff8u, o) == 0);
+         FINGER(0, 1, 3, 1009, 1000);
+-        CHECK(wn8030_pointer_report_at(&st, r, 5u, o) == WN8030_POINTER_REPORT && S16(o + 2) == 9);
++        CHECK(pointer_one_at(&st, r, 5u, o) == WN8030_POINTER_REPORT && S16(o + 2) == 9);
+         /* Two fingers that pause and land elsewhere neither scroll nor keep what was pending. */
+         memset(&st, 0, sizeof st);
+         FINGER(0, 1, 1, 1000, 1000); FINGER(1, 1, 2, 1400, 1000);
+-        CHECK(wn8030_pointer_report_at(&st, r, 100, o) == 0);
++        CHECK(pointer_one_at(&st, r, 100, o) == 0);
+         FINGER(0, 1, 1, 1000, 1040); FINGER(1, 1, 2, 1400, 1040);
+-        CHECK(wn8030_pointer_report_at(&st, r, 113, o) == 0 && st.scroll_y == 40);
++        CHECK(pointer_one_at(&st, r, 113, o) == 0 && st.scroll_y == 40);
+         FINGER(0, 1, 1, 1000, 1900); FINGER(1, 1, 2, 1400, 1900);
+-        CHECK(wn8030_pointer_report_at(&st, r, 400, o) == 0 && !st.scroll_y && !st.scroll_x);
++        CHECK(pointer_one_at(&st, r, 400, o) == 0 && !st.scroll_y && !st.scroll_x);
+         /* A held click is not released by a pause. */
+         memset(&st, 0, sizeof st); FINGER(1, 0, 0, 0, 0);
+         FINGER(0, 1, 3, 1000, 1000); r[1] = 1;
+-        CHECK(wn8030_pointer_report_at(&st, r, 100, o) == WN8030_POINTER_REPORT && o[1] == 1);
++        CHECK(pointer_one_at(&st, r, 100, o) == WN8030_POINTER_REPORT && o[1] == 1);
+         FINGER(0, 1, 3, 1500, 1000);
+-        CHECK(wn8030_pointer_report_at(&st, r, 400, o) == 0 && st.buttons == 1);
++        CHECK(pointer_one_at(&st, r, 400, o) == 0 && st.buttons == 1);
+         r[1] = 0;
+ 
+         /* The timing record: every report, the gap before each report that follows one with a finger down (by bucket), the touches
+@@ -328,20 +344,128 @@ int main(int argc, char **argv)
+         CHECK(wn8030_gap_bucket(0xffffffffu) == WN8030_GAP_BUCKETS - 1);
+         memset(&st, 0, sizeof st); memset(r, 0, sizeof r); r[0] = WN8030_TOUCHPAD_ID;
+         FINGER(0, 1, 3, 1000, 1000);
+-        CHECK(wn8030_pointer_report_at(&st, r, 1000, o) == 0);              /* no finger before: no gap */
++        CHECK(pointer_one_at(&st, r, 1000, o) == 0);              /* no finger before: no gap */
+         FINGER(0, 1, 3, 1010, 1000);
+-        CHECK(wn8030_pointer_report_at(&st, r, 1013, o) == WN8030_POINTER_REPORT);   /* 13 ms: bucket 1 */
++        CHECK(pointer_one_at(&st, r, 1013, o) == WN8030_POINTER_REPORT);   /* 13 ms: bucket 1 */
+         FINGER(0, 1, 3, 1020, 1000);
+-        CHECK(wn8030_pointer_report_at(&st, r, 1063, o) == WN8030_POINTER_REPORT);   /* 50 ms: bucket 4 */
++        CHECK(pointer_one_at(&st, r, 1063, o) == WN8030_POINTER_REPORT);   /* 50 ms: bucket 4 */
+         FINGER(0, 1, 3, 1900, 1000);
+-        CHECK(wn8030_pointer_report_at(&st, r, 1163, o) == 0);              /* 100 ms: bucket 6, a restart */
++        CHECK(pointer_one_at(&st, r, 1163, o) == 0);              /* 100 ms: bucket 6, a restart */
+         FINGER(0, 0, 0, 0, 0);
+-        CHECK(wn8030_pointer_report_at(&st, r, 1170, o) == 0);              /* the lift, 7 ms: bucket 0 */
++        uint8_t tap[WN8030_POINTER_REPORTS][WN8030_POINTER_REPORT];
++        CHECK(wn8030_pointer_report_at(&st, r, 1170, tap) == 2 && tap[0][1] == 1 && tap[1][1] == 0);   /* the lift, 7 ms: bucket 0 and a tap */
+         FINGER(0, 1, 4, 500, 500);
+-        CHECK(wn8030_pointer_report_at(&st, r, 3000, o) == 0);              /* no finger before: no gap, no restart */
+-        CHECK(st.reports == 6 && st.sent == 2 && st.restarts == 1);
++        CHECK(pointer_one_at(&st, r, 3000, o) == 0);              /* no finger before: no gap, no restart */
++        CHECK(st.reports == 6 && st.sent == 4 && st.taps == 1 && st.restarts == 1);
+         CHECK(st.gaps[0] == 1 && st.gaps[1] == 1 && st.gaps[4] == 1 && st.gaps[6] == 1);
+         CHECK(st.gaps[2] == 0 && st.gaps[3] == 0 && st.gaps[5] == 0 && st.gaps[7] == 0);
++
++        /* Tap-to-click: a quick touch that lifts with little travel and no button pressed sends a press and a release. One
++         * finger taps the left button, two the right one; slow, far or physically clicked touches do not tap. */
++        memset(&st, 0, sizeof st); memset(r, 0, sizeof r); r[0] = WN8030_TOUCHPAD_ID;
++        uint8_t t[WN8030_POINTER_REPORTS][WN8030_POINTER_REPORT];
++        FINGER(0, 1, 3, 1000, 1000);
++        CHECK(wn8030_pointer_report_at(&st, r, 1000, t) == 0);
++        FINGER(0, 0, 0, 0, 0);
++        CHECK(wn8030_pointer_report_at(&st, r, 1100, t) == 2);
++        CHECK(t[0][0] == WN8030_POINTER_ID && t[0][1] == 1 && !t[0][2] && !t[0][3] && !t[0][4] && !t[0][5] && !t[0][6] && !t[0][7]);
++        CHECK(t[1][0] == WN8030_POINTER_ID && t[1][1] == 0 && !t[1][2] && !t[1][3] && !t[1][4] && !t[1][5] && !t[1][6] && !t[1][7]);
++        CHECK(st.taps == 1 && st.sent == 2 && !st.buttons);
++
++        /* A slight move still taps and its movement report comes before the tap reports. */
++        memset(&st, 0, sizeof st);
++        FINGER(0, 1, 3, 1000, 1000);
++        CHECK(wn8030_pointer_report_at(&st, r, 2000, t) == 0);
++        FINGER(0, 1, 3, 1020, 1000);
++        CHECK(wn8030_pointer_report_at(&st, r, 2050, t) == 1 && t[0][1] == 0 && S16(t[0] + 2) == 20);
++        FINGER(0, 0, 0, 0, 0);
++        CHECK(wn8030_pointer_report_at(&st, r, 2100, t) == 2 && t[0][1] == 1 && t[1][1] == 0);
++        CHECK(st.taps == 1 && st.sent == 3);
++
++        /* Two fingers within the time and travel limits tap the right button. */
++        memset(&st, 0, sizeof st);
++        FINGER(0, 1, 1, 1000, 1000); FINGER(1, 1, 2, 1400, 1000);
++        CHECK(wn8030_pointer_report_at(&st, r, 3000, t) == 0);
++        FINGER(0, 0, 0, 0, 0); FINGER(1, 0, 0, 0, 0);
++        CHECK(wn8030_pointer_report_at(&st, r, 3100, t) == 2 && t[0][1] == 2 && t[1][1] == 0);
++        CHECK(st.taps == 1);
++
++        /* At the limits: 220 ms and 150 counts still tap; one past either does not. */
++        memset(&st, 0, sizeof st);
++        FINGER(0, 1, 3, 1000, 1000);
++        CHECK(wn8030_pointer_report_at(&st, r, 4000, t) == 0);
++        FINGER(0, 0, 0, 0, 0);
++        CHECK(wn8030_pointer_report_at(&st, r, 4220, t) == 2 && t[0][1] == 1);
++        memset(&st, 0, sizeof st);
++        FINGER(0, 1, 3, 1000, 1000);
++        CHECK(wn8030_pointer_report_at(&st, r, 5000, t) == 0);
++        FINGER(0, 0, 0, 0, 0);
++        CHECK(wn8030_pointer_report_at(&st, r, 5221, t) == 0 && !st.taps);
++        memset(&st, 0, sizeof st);
++        FINGER(0, 1, 3, 1000, 1000);
++        CHECK(wn8030_pointer_report_at(&st, r, 6000, t) == 0);
++        FINGER(0, 1, 3, 1150, 1000);
++        CHECK(wn8030_pointer_report_at(&st, r, 6050, t) == 1 && S16(t[0] + 2) == 150);
++        FINGER(0, 0, 0, 0, 0);
++        CHECK(wn8030_pointer_report_at(&st, r, 6100, t) == 2 && t[0][1] == 1 && st.taps == 1);   /* exactly the travel limit still taps */
++        memset(&st, 0, sizeof st);
++        FINGER(0, 1, 3, 1000, 1000);
++        CHECK(wn8030_pointer_report_at(&st, r, 7000, t) == 0);
++        FINGER(0, 1, 3, 1151, 1000);
++        CHECK(wn8030_pointer_report_at(&st, r, 7050, t) == 1 && S16(t[0] + 2) == 151);
++        FINGER(0, 0, 0, 0, 0);
++        CHECK(wn8030_pointer_report_at(&st, r, 7100, t) == 0 && !st.taps);
++
++        /* A physical click during the touch vetoes the tap. */
++        memset(&st, 0, sizeof st);
++        FINGER(0, 1, 3, 1000, 1000); r[1] = 1;
++        CHECK(wn8030_pointer_report_at(&st, r, 8000, t) == 1 && t[0][1] == 1);
++        r[1] = 0;
++        CHECK(wn8030_pointer_report_at(&st, r, 8050, t) == 1 && t[0][1] == 0 && !st.taps);
++        FINGER(0, 0, 0, 0, 0);
++        CHECK(wn8030_pointer_report_at(&st, r, 8100, t) == 0 && !st.taps);
++
++        /* Three fingers are not a tap. */
++        memset(&st, 0, sizeof st);
++        FINGER(0, 1, 1, 1000, 1000); FINGER(1, 1, 2, 1300, 1000); FINGER(2, 1, 3, 1600, 1000); r[20] = 3;
++        CHECK(wn8030_pointer_report_at(&st, r, 9000, t) == 0);
++        FINGER(0, 0, 0, 0, 0); FINGER(1, 0, 0, 0, 0); FINGER(2, 0, 0, 0, 0);
++        CHECK(wn8030_pointer_report_at(&st, r, 9050, t) == 0 && !st.taps);
++
++        /* The boot argument switch disables tap-to-click. */
++        wn8030_tap_to_click = 0;
++        memset(&st, 0, sizeof st); memset(r, 0, sizeof r); r[0] = WN8030_TOUCHPAD_ID; r[20] = 1;
++        FINGER(0, 1, 3, 1000, 1000);
++        CHECK(wn8030_pointer_report_at(&st, r, 10000, t) == 0);
++        FINGER(0, 0, 0, 0, 0);
++        CHECK(wn8030_pointer_report_at(&st, r, 10050, t) == 0 && !st.taps);
++        wn8030_tap_to_click = 1;
++
++        /* The millisecond count wraps during the touch. */
++        memset(&st, 0, sizeof st); r[20] = 1;
++        FINGER(0, 1, 3, 1000, 1000);
++        CHECK(wn8030_pointer_report_at(&st, r, 0xfffffff0u, t) == 0);
++        FINGER(0, 0, 0, 0, 0);
++        CHECK(wn8030_pointer_report_at(&st, r, 0x10u, t) == 2 && t[0][1] == 1 && t[1][1] == 0 && st.taps == 1);
++
++        /* A lost lift followed by a pause is a new touch for tap-to-click: stale fingers or time must not leak into the next
++         * tap. After a two-finger touch with no lift, a quick one-finger touch is still the left button, not the right one. */
++        memset(&st, 0, sizeof st); r[20] = 2;
++        FINGER(0, 1, 1, 1000, 1000); FINGER(1, 1, 2, 1400, 1000);
++        CHECK(wn8030_pointer_report_at(&st, r, 15000, t) == 0);
++        FINGER(1, 0, 0, 0, 0); r[20] = 1; FINGER(0, 1, 3, 1000, 1000);
++        CHECK(wn8030_pointer_report_at(&st, r, 15100, t) == 0);
++        FINGER(0, 0, 0, 0, 0);
++        CHECK(wn8030_pointer_report_at(&st, r, 15150, t) == 2 && t[0][1] == 1 && t[1][1] == 0 && st.taps == 1);
++
++        /* A long-held touch whose lift is lost followed by a quick touch still taps: the pause resets the tap timer. */
++        memset(&st, 0, sizeof st); r[20] = 1;
++        FINGER(0, 1, 3, 1000, 1000);
++        CHECK(wn8030_pointer_report_at(&st, r, 16000, t) == 0);
++        FINGER(0, 1, 3, 1500, 1500);
++        CHECK(wn8030_pointer_report_at(&st, r, 16400, t) == 0);
++        FINGER(0, 0, 0, 0, 0);
++        CHECK(wn8030_pointer_report_at(&st, r, 16450, t) == 2 && t[0][1] == 1 && t[1][1] == 0 && st.taps == 1);
+ #undef FINGER
+ #undef S16
+     }

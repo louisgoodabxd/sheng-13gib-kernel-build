@@ -14,6 +14,7 @@ name: Sheng macos partition kernel
 #   - Touch lid doze gate (touch-lid-suppress=0), audio lead/amp stagger (audio-lead-ms=300),
 #     sleep-storm diagnostic guard (sleep-storm-guard=0; XNU fallback stays parked)
 #   - Unified BootLog.c telemetry (zero inline format regressions, weak_defaults clean)
+#   - Touchpad tap-to-click (one finger left, two right; keyboard-tap=0 disables)
 
 on: [workflow_dispatch]
 
@@ -113,6 +114,7 @@ jobs:
             "$dp/power-io/06-device-touch-lid-dozegate.patch" \
             "$dp/power-io/07-device-audio-lead-and-amp-spread.patch" \
             "$dp/power-io/08-device-sleep-storm-guard-diag.patch" \
+            "$dp/keyboard/01-keyboard-tap-to-click.patch" \
             "$dp/bootlog-unified.patch"
           do
             echo "Applying $(basename "$patch") ..."
@@ -182,7 +184,7 @@ jobs:
           # 2. GPU DCVS + GMU GX idle lock/state-machine host tests
           python3 device/scripts/check-gpu-dcvs-host.py
 
-          # 3. Wi-Fi exports, scan policy, association, RX, touch lid, sleep storm, sparse-delta
+          # 3. Wi-Fi exports, scan policy, association, RX, touch lid, sleep storm, sparse-delta, keyboard tap/pointer
           python3 device/scripts/check-ath12k-exports.py
           python3 device/scripts/check-wifi-scan-policy-host.py
           python3 device/scripts/check-wifi-association.py
@@ -190,6 +192,8 @@ jobs:
           python3 device/scripts/check-touch-lid-host.py
           python3 device/scripts/check-sheng-sleep-host.py
           python3 device/scripts/check-sparse-delta.py
+          python3 device/scripts/check-wn8030-host.py
+          python3 device/scripts/check-keyboard-cover-host.py
 
           # 4. Submodule C/C++ ASan/UBSan tests (RamBlock TRIM v2, ShengUfs UNMAP + 1 MiB bounce, Ath12k ABI)
           tmpdir="$(mktemp -d)"
