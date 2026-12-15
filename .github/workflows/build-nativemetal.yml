@@ -144,7 +144,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          export PATH="$PWD/.venv/bin:$PATH"
+          brew list bison >/dev/null 2>&1 || brew install bison
+          export PATH="/opt/homebrew/opt/bison/bin:$PWD/.venv/bin:$PATH"
           unset IR3_DEBUG FD_MESA_DEBUG NIR_DEBUG MESA_SHADER_CACHE_DIR MESA_SHADER_CACHE_MAX_SIZE \
                 MESA_GLSL_CACHE_DIR MESA_DISK_CACHE_DIR || true
           if [ ! -f mesa-build/build.ninja ]; then
