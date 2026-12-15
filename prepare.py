@@ -204,7 +204,7 @@ if bootlog_c.is_file():
     bl_text = bootlog_c.read_text(encoding='utf-8')
     if 'sheng_sched_note_gpu_client_thread' not in bl_text:
         bootlog_c.write_text(
-            bl_text.rstrip('\n') + '\n\n__attribute__((weak)) void sheng_sched_note_gpu_client_thread(void) {}\n',
+            bl_text.rstrip('\n') + '\n\nvoid sheng_sched_note_gpu_client_thread(void) {}\n',
             encoding='utf-8',
         )
-        print('core-46e7331-compat: added weak sheng_sched_note_gpu_client_thread stub to BootLog.c')
+        print('core-46e7331-compat: added strong sheng_sched_note_gpu_client_thread stub to BootLog.c')
