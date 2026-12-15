@@ -100,6 +100,14 @@ jobs:
             --check-repo UniXNU/drivers/GopFramebuffer
           git -C UniXNU/drivers/GopFramebuffer apply --whitespace=error /tmp/display-off-gate-96c1834.patch
 
+          # 6. VerifiedRoot: pure scalar 8x-unrolled GPR SHA-256 (0 FP/NEON)
+          git -C UniXNU/kits/VerifiedRoot apply --check --whitespace=error "$dp/power-io/09-verifiedroot-fast-scalar-sha256.patch"
+          git -C UniXNU/kits/VerifiedRoot apply --whitespace=error "$dp/power-io/09-verifiedroot-fast-scalar-sha256.patch"
+
+          # 7. Core @ 13774047: relaxed-atomic boot-arg cache + JOBS parallelization
+          git -C UniXNU apply --check --whitespace=error "$dp/xnu-hotpaths/01-core-bootarg-relaxed-cache-13774047.patch"
+          git -C UniXNU apply --whitespace=error "$dp/xnu-hotpaths/01-core-bootarg-relaxed-cache-13774047.patch"
+
       - name: Apply unified device patch series on UniXNU-sheng @ 4727ca48
         run: |
           set -euo pipefail
@@ -215,6 +223,11 @@ jobs:
           clang++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror \
             -I device/drivers/Ath12kWifi/include -x c++ device/drivers/Ath12kWifi/include/nw_abi.h
 
+          # 4b. VerifiedRoot scalar 8x-unrolled SHA-256 host test (14 vectors, ASan+UBSan, -Werror)
+          clang -std=c11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -DVR_XNU_SHA256_HOST_TEST -I . \
+            build/tests/test_vroot_scalar_sha256.c -o "$tmpdir/test_vroot_scalar_sha256"
+          "$tmpdir/test_vroot_scalar_sha256"
+
           # 5. Verify BootLog.c weak_defaults() emits clean C11 with zero missing symbols
           python3 - <<'PYTHON'
           import re
@@ -234,6 +247,25 @@ jobs:
           ):
               assert sym in stubs, f'weak_defaults missed {sym}'
           print('PASS: BootLog.c weak_defaults() verified')
+          PYTHON
+
+          # 6. 1-second fail-fast Apple ld -r ThinLTO arm64e smoke test
+          sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+          printf 'int lto_a(int x) { return x * 3 + 1; }\n' > "$tmpdir/lto_a.c"
+          printf 'int lto_a(int);\nint lto_b(int x) { return lto_a(x) + 7; }\n' > "$tmpdir/lto_b.c"
+          for src in lto_a lto_b; do
+            xcrun --sdk iphoneos clang -target arm64e-apple-ios27.0 -isysroot "$sdk" -mkernel -ffreestanding -O3 -flto=thin -mno-outline-atomics -c \
+              "$tmpdir/$src.c" -o "$tmpdir/$src.o"
+          done
+          xcrun ld -r -arch arm64e -platform_version ios 27.0 27.0 -o "$tmpdir/lto_collapsed.o" \
+            "$tmpdir/lto_a.o" "$tmpdir/lto_b.o"
+          PYTHONPATH=UniXNU/scripts UNIXNU_XNU_ARCH=arm64e UNIXNU_IOS_VERSION=27.0 python3 - "$tmpdir/lto_collapsed.o" <<'PYTHON'
+          import sys
+          from pathlib import Path
+          from kernel_target import check_object
+          path = Path(sys.argv[1])
+          check_object(path.read_bytes(), path.name)
+          print(f'PASS: ThinLTO arm64e ld -r collapse validated ({path.stat().st_size} bytes)')
           PYTHON
 
       - name: Install build tools
@@ -269,8 +301,14 @@ jobs:
             fi
           done
           export SHENG_MTUNE_FLAG
-          export XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding ${SHENG_MTUNE_FLAG}"
-          echo "Compiler tuning: SHENG_MTUNE_FLAG=${SHENG_MTUNE_FLAG:-<none>}"
+          # Probe -mno-outline-atomics for arm64e (avoids outlined atomic helper calls)
+          MNO_OUTLINE_ATOMICS=""
+          if xcrun --sdk iphoneos clang -arch arm64e -mno-outline-atomics -x c -c /dev/null -o /dev/null 2>/dev/null; then
+            MNO_OUTLINE_ATOMICS="-mno-outline-atomics"
+          fi
+          export XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding ${SHENG_MTUNE_FLAG} ${MNO_OUTLINE_ATOMICS}"
+          echo "Compiler tuning: SHENG_MTUNE_FLAG=${SHENG_MTUNE_FLAG:-<none>} MNO_OUTLINE_ATOMICS=${MNO_OUTLINE_ATOMICS:-<unsupported>}"
+          echo "Stage-2 flags: SHENG_CORECRYPTO_THINLTO=${SHENG_CORECRYPTO_THINLTO:-1} SHENG_XNU_HOT_O2=${SHENG_XNU_HOT_O2:-1} SHENG_COLD_OZ_MOUTLINE=${SHENG_COLD_OZ_MOUTLINE:-1} SHENG_ENABLE_ORDER_FILE=${SHENG_ENABLE_ORDER_FILE:-1} SHENG_MNO_OUTLINE_ATOMICS=${SHENG_MNO_OUTLINE_ATOMICS:-1}"
           ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
           ./unixnu fetch --os macos-27
           python3 ../device/scripts/extract-files.py --device ../device
@@ -295,6 +333,8 @@ jobs:
           python3 "$target/tree/scripts/seal-source-crypto-kernel.py" artifacts/kernel.macho --kernel-args "$(cat build/inputs/boot-args.txt)"
           cp "$target/tree/build/sheng-source-storage/root-policies.bin" artifacts/kernel.macho.vroot
           (cd artifacts && shasum -a 256 kernel.macho kernel.macho.vroot) > artifacts/SHA256SUMS.txt
+          # Capture diagnostic Mach-O layout metrics without blocking artifact upload.
+          python3 build/tests/audit_kernel_artifact.py --artifact-dir artifacts --expected-vroot build/inputs/root-policies.bin --json-out artifacts/audit-report.json || true
 
       - uses: actions/upload-artifact@v4
         with:

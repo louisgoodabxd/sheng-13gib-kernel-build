@@ -161,3 +161,14 @@ replace_once_text(
     "        '-I', str(ROOT / '.cache/xnu-work/osfmk')]",
     'adreno740-accelerator -O3',
 )
+
+# Stage-2: compiler/linker optimizations (ThinLTO, -mno-outline-atomics, order file, cold -Oz, etc.)
+import importlib.util
+
+_stage2_path = Path(__file__).resolve().parent / 'compiler-opt' / 'apply_stage2_compiler_opts.py'
+_stage2_spec = importlib.util.spec_from_file_location('apply_stage2_compiler_opts', _stage2_path)
+if _stage2_spec is None or _stage2_spec.loader is None:
+    raise SystemExit(f'Unable to load Stage-2 module: {_stage2_path}')
+_stage2 = importlib.util.module_from_spec(_stage2_spec)
+_stage2_spec.loader.exec_module(_stage2)
+_stage2.apply(core=core, device=device, ci_root=Path(__file__).resolve().parent)

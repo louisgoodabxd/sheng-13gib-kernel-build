@@ -1,0 +1,128 @@
+diff --git a/patches/xnu-12377/zzyc-owner-skip-launch-constraints.patch b/patches/xnu-12377/zzyc-owner-skip-launch-constraints.patch
+index f4033d5..57b6492 100644
+--- a/patches/xnu-12377/zzyc-owner-skip-launch-constraints.patch
++++ b/patches/xnu-12377/zzyc-owner-skip-launch-constraints.patch
+@@ -10,7 +10,7 @@ index 51bcf33e..ae7c70bd 100644
+  
+  #include <os/hash.h>
+  
+-@@ -909,9 +910,18 @@ mac_proc_check_settid(proc_t curp, uid_t uid, gid_t gid)
++@@ -909,9 +910,24 @@ mac_proc_check_settid(proc_t curp, uid_t uid, gid_t gid)
+  	return error;
+  }
+  
+@@ -22,8 +22,14 @@ index 51bcf33e..ae7c70bd 100644
+  int
+  mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_reason_t *reasonp)
+  {
+-+	uint32_t skip = 0;
+-+	if (PE_parse_boot_argn("no-lc", &skip, sizeof(skip)) && skip != 0) {
+++	static int skip_lc = -1;
+++	int cached = __atomic_load_n(&skip_lc, __ATOMIC_RELAXED);
+++	if (__builtin_expect(cached < 0, 0)) {
+++		uint32_t skip = 0;
+++		cached = (PE_parse_boot_argn("no-lc", &skip, sizeof(skip)) && skip != 0) ? 1 : 0;
+++		__atomic_store_n(&skip_lc, cached, __ATOMIC_RELAXED);
+++	}
+++	if (cached) {
+ +		return 0;
+ +	}
+  	char *fatal_failure_desc = NULL;
+diff --git a/patches/xnu/zzyc-owner-skip-launch-constraints.patch b/patches/xnu/zzyc-owner-skip-launch-constraints.patch
+index 87005f7..500eac7 100644
+--- a/patches/xnu/zzyc-owner-skip-launch-constraints.patch
++++ b/patches/xnu/zzyc-owner-skip-launch-constraints.patch
+@@ -10,7 +10,7 @@ index b64da95..c548aa1 100644
+  
+  #include <os/hash.h>
+  
+-@@ -892,9 +893,18 @@ mac_proc_check_settid(proc_t curp, uid_t uid, gid_t gid)
++@@ -892,9 +893,24 @@ mac_proc_check_settid(proc_t curp, uid_t uid, gid_t gid)
+  	return error;
+  }
+  
+@@ -22,8 +22,14 @@ index b64da95..c548aa1 100644
+  int
+  mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_reason_t *reasonp)
+  {
+-+	uint32_t skip = 0;
+-+	if (PE_parse_boot_argn("no-lc", &skip, sizeof(skip)) && skip != 0) {
+++	static int skip_lc = -1;
+++	int cached = __atomic_load_n(&skip_lc, __ATOMIC_RELAXED);
+++	if (__builtin_expect(cached < 0, 0)) {
+++		uint32_t skip = 0;
+++		cached = (PE_parse_boot_argn("no-lc", &skip, sizeof(skip)) && skip != 0) ? 1 : 0;
+++		__atomic_store_n(&skip_lc, cached, __ATOMIC_RELAXED);
+++	}
+++	if (cached) {
+ +		return 0;
+ +	}
+  	char *fatal_failure_desc = NULL;
+diff --git a/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-exec-log.patch b/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-exec-log.patch
+index 81fb81e..24d9d11 100644
+--- a/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-exec-log.patch
++++ b/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-exec-log.patch
+@@ -2,19 +2,21 @@ Bring-up diagnostic, default off: exec-log=1 prints every image activation and e
+ exit reason on the console (macOS-DroidVM virt-exec-log). It names the launchd boot task that fails.
+ --- a/bsd/kern/kern_exec.c
+ +++ b/bsd/kern/kern_exec.c
+-@@ -2811,6 +2811,19 @@
++@@ -2811,6 +2811,21 @@
+  
+  	proc_setexecutableuuid(p, &load_result.uuid[0]);
+  
+ +	/* exec-log=1 (bring-up, default off): report every image activation on the console. */
+ +	{
+ +		static int exec_log = -1;
+-+		if (exec_log < 0) {
+++		int enabled = __atomic_load_n(&exec_log, __ATOMIC_RELAXED);
+++		if (__builtin_expect(enabled < 0, 0)) {
+ +			int value = 0;
+ +			PE_parse_boot_argn("exec-log", &value, sizeof(value));
+-+			exec_log = value;
+++			enabled = value != 0;
+++			__atomic_store_n(&exec_log, enabled, __ATOMIC_RELAXED);
+ +		}
+-+		if (exec_log) {
+++		if (__builtin_expect(enabled, 0)) {
+ +			printf("exec: pid %d %s\n", proc_getpid(p), p->p_comm);
+ +		}
+ +	}
+@@ -24,14 +26,21 @@ exit reason on the console (macOS-DroidVM virt-exec-log). It names the launchd b
+  #endif
+ --- a/bsd/kern/kern_exit.c
+ +++ b/bsd/kern/kern_exit.c
+-@@ -2399,6 +2399,20 @@
++@@ -2399,6 +2399,27 @@
+  	proc_unlock(p);
+  	pid = proc_getpid(p);
+  	exitval = p->p_xstat;
+ +	/* exec-log=1 (bring-up, default off): also report every exit with its wait status and exit reason. */
+ +	{
+-+		int exec_log = 0;
+-+		if (PE_parse_boot_argn("exec-log", &exec_log, sizeof(exec_log)) && exec_log) {
+++		static int exec_log = -1;
+++		int enabled = __atomic_load_n(&exec_log, __ATOMIC_RELAXED);
+++		if (__builtin_expect(enabled < 0, 0)) {
+++			int value = 0;
+++			PE_parse_boot_argn("exec-log", &value, sizeof(value));
+++			enabled = value != 0;
+++			__atomic_store_n(&exec_log, enabled, __ATOMIC_RELAXED);
+++		}
+++		if (__builtin_expect(enabled, 0)) {
+ +			os_reason_t reason = p->p_exit_reason;
+ +			if (reason != OS_REASON_NULL) {
+ +				char *desc = exit_reason_get_string_desc(reason);
+diff --git a/scripts/build-xnu-4k-baseline.sh b/scripts/build-xnu-4k-baseline.sh
+index 394299b..e20f03b 100644
+--- a/scripts/build-xnu-4k-baseline.sh
++++ b/scripts/build-xnu-4k-baseline.sh
+@@ -4,6 +4,8 @@ set -euo pipefail
+ trap 'echo "build-xnu-4k-baseline.sh: line $LINENO: $BASH_COMMAND failed" >&2' ERR
+ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+ cd "$ROOT"
++_NCPU=$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
++JOBS="${JOBS:-$(( _NCPU > 4 ? _NCPU : 4 ))}"
+ # Source versions come from feeds.toml through the unixnu driver; the defaults are the qualified ones.
+ XNU_TAG=${UNIXNU_XNU_TAG:-xnu-10063.141.1}
+ XNU_COMMIT=${UNIXNU_XNU_COMMIT:-d8b80295118ef25ac3a784134bcf95cd8e88109f}

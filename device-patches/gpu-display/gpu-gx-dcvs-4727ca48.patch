@@ -426,7 +426,7 @@ new file mode 100644
 +    if (!gx_on) s->gx_off_samples++;
 +}
 +
-+static inline void sheng_gpu_gx_export_telemetry(const struct sheng_gpu_gx_state *s, volatile uint32_t out[12])
++static inline void sheng_gpu_gx_export_telemetry(const struct sheng_gpu_gx_state *s, volatile uint32_t *out)
 +{
 +    out[0] = s->enabled;
 +    out[1] = s->acquire_ok;
