@@ -54,7 +54,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
-          ref: 137740473de6ce9026484f69eb3c5d1703cf77ee
+          ref: 46e733132a52b16fb92f12802cfbe244814e6f2b
           path: UniXNU
           submodules: recursive
 
