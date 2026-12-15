@@ -89,9 +89,13 @@ jobs:
           git -C device/drivers/ShengUfs apply --check --whitespace=error "$dp/power-io/05-shengufs-1mib-bounce-window.patch"
           git -C device/drivers/ShengUfs apply --whitespace=error "$dp/power-io/05-shengufs-1mib-bounce-window.patch"
 
-          # 4. Core @ 13774047: 16 GiB ADT ceiling guard in devicetree.py
-          git -C UniXNU apply --check --whitespace=error "$dp/catalog-boot/devicetree-16g-guard-13774047.patch"
-          git -C UniXNU apply --whitespace=error "$dp/catalog-boot/devicetree-16g-guard-13774047.patch"
+          # 4. Core: 16 GiB ADT ceiling guard in devicetree.py (already upstreamed in 46e7331)
+          if grep -q '0x400000000' UniXNU/scripts/unixnu/devicetree.py; then
+            echo "devicetree.py 16 GiB guard already present upstream"
+          else
+            git -C UniXNU apply --check --whitespace=error "$dp/catalog-boot/devicetree-16g-guard-13774047.patch"
+            git -C UniXNU apply --whitespace=error "$dp/catalog-boot/devicetree-16g-guard-13774047.patch"
+          fi
 
           # 5. GopFramebuffer @ 96c18349: audited DPU screen-off gate (default-off display-off-gate=0)
           python3 "$dp/gpu-display/make-display-off-gate-patch.py" \
