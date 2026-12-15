@@ -1,0 +1,139 @@
+From 5da00f10c8364ba38814e270ba7beaacf0f492a4 Mon Sep 17 00:00:00 2001
+From: louisgoodabxd <louisgoodabxd@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 14:32:32 +0800
+Subject: [PATCH] air-to-nir, compiler-shim: cap FS max_const_frag for
+ unpatched Mesa
+
+When linking NativeMetal standalone against unpatched upstream Mesa
+85fda3b36405 (without UniXNU's ir3-fragment-consts-leave-pipeline-space.patch),
+ir3_compiler->max_const_frag equals max_const_pipeline (512 vec4s on A740/A750).
+Large QuartzCore fragment shaders such as fixed_frag_lph_cpf then claim all
+512 vec4s of constant space, causing nm_air_link_vs_fs() to reject VS+FS
+(e.g. fixed_vert_lph_gen 20 + fixed_frag_lph_cpf 512 > 512) with
+NM_AIR_ERR_IR3_COMPILE_FAILED (-13) and aborting WindowServer on macOS 27.3.
+
+Cap max_const_frag to max_const_pipeline - max_const_safe (384 vec4s) right
+after ir3_compiler_create() in nm_air_compiler_create() and
+nm_compiler_create(), bump kRevisionPrefix from v35 to v36 to invalidate any
+cached constlen=512 .nmir3 entries, add a unit check in test_air_v6_unit.cpp,
+and document the behavior in cpp/air-to-nir/README.md.
+
+The cap is idempotent with UniXNU's Mesa patch because that patch only
+subtracts max_const_safe when max_const_frag == max_const_pipeline.
+---
+ cpp/air-to-nir/README.md                   |  2 ++
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp     |  6 +++++-
+ cpp/air-to-nir/src/air_to_nir_internal.hpp | 12 ++++++++++++
+ cpp/air-to-nir/tests/test_air_v6_unit.cpp  | 20 ++++++++++++++++++++
+ cpp/compiler-shim/src/compiler_shim.cpp    |  4 ++++
+ 5 files changed, 43 insertions(+), 1 deletion(-)
+
+diff --git a/cpp/air-to-nir/README.md b/cpp/air-to-nir/README.md
+index c80d1b7..990504b 100644
+--- a/cpp/air-to-nir/README.md
++++ b/cpp/air-to-nir/README.md
+@@ -75,6 +75,8 @@ MTLB / FAT32 (.metallib)
+ 
+ Mesa `85fda3b36405` release builds of `libnir.a` compile with `-DHAVE_FUNC_ATTRIBUTE_PACKED -DNDEBUG`. Any C/C++ translation unit including `compiler/nir/nir.h` **must** define `HAVE_FUNC_ATTRIBUTE_PACKED=1` before including Mesa headers (enforced in `src/air_to_nir_internal.hpp` via `static_assert(sizeof(nir_instr_type) == 1)`), otherwise `ENUM_PACKED` expands empty and `sizeof(nir_instr_type)` silently mismatches (`4` vs `1`), corrupting NIR structs at runtime.
+ 
++When linking against unpatched upstream Mesa `85fda3b36405` (without UniXNU's `patches/mesa/ir3-fragment-consts-leave-pipeline-space.patch`), `nm_air_compiler_create()` and `nm_compiler_create()` cap `ir3_compiler->max_const_frag` from `512` to `max_const_pipeline - max_const_safe` (`384` vec4s on A740/A750) so large QuartzCore fragment shaders (`fixed_frag_lph_cpf`) always leave pipeline constant space for VS in `nm_air_link_vs_fs()`. This cap is idempotent when the UniXNU Mesa patch is also present.
++
+ ## Build & Verification
+ 
+ ### 1. Linux Host (ASan/UBSan + Live `ir3-disasm -c 43050a01` + Atomic Cache Tests)
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index dfc58fa..39e3268 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -51,7 +51,7 @@ bool a740_preamble_consts_enabled() {
+     return sEnabled;
+ }
+ 
+-constexpr const char *kRevisionPrefix = "air-to-nir-v35-a740noep-a750r3-up67";
++constexpr const char *kRevisionPrefix = "air-to-nir-v36-a740noep-a750r3-up67";
+ constexpr const char *kRevisionMesaSuffix = "+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+@@ -301,6 +301,10 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+             return NM_AIR_ERR_IR3_COMPILE_FAILED;
+         }
+     }
++    nm::air::cap_ir3_fs_constlen_for_pipeline(ctx->ir3);
++    nm::air::cap_ir3_fs_constlen_for_pipeline(ctx->ir3_safe);
++    nm::air::cap_ir3_fs_constlen_for_pipeline(ctx->ir3_gfx);
++    nm::air::cap_ir3_fs_constlen_for_pipeline(ctx->ir3_gfx_safe);
+     if (ctx->ir3->gen >= 7) {
+         // Adreno 750 (0x43051401) selective hardware hazard workaround:
+         // Mesa's native Gen7 delay_slots (non_alu=5, cat3_src2_read=1) only corrupts
+diff --git a/cpp/air-to-nir/src/air_to_nir_internal.hpp b/cpp/air-to-nir/src/air_to_nir_internal.hpp
+index c268af5..8d9c53e 100644
+--- a/cpp/air-to-nir/src/air_to_nir_internal.hpp
++++ b/cpp/air-to-nir/src/air_to_nir_internal.hpp
+@@ -51,6 +51,18 @@ NirBuildOutput lower_air_to_nir(struct ir3_compiler *compiler,
+                                 const AirModule &mod,
+                                 const AirEntryPointMeta &entry,
+                                 const LoweringOptions &opts);
++
++// Reserve max_const_safe vec4s of the combined pipeline constant file for VS/other stages when
++// linking against unpatched upstream Mesa (where max_const_frag == max_const_pipeline == 512 on
++// A740/A750, letting large QuartzCore fragment shaders such as fixed_frag_lph_cpf claim all 512
++// vec4s and fail nm_air_link_vs_fs()). Idempotent with UniXNU's
++// patches/mesa/ir3-fragment-consts-leave-pipeline-space.patch (which subtracts only when
++// max_const_frag == max_const_pipeline).
++inline void cap_ir3_fs_constlen_for_pipeline(struct ir3_compiler *c) {
++    if (c && c->max_const_frag == c->max_const_pipeline && c->max_const_pipeline > c->max_const_safe) {
++        c->max_const_frag = c->max_const_pipeline - c->max_const_safe;
++    }
++}
+ #endif
+ 
+ } // namespace nm::air
+diff --git a/cpp/air-to-nir/tests/test_air_v6_unit.cpp b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+index 6f95479..b50aeba 100644
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -6171,6 +6171,26 @@ int main() {
+     if (!test_v24_mtlb_v22_without_mdsz()) ++failures;
+     if (!test_pr71_v34_undef_phi_cycles(ir3)) ++failures;
+ 
++    // v36: Cap FS max_const_frag to leave max_const_safe vec4s for VS on unpatched upstream Mesa.
++    {
++        struct ir3_compiler probe = *ir3;
++        probe.max_const_pipeline = 512u;
++        probe.max_const_frag = 512u;
++        probe.max_const_safe = 128u;
++        cap_ir3_fs_constlen_for_pipeline(&probe);
++        const uint32_t after_first = probe.max_const_frag;
++        cap_ir3_fs_constlen_for_pipeline(&probe);  // Idempotent if called again / with Mesa patch
++        const uint32_t after_second = probe.max_const_frag;
++        if (after_first == 384u && after_second == 384u &&
++            after_first + probe.max_const_safe <= probe.max_const_pipeline) {
++            std::printf("[PASS] v36_cap_ir3_fs_constlen_for_pipeline: 512->384 idempotent, leaves 128 vec4s for VS\n");
++        } else {
++            std::fprintf(stderr, "[FAIL] v36_cap_ir3_fs_constlen_for_pipeline: first=%u second=%u\n",
++                         after_first, after_second);
++            ++failures;
++        }
++    }
++
+     glsl_type_singleton_decref();
+     ir3_compiler_destroy(ir3);
+     std::printf("test_air_v6_unit: failures=%d\n", failures);
+diff --git a/cpp/compiler-shim/src/compiler_shim.cpp b/cpp/compiler-shim/src/compiler_shim.cpp
+index 48b04df..19fb797 100644
+--- a/cpp/compiler-shim/src/compiler_shim.cpp
++++ b/cpp/compiler-shim/src/compiler_shim.cpp
+@@ -337,6 +337,10 @@ NmCompilerStatus nm_compiler_create(uint32_t chip_id, NmCompilerContext **out_ct
+         std::free(ctx);
+         return NM_COMPILER_ERR_IR3_COMPILE_FAILED;
+     }
++    if (ctx->ir3->max_const_frag == ctx->ir3->max_const_pipeline &&
++        ctx->ir3->max_const_pipeline > ctx->ir3->max_const_safe) {
++        ctx->ir3->max_const_frag = ctx->ir3->max_const_pipeline - ctx->ir3->max_const_safe;
++    }
+     glsl_type_singleton_init_or_ref();
+ #endif
+ 
+-- 
+2.56.1.windows.1
+

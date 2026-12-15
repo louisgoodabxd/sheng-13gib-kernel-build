@@ -1,0 +1,857 @@
+name: Sheng macOS 27 NativeAdrenoMetalV2 Zero-Translation Opt
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_extreme_opt:
+        description: 'Enable SM8550 -O3 -mtune=cortex-x3 -mno-outline-atomics -fno-math-errno -fno-trapping-math -ffp-contract=off + Rust opt-level=3, lto=fat, codegen-units=1, +lse'
+        required: false
+        default: true
+        type: boolean
+      run_host_tests:
+        description: 'Run fail-fast verify_mesa_pin.py, verify_schemas.py, cargo test --workspace'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sheng-nativemetal-v2-opt-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NATIVEMETAL_COMMIT: aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9
+  UNIXNU_COMMIT: 46e733132a52b16fb92f12802cfbe244814e6f2b
+  MESA_COMMIT: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+  MESA_TREE: b72ff1eb2138026ed6aba524770899faabf7d7c8
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      TRIPLE: arm64e-apple-macos27.0
+      CARGO_TERM_COLOR: never
+      ENABLE_EXTREME_OPT: ${{ inputs.enable_extreme_opt && 'true' || 'false' }}
+      RUN_HOST_TESTS: ${{ inputs.run_host_tests && 'true' || 'false' }}
+    steps:
+      - name: Checkout build repo (workflow + NativeMetal patch)
+        uses: actions/checkout@v4
+        with:
+          path: build
+
+      - name: Checkout NativeMetal @ ${{ env.NATIVEMETAL_COMMIT }}
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: ${{ env.NATIVEMETAL_COMMIT }}
+          path: NativeMetal
+
+      - name: Apply NativeMetal FS max_const_frag cap patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C NativeMetal rev-parse HEAD)" = "$NATIVEMETAL_COMMIT"
+          PATCH="../build/nativemetal-patches/0001-cap-fs-max-const-frag.patch"
+          (
+            cd NativeMetal
+            test -f "$PATCH"
+            git apply --check "$PATCH"
+            git apply "$PATCH"
+          )
+          grep -q "cap_ir3_fs_constlen_for_pipeline" NativeMetal/cpp/air-to-nir/src/air_to_nir_internal.hpp
+          grep -q "air-to-nir-v36" NativeMetal/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+          grep -q "max_const_pipeline - ctx->ir3->max_const_safe" NativeMetal/cpp/compiler-shim/src/compiler_shim.cpp
+          echo "Applied 0001-cap-fs-max-const-frag.patch onto NativeMetal @ $NATIVEMETAL_COMMIT"
+
+      - name: Fetch UniXNU scripts @ ${{ env.UNIXNU_COMMIT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p UniXNU
+          cd UniXNU
+          git init -q
+          git remote add origin https://github.com/UniXNU/UniXNU.git
+          git fetch --depth 1 --filter=blob:none origin "$UNIXNU_COMMIT"
+          git sparse-checkout init --cone
+          git sparse-checkout set scripts patches/mesa
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$UNIXNU_COMMIT"
+          test -f scripts/make-gpu-addon.py
+          test -f scripts/rust-pac-rewrite.py
+          test -f patches/mesa/ir3-fragment-consts-leave-pipeline-space.patch
+          test -f patches/mesa/ir3-darwin-build-id.patch
+          test -f patches/mesa/ir3-portable-asm-roundtrip.patch
+          test -f patches/mesa/mesa-darwin-os-misc-sysctl.patch
+          git rev-parse HEAD
+
+      - name: Fetch Mesa @ ${{ env.MESA_COMMIT }} (Chromium mirror, GitLab fallback)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p mesa-src
+          cd mesa-src
+          git init -q
+          git remote add origin https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa
+          if ! git fetch --depth 1 --filter=blob:none origin "$MESA_COMMIT"; then
+            echo "Chromium mirror fetch failed; trying GitLab"
+            git remote set-url origin https://gitlab.freedesktop.org/mesa/mesa.git
+            git fetch --depth 1 --filter=blob:none origin "$MESA_COMMIT"
+          fi
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$MESA_COMMIT"
+          test "$(git rev-parse HEAD^{tree})" = "$MESA_TREE"
+          echo "Mesa commit/tree verified"
+          git apply ../UniXNU/patches/mesa/ir3-fragment-consts-leave-pipeline-space.patch
+          git apply ../UniXNU/patches/mesa/ir3-darwin-build-id.patch
+          git apply ../UniXNU/patches/mesa/ir3-portable-asm-roundtrip.patch
+          git apply --include=src/util/os_misc.c ../UniXNU/patches/mesa/mesa-darwin-os-misc-sysctl.patch
+          grep -q "max_const_frag == compiler->max_const_pipeline" src/freedreno/ir3/ir3_shader.h
+          echo "Applied 4 UniXNU Mesa compiler patches (incl. ir3-fragment-consts-leave-pipeline-space)"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Cache Cargo, Mesa venv, and NativeMetal target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            NativeMetal/target
+            mesa-venv
+          key: nativemetal-v2-opt-${{ runner.os }}-${{ inputs.enable_extreme_opt }}-${{ hashFiles('NativeMetal/Cargo.lock', 'NativeMetal/Cargo.toml', 'NativeMetal/.cargo/config.toml', 'NativeMetal/rust/native-metal-v2-ffi/**', 'build/nativemetal-patches/0001-cap-fs-max-const-frag.patch') }}
+          restore-keys: |
+            nativemetal-v2-opt-${{ runner.os }}-${{ inputs.enable_extreme_opt }}-
+
+      - name: Install host build tools (brew + Rust)
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install bison glslang ninja llvm
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
+          export PATH="/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/bin:$PATH"
+          bison --version | head -1
+          glslangValidator --version | head -2
+          ninja --version
+          /opt/homebrew/opt/llvm/bin/llvm-objcopy --version | head -1
+          /opt/homebrew/opt/llvm/bin/llvm-nm --version | head -1
+
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+          RUST_OK=0
+          if command -v cargo >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1; then
+            RUSTC_VERSION="$(rustc --version)"
+            echo "Preinstalled Rust: $RUSTC_VERSION / $(cargo --version)"
+            if python3 -c 'import re,sys; m=re.search(r"rustc (\d+)\.(\d+)", sys.argv[1]); sys.exit(0 if m and (int(m.group(1)),int(m.group(2)))>=(1,85) else 1)' "$RUSTC_VERSION"; then
+              RUST_OK=1
+            fi
+          fi
+          if [ "$RUST_OK" -ne 1 ]; then
+            if ! command -v rustup >/dev/null 2>&1; then
+              brew install rustup
+              export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+            fi
+            if ! command -v rustup >/dev/null 2>&1 && command -v rustup-init >/dev/null 2>&1; then
+              rustup-init -y --no-modify-path --profile minimal --default-toolchain none
+              hash -r
+            fi
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            rustup toolchain install 1.98.0 --profile minimal --component rust-src
+            rustup default 1.98.0
+            rustup target add aarch64-apple-darwin --toolchain 1.98.0
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if command -v rustup >/dev/null 2>&1; then
+            rustup target add aarch64-apple-darwin
+          fi
+          cargo --version
+          rustc --version
+
+      - name: Create Mesa Python venv
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -x mesa-venv/bin/python ]; then
+            python3 -m venv mesa-venv
+          fi
+          mesa-venv/bin/python -m pip install --upgrade pip
+          mesa-venv/bin/python -m pip install meson ninja mako pyyaml packaging
+          mesa-venv/bin/meson --version
+
+      - name: Verify macOS 27 SDK target and probe SM8550 -mtune flag
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk macosx --show-sdk-path)
+          echo "SDK=$SDK"
+          xcrun --sdk macosx clang --version | head -1
+          if ! xcrun --sdk macosx clang -target "$TRIPLE" -isysroot "$SDK" -x c - -c -o /dev/null <<< 'int x;' 2>/dev/null; then
+            echo "WARNING: $TRIPLE not supported by current SDK; falling back to arm64e-apple-macos26.0" >&2
+            echo "TRIPLE=arm64e-apple-macos26.0" >> "$GITHUB_ENV"
+            export TRIPLE=arm64e-apple-macos26.0
+          fi
+          if xcrun --sdk macosx clang -target "$TRIPLE" -mtune=cortex-x3 -x c - -c -o /dev/null <<< 'int x;' 2>/dev/null; then
+            echo "SHENG_MTUNE_FLAG=-mtune=cortex-x3" >> "$GITHUB_ENV"
+            SHENG_MTUNE_FLAG="-mtune=cortex-x3"
+          elif xcrun --sdk macosx clang -target "$TRIPLE" -mtune=cortex-a710 -x c - -c -o /dev/null <<< 'int x;' 2>/dev/null; then
+            echo "SHENG_MTUNE_FLAG=-mtune=cortex-a710" >> "$GITHUB_ENV"
+            SHENG_MTUNE_FLAG="-mtune=cortex-a710"
+          else
+            echo "SHENG_MTUNE_FLAG=" >> "$GITHUB_ENV"
+            SHENG_MTUNE_FLAG=""
+          fi
+          echo "TRIPLE=$TRIPLE"
+          echo "SHENG_MTUNE_FLAG=${SHENG_MTUNE_FLAG:-<none>}"
+          echo "ENABLE_EXTREME_OPT=$ENABLE_EXTREME_OPT"
+
+      - name: Host gates (fail-fast)
+        if: ${{ inputs.run_host_tests }}
+        working-directory: NativeMetal
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$PATH"
+          python3 --version
+          cargo --version
+          rustc --version
+          echo "== verify_mesa_pin =="
+          python3 tools/verify_mesa_pin.py
+          echo "== verify_schemas =="
+          python3 tools/verify_schemas.py
+          echo "== cargo test --workspace (host target; do not override the musl target config) =="
+          cargo test --workspace
+
+      - name: Configure Mesa cross file (${{ env.TRIPLE }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import subprocess
+          from pathlib import Path
+
+          sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
+          def find(tool):
+              return subprocess.check_output(['xcrun', '--sdk', 'macosx', '--find', tool], text=True).strip()
+
+          cc = find('clang')
+          cxx = find('clang++')
+          ar = find('ar')
+          strip = find('strip')
+          ranlib = find('ranlib')
+          triple = os.environ['TRIPLE']
+          extreme = os.environ.get('ENABLE_EXTREME_OPT', 'true') == 'true'
+          flags = ['-target', triple, '-isysroot', sdk, '-O3']
+          if extreme:
+              mtune = os.environ.get('SHENG_MTUNE_FLAG', '').strip()
+              if mtune:
+                  flags.append(mtune)
+              flags += ['-mno-outline-atomics', '-fno-math-errno', '-fno-trapping-math', '-ffp-contract=off']
+          flags += ['-fstack-protector-strong']
+
+          def s(v):
+              return repr(v)
+
+          cross = f"""[binaries]
+          c = {s(cc)}
+          cpp = {s(cxx)}
+          objc = {s(cc)}
+          objcpp = {s(cxx)}
+          ar = {s(ar)}
+          strip = {s(strip)}
+          ranlib = {s(ranlib)}
+          pkg-config = '/usr/bin/false'
+          llvm-config = '/usr/bin/false'
+          windres = '/usr/bin/false'
+
+          [host_machine]
+          system = 'darwin'
+          cpu_family = 'aarch64'
+          cpu = 'arm64e'
+          endian = 'little'
+
+          [properties]
+          needs_exe_wrapper = true
+
+          [built-in options]
+          c_args = {s(flags)}
+          cpp_args = {s(flags)}
+          objc_args = {s(flags)}
+          c_link_args = {s(flags)}
+          cpp_link_args = {s(flags)}
+          objc_link_args = {s(flags)}
+          """
+          Path('mesa-arm64e.cross').write_text(cross)
+          print(cross)
+          PY
+
+      - name: Build 11 Mesa static archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/mesa-venv/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/bin:$PATH"
+          unset IR3_DEBUG FD_MESA_DEBUG NIR_DEBUG MESA_SHADER_CACHE_DIR MESA_SHADER_CACHE_MAX_SIZE \
+                MESA_GLSL_CACHE_DIR MESA_DISK_CACHE_DIR || true
+          if [ ! -f mesa-build/build.ninja ]; then
+            mesa-venv/bin/meson setup mesa-build mesa-src \
+              --cross-file mesa-arm64e.cross \
+              --wrap-mode=nodownload \
+              -Dgallium-drivers= \
+              -Dvulkan-drivers=freedreno \
+              -Dfreedreno-kmds=kgsl \
+              -Dplatforms= \
+              -Dglx=disabled \
+              -Degl=disabled \
+              -Dgbm=disabled \
+              -Dopengl=false \
+              -Dgles1=disabled \
+              -Dgles2=disabled \
+              -Dllvm=disabled \
+              -Dshared-glapi=disabled \
+              -Dxmlconfig=disabled \
+              -Dshader-cache=disabled \
+              -Dtools=freedreno \
+              -Dbuild-tests=false \
+              -Dvideo-codecs= \
+              -Dlibunwind=disabled \
+              -Dlmsensors=disabled \
+              -Dvalgrind=disabled \
+              -Dexpat=disabled \
+              -Dzstd=disabled \
+              -Dzlib=disabled \
+              -Dbuildtype=release \
+              -Db_ndebug=true \
+              -Db_lto=false
+          else
+            echo "Reusing mesa-build directory"
+          fi
+          ninja -C mesa-build \
+            src/freedreno/ir3/libfreedreno_ir3.a \
+            src/freedreno/isa/libir3encode.a \
+            src/freedreno/isa/libir3decode.a \
+            src/freedreno/common/libfreedreno_common.a \
+            src/compiler/nir/libnir.a \
+            src/compiler/isaspec/libisaspec.a \
+            src/compiler/libcompiler.a \
+            src/util/libmesa_util.a \
+            src/c11/impl/libmesa_util_c11.a \
+            src/util/libmesa_util_simd.a \
+            src/util/blake3/libblake3.a
+          for lib in \
+            src/freedreno/ir3/libfreedreno_ir3.a \
+            src/freedreno/isa/libir3encode.a \
+            src/freedreno/isa/libir3decode.a \
+            src/freedreno/common/libfreedreno_common.a \
+            src/compiler/nir/libnir.a \
+            src/compiler/isaspec/libisaspec.a \
+            src/compiler/libcompiler.a \
+            src/util/libmesa_util.a \
+            src/c11/impl/libmesa_util_c11.a \
+            src/util/libmesa_util_simd.a \
+            src/util/blake3/libblake3.a; do
+            test -s "mesa-build/$lib"
+          done
+          test "$(stat -f%z mesa-build/src/compiler/nir/libnir.a)" -gt 1000000
+          echo "All 11 Mesa static archives built (libnir.a verified > 1MB)"
+
+      - name: Build libnative_metal_v2_ffi.a (Rust)
+        working-directory: NativeMetal
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+          cargo --version
+          rustc --version
+          if [ "$ENABLE_EXTREME_OPT" = "true" ]; then
+            export CARGO_PROFILE_RELEASE_OPT_LEVEL=3
+            export CARGO_PROFILE_RELEASE_LTO=fat
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+            export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-C target-feature=+lse"
+          else
+            export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS=""
+          fi
+          # panic=unwind is MANDATORY: guard_ffi() wraps every entry point in catch_unwind().
+          export CARGO_PROFILE_RELEASE_PANIC=unwind
+          export CARGO_PROFILE_RELEASE_STRIP=debuginfo
+          export CARGO_PROFILE_RELEASE_DEBUG=0
+          cargo build --release -p native-metal-v2-ffi --target aarch64-apple-darwin
+          test -s target/aarch64-apple-darwin/release/libnative_metal_v2_ffi.a
+
+      - name: Build arm64e native_metal libs (pm4, air-to-nir, compiler-shim)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk macosx --show-sdk-path)
+          CXX="xcrun --sdk macosx clang++"
+          CC="xcrun --sdk macosx clang"
+          mkdir -p build/obj build/lib
+          NM="$PWD/NativeMetal"
+          MESA_SRC="$PWD/mesa-src"
+          MESA_BUILD="$PWD/mesa-build"
+
+          EXTRA_OPT=""
+          if [ "$ENABLE_EXTREME_OPT" = "true" ]; then
+            EXTRA_OPT="$SHENG_MTUNE_FLAG -mno-outline-atomics -fno-math-errno -fno-trapping-math -ffp-contract=off"
+          fi
+
+          CXX_STD=(-std=c++20 -Wall -Wextra -Wno-missing-field-initializers)
+          AIR_DEFS=(-DNM_AIR_HAS_MESA=1 -DNDEBUG
+            -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0
+            -DHAVE_PTHREAD=1 -DHAVE_TIMESPEC_GET=1 -DHAVE_STRUCT_TIMESPEC=1
+            -DHAVE_FUNC_ATTRIBUTE_PACKED=1)
+          AIR_INC=(-I "$NM/cpp/air-to-nir/include" -I "$NM/cpp/air-to-nir/src"
+            -I "$NM/schema/include"
+            -isystem "$MESA_SRC/include" -isystem "$MESA_SRC/src"
+            -isystem "$MESA_SRC/src/compiler" -isystem "$MESA_SRC/src/compiler/nir"
+            -isystem "$MESA_SRC/src/freedreno" -isystem "$MESA_SRC/src/freedreno/common"
+            -isystem "$MESA_SRC/src/freedreno/ir3"
+            -isystem "$MESA_BUILD/src" -isystem "$MESA_BUILD/src/compiler"
+            -isystem "$MESA_BUILD/src/compiler/nir" -isystem "$MESA_BUILD/src/freedreno/ir3"
+            -isystem "$MESA_BUILD/src/freedreno/isa")
+
+          # PM4 A740
+          PM4_INC=(-I "$NM/schema/include" -I "$NM/cpp/pm4-a740/include"
+            -I "$NM/cpp/pm4-a740/third_party/mesa-registers/generated"
+            -I "$NM/objc/NativeAdrenoMetalV2")
+          PM4_SRCS=(ib_writer.cpp emitter.cpp sysmem_3d.cpp gmem_a740.cpp ubwc_a740.cpp descriptors_a740.cpp)
+          PM4_OBJS=()
+          for s in "${PM4_SRCS[@]}"; do
+            o="build/obj/pm4_${s%.cpp}.o"
+            $CXX -target "$TRIPLE" -isysroot "$SDK" -O3 $EXTRA_OPT -g -fstack-protector-strong \
+              "${CXX_STD[@]}" "${PM4_INC[@]}" -c "$NM/cpp/pm4-a740/src/$s" -o "$o"
+            PM4_OBJS+=("$o")
+          done
+          xcrun --sdk macosx libtool -static -o build/lib/libpm4_a740.a "${PM4_OBJS[@]}"
+
+          # Bump AIR cache compiler suffix so stale unpatched constlen=512 .nmir3 entries are bypassed
+          python3 -c 'from pathlib import Path; p=Path("NativeMetal/cpp/air-to-nir/src/air_to_nir_cabi.cpp"); t=p.read_text(); old="+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d"; assert old in t; p.write_text(t.replace(old, old+"-ir3const", 1))'
+          # AIR to NIR
+          AIR_SRCS=(mtlb_parser.cpp bitcode_reader.cpp air_metadata.cpp air_to_nir.cpp ir3_pipeline.cpp air_to_nir_cabi.cpp air_cache.cpp)
+          AIR_OBJS=()
+          for s in "${AIR_SRCS[@]}"; do
+            o="build/obj/air_${s%.cpp}.o"
+            $CXX -target "$TRIPLE" -isysroot "$SDK" -O3 $EXTRA_OPT -g -fstack-protector-strong \
+              "${CXX_STD[@]}" "${AIR_DEFS[@]}" "${AIR_INC[@]}" \
+              -c "$NM/cpp/air-to-nir/src/$s" -o "$o"
+            AIR_OBJS+=("$o")
+          done
+          xcrun --sdk macosx libtool -static -o build/lib/libair_to_nir.a "${AIR_OBJS[@]}"
+
+          # compiler-shim (fallback ABI stub; no generated Mesa spirv_info.h needed and not linked into V2)
+          $CXX -target "$TRIPLE" -isysroot "$SDK" -O3 $EXTRA_OPT -g -fstack-protector-strong \
+            "${CXX_STD[@]}" \
+            -I "$NM/schema/include" -I "$NM/cpp/compiler-shim/include" \
+            -c "$NM/cpp/compiler-shim/src/compiler_shim.cpp" -o build/obj/compiler_shim.o
+          xcrun --sdk macosx libtool -static -o build/lib/libcompiler_shim.a build/obj/compiler_shim.o
+
+          ls -lh build/lib
+
+      - name: Apply PAC symbol redefine and arm64e subtype patch to Rust archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          OBJCOPY=/opt/homebrew/opt/llvm/bin/llvm-objcopy
+          "$OBJCOPY" \
+            --redefine-sym=_pthread_create=_nmb_pac_pthread_create \
+            --redefine-sym=__tlv_atexit=_nmb_pac_tlv_atexit \
+            --redefine-sym=_atexit=_nmb_pac_atexit \
+            --redefine-sym=___cxa_atexit=_nmb_pac_cxa_atexit \
+            --redefine-sym=__dyld_register_func_for_add_image=_nmb_pac_dyld_register_func_for_add_image \
+            --redefine-sym=__Unwind_Backtrace=_nmb_pac_Unwind_Backtrace \
+            --redefine-sym=_dlsym=_nmb_pac_dlsym \
+            NativeMetal/target/aarch64-apple-darwin/release/libnative_metal_v2_ffi.a \
+            build/lib/libnative_metal_v2_ffi_pac.a
+          test -s build/lib/libnative_metal_v2_ffi_pac.a
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+          p = Path('build/lib/libnative_metal_v2_ffi_pac.a')
+          data = bytearray(p.read_bytes())
+          assert data[:8] == b'!<arch>\n'
+          pos = 8
+          patched = 0
+          while pos + 60 <= len(data):
+              hdr = data[pos:pos+60]
+              name = hdr[:16].decode('ascii', 'ignore')
+              size = int(hdr[48:58].decode('ascii').strip())
+              body_start = pos + 60
+              obj_start = body_start
+              if name.startswith('#1/'):
+                  nlen = int(name[3:].strip())
+                  obj_start += nlen
+              if obj_start + 12 <= body_start + size:
+                  magic, cputype, subtype = struct.unpack_from('<III', data, obj_start)
+                  if magic == 0xfeedfacf and cputype == 0x0100000c and subtype == 0:
+                      struct.pack_into('<I', data, obj_start + 8, 0x80000002)  # CPU_SUBTYPE_ARM64E | CPU_SUBTYPE_PTRAUTH_ABI
+                      patched += 1
+              pos = body_start + size + (size & 1)
+          p.write_bytes(data)
+          print(f'Patched {patched} arm64->arm64e Mach-O members in {p}')
+          assert patched > 0
+          PY
+          xcrun --sdk macosx ranlib build/lib/libnative_metal_v2_ffi_pac.a
+          echo "PAC-redefined Rust archive: $(ls -lh build/lib/libnative_metal_v2_ffi_pac.a)"
+
+      - name: Compile NativeAdrenoMetalV2.mm and RustPacBoundary.c, link bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk macosx --show-sdk-path)
+          CXX="xcrun --sdk macosx clang++"
+          CC="xcrun --sdk macosx clang"
+          NM="$PWD/NativeMetal"
+          MESA_BUILD="$PWD/mesa-build"
+          mkdir -p build/obj build/lib
+
+          EXTRA_OPT=""
+          if [ "$ENABLE_EXTREME_OPT" = "true" ]; then
+            EXTRA_OPT="$SHENG_MTUNE_FLAG -mno-outline-atomics -fno-math-errno -fno-trapping-math -ffp-contract=off"
+          fi
+
+          cat > build/metal27_compat.h <<'COMPAT'
+          #import <Metal/Metal.h>
+          #ifndef __MAC_26_0
+          #define MTLFunctionReflection NSObject
+          typedef NS_ENUM(NSInteger, MTLBufferSparseTier) {
+              MTLBufferSparseTierNone = 0,
+          };
+          typedef NS_ENUM(NSInteger, MTLTextureSparseTier) {
+              MTLTextureSparseTierNone = 0,
+          };
+          #endif
+          COMPAT
+          OBJC_INC=(-I "$NM/schema/include"
+            -I "$NM/cpp/pm4-a740/include"
+            -I "$NM/cpp/pm4-a740/third_party/mesa-registers/generated"
+            -I "$NM/cpp/air-to-nir/include"
+            -I "$NM/objc/NativeAdrenoMetalV2")
+          $CXX -target "$TRIPLE" -isysroot "$SDK" -O3 $EXTRA_OPT -g -fstack-protector-strong \
+            -include build/metal27_compat.h \
+            -std=c++20 -fobjc-arc -Wno-deprecated-declarations \
+            -Wall -Wextra -Wno-missing-field-initializers \
+            "${OBJC_INC[@]}" \
+            -c "$NM/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm" \
+            -o build/obj/NativeAdrenoMetalV2.o
+          $CC -target "$TRIPLE" -isysroot "$SDK" -O3 $EXTRA_OPT -g -fstack-protector-strong -std=c11 \
+            -c "$NM/objc/NativeAdrenoMetalV2/RustPacBoundary.c" \
+            -o build/obj/RustPacBoundary.o
+
+          IOGPU_DIR="$SDK/System/Library/PrivateFrameworks"
+          if [ -f "$IOGPU_DIR/IOGPU.framework/IOGPU.tbd" ] && \
+             grep -q "arm64e-macos" "$IOGPU_DIR/IOGPU.framework/IOGPU.tbd"; then
+            echo "Using SDK IOGPU private framework tbd: $IOGPU_DIR"
+          else
+            echo "SDK IOGPU.tbd missing/without arm64e-macos; generating minimal stub"
+            STD="$PWD/build/iogpu-stub/IOGPU.framework"
+            mkdir -p "$STD"
+            cat > "$STD/IOGPU.tbd" <<'TBD'
+          --- !tapi-tbd
+          tbd-version: 4
+          targets: [ arm64e-macos ]
+          install-name: '/System/Library/PrivateFrameworks/IOGPU.framework/Versions/A/IOGPU'
+          exports:
+            - targets: [ arm64e-macos ]
+              objc-classes: [ IOGPUMetalDevice ]
+          ...
+          TBD
+            IOGPU_DIR="$PWD/build/iogpu-stub"
+          fi
+
+          MESA_LIBS=(
+            "$MESA_BUILD/src/freedreno/ir3/libfreedreno_ir3.a"
+            "$MESA_BUILD/src/freedreno/isa/libir3encode.a"
+            "$MESA_BUILD/src/freedreno/isa/libir3decode.a"
+            "$MESA_BUILD/src/freedreno/common/libfreedreno_common.a"
+            "$MESA_BUILD/src/compiler/nir/libnir.a"
+            "$MESA_BUILD/src/compiler/isaspec/libisaspec.a"
+            "$MESA_BUILD/src/compiler/libcompiler.a"
+            "$MESA_BUILD/src/util/libmesa_util.a"
+            "$MESA_BUILD/src/c11/impl/libmesa_util_c11.a"
+            "$MESA_BUILD/src/util/libmesa_util_simd.a"
+            "$MESA_BUILD/src/util/blake3/libblake3.a"
+          )
+
+          for L in "${MESA_LIBS[@]}"; do
+            xcrun --sdk macosx libtool -static -o "$L.tmp" "$L" && mv "$L.tmp" "$L"
+          done
+          ls -lh "${MESA_LIBS[@]}"
+
+          $CXX -target "$TRIPLE" -isysroot "$SDK" -bundle \
+            build/obj/NativeAdrenoMetalV2.o \
+            build/obj/RustPacBoundary.o \
+            "-Wl,-force_load,$PWD/build/lib/libair_to_nir.a" \
+            "-Wl,-force_load,$PWD/build/lib/libpm4_a740.a" \
+            "$PWD/build/lib/libcompiler_shim.a" \
+            "$PWD/build/lib/libnative_metal_v2_ffi_pac.a" \
+            "${MESA_LIBS[@]}" \
+            -F "$IOGPU_DIR" \
+            -framework IOGPU -framework IOKit \
+            -framework Foundation -framework Metal -framework IOSurface \
+            -lobjc -lz -Wl,-dead_strip \
+            -Wl,-map,"$PWD/build/NativeAdrenoMetalV2.map" \
+            -o "$PWD/build/NativeAdrenoMetalV2"
+          test -s build/NativeAdrenoMetalV2
+
+      - name: Rewrite Rust PAC indirect branches and strip
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 UniXNU/scripts/rust-pac-rewrite.py \
+            build/NativeAdrenoMetalV2 \
+            build/NativeAdrenoMetalV2.map \
+            libnative_metal_v2_ffi_pac.a | tee build/rust-pac-rewrite.log
+          xcrun strip -x build/NativeAdrenoMetalV2
+          ls -lh build/NativeAdrenoMetalV2
+
+      - name: Verify Mach-O, PAC symbols, zero-translation deps and forbidden symbols
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, struct, subprocess
+          p = pathlib.Path('build/NativeAdrenoMetalV2')
+          magic, cpu, sub, ft = struct.unpack('<IIII', p.read_bytes()[:16])
+          print(f'magic={magic:#x} cputype={cpu:#x} cpusubtype={sub:#x} filetype={ft}')
+          assert magic == 0xfeedfacf, 'not 64-bit Mach-O'
+          assert cpu == 0x0100000c, 'not arm64'
+          assert (sub & 0xffffff) == 2, 'not arm64e'
+          assert ft == 8, 'not MH_BUNDLE'
+          otool = subprocess.check_output(['xcrun', 'otool', '-L', str(p)], text=True)
+          print(otool)
+          bad = ('vulkan', 'metal2vulkan', 'libllvm', 'turnip', 'libm2v')
+          for line in otool.splitlines()[1:]:
+              low = line.lower()
+              assert not any(b in low for b in bad), f'Forbidden dependency: {line}'
+          nm = subprocess.check_output(['xcrun', 'nm', '-u', str(p)], text=True)
+          bad_syms = ('vkcreate', 'vk_icd', 'metal2vulkan', 'spirv_to_nir', 'llvm')
+          for line in nm.splitlines():
+              low = line.lower()
+              assert not any(b in low for b in bad_syms), f'Forbidden undefined symbol: {line}'
+          nm_g = subprocess.check_output(['xcrun', 'nm', '-gU', str(p)], text=True)
+          for sym in ('NativeAdrenoMetalDevice', 'nmb_pac_call_x0', 'nm_v2_device_create'):
+              matches = [l for l in nm_g.splitlines() if sym in l]
+              assert matches, f'Missing required symbol: {sym}'
+              print(f'Found required symbol {sym}: {matches[0].strip()}')
+          print('PASS: arm64e MH_BUNDLE with zero forbidden deps/symbols and required symbols present')
+          PY
+
+      - name: Stage and sign NativeAdrenoMetalV2.bundle and v1 plugin bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          mk_bundle() {
+            local dest="$1" name="$2" exe="$3" bid="$4"
+            local b="$dest/$name"
+            mkdir -p "$b/Contents/MacOS" "$b/Contents/Resources"
+            cp build/NativeAdrenoMetalV2 "$b/Contents/MacOS/$exe"
+            cat > "$b/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleDevelopmentRegion</key>
+              <string>en</string>
+              <key>CFBundleExecutable</key>
+              <string>__EXE__</string>
+              <key>CFBundleIdentifier</key>
+              <string>__BID__</string>
+              <key>CFBundleInfoDictionaryVersion</key>
+              <string>6.0</string>
+              <key>CFBundleName</key>
+              <string>__NAME__</string>
+              <key>CFBundlePackageType</key>
+              <string>BNDL</string>
+              <key>CFBundleShortVersionString</key>
+              <string>1.0</string>
+              <key>CFBundleVersion</key>
+              <string>1</string>
+              <key>LSMinimumSystemVersion</key>
+              <string>27.0</string>
+              <key>NSPrincipalClass</key>
+              <string>NativeAdrenoMetalDevice</string>
+              <key>MetalPluginClassName</key>
+              <string>NativeAdrenoMetalDevice</string>
+          </dict>
+          </plist>
+          PLIST
+            sed -i '' -e "s/__EXE__/$exe/g" -e "s/__BID__/$bid/g" -e "s/__NAME__/$name/g" "$b/Contents/Info.plist"
+            python3 - "$b/Contents/Info.plist" "$bid" <<'PY'
+          import plistlib, sys
+          plist = plistlib.loads(open(sys.argv[1], 'rb').read())
+          assert plist['CFBundleIdentifier'] == sys.argv[2], plist['CFBundleIdentifier']
+          assert plist['LSMinimumSystemVersion'] == '27.0', plist['LSMinimumSystemVersion']
+          assert plist['NSPrincipalClass'] == 'NativeAdrenoMetalDevice', plist['NSPrincipalClass']
+          assert plist['MetalPluginClassName'] == 'NativeAdrenoMetalDevice', plist['MetalPluginClassName']
+          PY
+            codesign --force --sign - --pagesize 4096 --identifier "$bid" "$b"
+            codesign --verify --strict --verbose=2 "$b"
+            local out
+            out=$(codesign --display --verbose=4 "$b" 2>&1)
+            echo "$out"
+            echo "$out" | grep -q "Page size=4096"
+            echo "$out" | grep -q "CDHash="
+          }
+          rm -rf dist stage_plugin
+          mk_bundle dist NativeAdrenoMetalV2.bundle NativeAdrenoMetalV2 org.blu-sharky.NativeAdrenoMetalV2
+          mk_bundle stage_plugin NativeAdrenoMetal.bundle NativeAdrenoMetal org.blu-sharky.NativeAdrenoMetal
+
+          python3 - <<'PY'
+          import json, re, subprocess
+          from pathlib import Path
+          def inspect_bundle(path, expected_id):
+              out = subprocess.check_output(
+                  ['codesign', '--display', '--verbose=4', str(path)],
+                  text=True, stderr=subprocess.STDOUT,
+              )
+              m = re.search(r'^CDHash=([0-9a-fA-F]+)$', out, re.M)
+              assert m, f'CDHash not found in codesign output for {path}:\n{out}'
+              assert 'Page size=4096' in out, f'codesign page size is not 4096 for {path}'
+              assert f'Identifier={expected_id}' in out, f'unexpected Identifier for {path}'
+              verify = subprocess.run(['codesign', '--verify', '--strict', str(path)], capture_output=True, text=True)
+              assert verify.returncode == 0, f'codesign --verify failed for {path}: {verify.stderr}'
+              return m.group(1)
+
+          v2_cdhash = inspect_bundle(Path('dist/NativeAdrenoMetalV2.bundle'), 'org.blu-sharky.NativeAdrenoMetalV2')
+          dropin_cdhash = inspect_bundle(Path('stage_plugin/NativeAdrenoMetal.bundle'), 'org.blu-sharky.NativeAdrenoMetal')
+          trust = {
+              'schema': 'sheng-nativemetal-v2-trust/v1',
+              'bundle': 'NativeAdrenoMetalV2.bundle',
+              'bundle_identifier': 'org.blu-sharky.NativeAdrenoMetalV2',
+              'executable': 'NativeAdrenoMetalV2',
+              'dropin_bundle': 'NativeAdrenoMetal.bundle',
+              'dropin_bundle_identifier': 'org.blu-sharky.NativeAdrenoMetal',
+              'dropin_executable': 'NativeAdrenoMetal',
+              'dropin_cdhash': dropin_cdhash,
+              'ls_minimum_system_version': '27.0',
+              'ns_principal_class': 'NativeAdrenoMetalDevice',
+              'metal_plugin_class_name': 'NativeAdrenoMetalDevice',
+              'page_size': 4096,
+              'signing': 'ad-hoc',
+              'codesign_verify_strict': True,
+              'cdhash': v2_cdhash,
+              'cdhashes': {
+                  'NativeAdrenoMetalV2.bundle': v2_cdhash,
+                  'NativeAdrenoMetal.bundle': dropin_cdhash,
+              },
+          }
+          Path('dist/v2-trust.json').write_text(json.dumps(trust, indent=2) + '\n')
+          print('Wrote dist/v2-trust.json V2 CDHash=', v2_cdhash, 'dropin CDHash=', dropin_cdhash)
+          PY
+          echo "Signed bundles ready"
+
+      - name: Package NGPUADD2 gpuaddon and write SHA256SUMS/build-summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/bin:$PATH"
+          export ADRENO_PLUGIN_DIR="$PWD/stage_plugin"
+          python3 UniXNU/scripts/make-gpu-addon.py \
+            --publish --no-daemon --allow-no-shader-cache --prefix GPUBundles \
+            dist/kernel.macho.gpuaddon.nativemetal
+          test -s dist/kernel.macho.gpuaddon.nativemetal
+          python3 - <<'PY'
+          from pathlib import Path
+          data = Path('dist/kernel.macho.gpuaddon.nativemetal').read_bytes()
+          assert data[:8] == b'NGPUADD2', data[:8]
+          print('NGPUADD2 header OK, size', len(data))
+          PY
+          cp -R stage_plugin/NativeAdrenoMetal.bundle dist/NativeAdrenoMetal.bundle
+          (
+            cd dist
+            shasum -a 256 \
+              NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2 \
+              NativeAdrenoMetalV2.bundle/Contents/Info.plist \
+              NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal \
+              NativeAdrenoMetal.bundle/Contents/Info.plist \
+              kernel.macho.gpuaddon.nativemetal \
+              v2-trust.json > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+          root = Path('dist')
+          artifacts = {}
+          for rel in [
+              'NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2',
+              'NativeAdrenoMetalV2.bundle/Contents/Info.plist',
+              'NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal',
+              'NativeAdrenoMetal.bundle/Contents/Info.plist',
+              'kernel.macho.gpuaddon.nativemetal',
+              'v2-trust.json',
+              'SHA256SUMS.txt',
+          ]:
+              p = root / rel
+              artifacts[rel] = {
+                  'bytes': p.stat().st_size,
+                  'sha256': hashlib.sha256(p.read_bytes()).hexdigest(),
+              }
+          def cmd(*args):
+              return subprocess.check_output(args, text=True).strip()
+          summary = {
+              'schema': 'sheng-macos27-nativemetal-v2-opt-build-summary/v1',
+              'workflow': 'nativemetal-v2-opt.yml',
+              'github': {
+                  'repository': os.environ.get('GITHUB_REPOSITORY', ''),
+                  'sha': os.environ.get('GITHUB_SHA', ''),
+                  'ref': os.environ.get('GITHUB_REF', ''),
+                  'run_id': os.environ.get('GITHUB_RUN_ID', ''),
+                  'run_attempt': os.environ.get('GITHUB_RUN_ATTEMPT', ''),
+              },
+              'options': {
+                  'enable_extreme_opt': os.environ.get('ENABLE_EXTREME_OPT', '') == 'true',
+                  'run_host_tests': os.environ.get('RUN_HOST_TESTS', '') == 'true',
+              },
+              'pins': {
+                  'nativemetal_commit': os.environ.get('NATIVEMETAL_COMMIT', ''),
+                  'nativemetal_patch': 'nativemetal-patches/0001-cap-fs-max-const-frag.patch',
+                  'unixnu_commit': os.environ.get('UNIXNU_COMMIT', ''),
+                  'mesa_commit': os.environ.get('MESA_COMMIT', ''),
+                  'mesa_tree': os.environ.get('MESA_TREE', ''),
+              },
+              'toolchain': {
+                  'triple': os.environ.get('TRIPLE', ''),
+                  'developer_dir': os.environ.get('DEVELOPER_DIR', ''),
+                  'mtune_flag': os.environ.get('SHENG_MTUNE_FLAG', ''),
+                  'rustc': cmd('rustc', '--version'),
+                  'cargo': cmd('cargo', '--version'),
+              },
+              'artifacts': artifacts,
+              'trust': json.loads((root / 'v2-trust.json').read_text()),
+          }
+          Path('dist/build-summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary, indent=2))
+          PY
+          ls -lhR dist/NativeAdrenoMetalV2.bundle dist/NativeAdrenoMetal.bundle dist/kernel.macho.gpuaddon.nativemetal dist/v2-trust.json dist/build-summary.json
+
+      - name: Upload artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-macos27-nativemetal-v2-opt
+          path: |
+            dist/
+            build/NativeAdrenoMetalV2
+            build/rust-pac-rewrite.log
+            build/NativeAdrenoMetalV2.map
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-macos27-nativemetal-v2-opt-failure-logs
+          path: |
+            build/rust-pac-rewrite.log
+            build/NativeAdrenoMetalV2.map
+            mesa-build/meson-logs/*.log
+            mesa-build/meson-logs/*.txt
+            mesa-build/.ninja_log
+          if-no-files-found: warn
+          retention-days: 14
