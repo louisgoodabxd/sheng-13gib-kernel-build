@@ -397,6 +397,11 @@ jobs:
             "$MESA_BUILD/src/util/blake3/libblake3.a"
           )
 
+          for L in "${MESA_LIBS[@]}"; do
+            xcrun --sdk macosx libtool -static -o "$L.tmp" "$L" && mv "$L.tmp" "$L"
+          done
+          ls -lh "${MESA_LIBS[@]}"
+
           $CXX -target "$TRIPLE" -isysroot "$SDK" -bundle \
             build/obj/NativeAdrenoMetalV2.o \
             build/obj/RustPacBoundary.o \
