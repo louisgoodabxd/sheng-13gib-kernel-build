@@ -83,7 +83,7 @@ jobs:
           path: |
             .venv
             mesa-build
-          key: mesa-arm64e-macos15-${{ env.MESA_COMMIT }}-v1
+          key: mesa-arm64e-macos15-${{ env.MESA_COMMIT }}-v2
 
       - name: Configure Mesa cross file (arm64e)
         shell: bash
@@ -164,7 +164,7 @@ jobs:
               -Dshared-glapi=disabled \
               -Dxmlconfig=disabled \
               -Dshader-cache=disabled \
-              -Dtools= \
+              -Dtools=freedreno \
               -Dbuild-tests=false \
               -Dvideo-codecs= \
               -Dlibunwind=disabled \
