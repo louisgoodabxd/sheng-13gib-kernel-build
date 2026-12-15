@@ -105,7 +105,7 @@ jobs:
           flags = ['-target', 'arm64e-apple-macos15.0', '-isysroot', sdk, '-fstack-protector-strong']
 
           def s(v):
-              return json.dumps(v)
+              return repr(v)
 
           cross = f"""[binaries]
           c = {s(cc)}
@@ -113,15 +113,15 @@ jobs:
           ar = {s(ar)}
           strip = {s(strip)}
           ranlib = {s(ranlib)}
-          pkg-config = "/usr/bin/false"
-          llvm-config = "/usr/bin/false"
-          windres = "/usr/bin/false"
+          pkg-config = '/usr/bin/false'
+          llvm-config = '/usr/bin/false'
+          windres = '/usr/bin/false'
 
           [host_machine]
-          system = "darwin"
-          cpu_family = "aarch64"
-          cpu = "arm64e"
-          endian = "little"
+          system = 'darwin'
+          cpu_family = 'aarch64'
+          cpu = 'arm64e'
+          endian = 'little'
 
           [properties]
           needs_exe_wrapper = true
