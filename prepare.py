@@ -188,3 +188,22 @@ if _stage2_spec is None or _stage2_spec.loader is None:
 _stage2 = importlib.util.module_from_spec(_stage2_spec)
 _stage2_spec.loader.exec_module(_stage2)
 _stage2.apply(core=core, device=device, ci_root=Path(__file__).resolve().parent)
+
+# 6. Core 46e7331 (GopFramebuffer 2bb3503 + Adreno740 fabdf17) symbol shims on pinned device 4727ca48
+legacy_disp_json = device / 'scripts/legacy-display-26C5035r.json'
+if legacy_disp_json.is_file():
+    disp_map = json.loads(legacy_disp_json.read_text(encoding='utf-8'))
+    if '_native_legacy_relbufinfo_notify_dispatch' not in disp_map:
+        disp_map['_native_legacy_relbufinfo_notify_dispatch'] = '0xfffffe000ac2e780'
+        legacy_disp_json.write_text(json.dumps(disp_map, indent=2) + '\n', encoding='utf-8')
+        print('core-46e7331-compat: added _native_legacy_relbufinfo_notify_dispatch to legacy-display-26C5035r.json')
+
+bootlog_c = device / 'package/BootLog.c'
+if bootlog_c.is_file():
+    bl_text = bootlog_c.read_text(encoding='utf-8')
+    if 'sheng_sched_note_gpu_client_thread' not in bl_text:
+        bootlog_c.write_text(
+            bl_text.rstrip('\n') + '\n\n__attribute__((weak)) void sheng_sched_note_gpu_client_thread(void) {}\n',
+            encoding='utf-8',
+        )
+        print('core-46e7331-compat: added weak sheng_sched_note_gpu_client_thread stub to BootLog.c')
