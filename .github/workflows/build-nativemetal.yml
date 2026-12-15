@@ -110,6 +110,8 @@ jobs:
           cross = f"""[binaries]
           c = {s(cc)}
           cpp = {s(cxx)}
+          objc = {s(cc)}
+          objcpp = {s(cxx)}
           ar = {s(ar)}
           strip = {s(strip)}
           ranlib = {s(ranlib)}
