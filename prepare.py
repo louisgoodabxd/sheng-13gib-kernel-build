@@ -60,9 +60,20 @@ if not extra_patches:
     raise SystemExit('no XNU patches selected for this build')
 
 lines = series.read_text().splitlines()
+arch_series = core / 'profiles/arch/arm64e/patches/xnu/series'
+existing_basenames = {
+    Path(ln.strip()).name
+    for ln in (lines + (arch_series.read_text().splitlines() if arch_series.is_file() else []))
+    if ln.strip() and not ln.strip().startswith('#')
+}
+import re
 for patch in extra_patches:
     if not patch.is_file():
         raise SystemExit(f'missing XNU patch {patch}')
+    stripped_name = re.sub(r'^\d+-', '', patch.name)
+    if patch.name in existing_basenames or stripped_name in existing_basenames:
+        print(f'xnu-patches: skipping {patch.name} (already present upstream as {stripped_name})')
+        continue
     target = profile_patches / 'xnu-12377' / patch.name
     target.write_bytes(patch.read_bytes())
     entry = f'../xnu-12377/{patch.name}'
