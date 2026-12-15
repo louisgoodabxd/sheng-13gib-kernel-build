@@ -1,39 +1,162 @@
 #!/usr/bin/env python3
-"""Stage-2 compiler/linker optimizations for UniXNU / UniXNU-sheng.
+"""Stage-3 compiler/linker orchestration for Sheng triple-boot kernel builds.
 
-This module runs after the Stage-1 replacements in ``prepare.py`` (or directly
-on the pinned upstream trees for isolated testing). Every transform is
-idempotent, checks its exact anchor, and validates generated Python/shell
-syntax before writing.
+This module is loaded by ``prepare.py`` immediately after its Stage-1 edits and
+keeps the historical public API (``PatchError``, ``apply``, ``check_only``,
+``main``).  It wires the nine build scripts to the Stage-3 sibling modules in
+this directory (loaded by path, so no ``sys.path`` setup is required):
 
-Environment gates and safe defaults:
-  SHENG_XNU_HOT_O2=1           hot XNU .o -O2 promotion (default 1)
-  SHENG_COLD_OZ_MOUTLINE=1     cold kdp/dtrace/panic/debug .o -> -Oz -moutline (default 1)
-  SHENG_ENABLE_ORDER_FILE=1    Apple ld64 -Wl,-order_file,<abs path> (default 1)
-  SHENG_CORECRYPTO_THINLTO=1   archive-scoped ThinLTO for corecrypto (default 1)
-  SHENG_VROOT_SHRINK_OZ=1      VerifiedRoot storage objects -> -Oz -moutline (default 1)
-  SHENG_ATH12K_STRIP_DEBUG=0   strip CONFIG_ATH12K_DEBUG (default 0; see note below)
-  SHENG_MNO_OUTLINE_ATOMICS=1  add -mno-outline-atomics where safe (default 1)
+  * ``stage3_xnu_lists``   -- XNU hot ``-O3`` / cold ``-Oz -moutline`` lists
+  * ``pgo_hooks``          -- default-OFF XNU PGO make-variable hook
+  * ``stage3_thinlto``     -- archive-scoped ThinLTO for corecrypto/libpthread
+  * ``stage3_drivers_o3``  -- driver ``-O3 -mno-outline-atomics`` transforms
 
-Ath12kWifi note (verified against submodule 61c3fac122ccfdc54c4adc70eae93c545918928c
-and upstream ath12k debug.h): stripping CONFIG_ATH12K_DEBUG is NOT compile-safe
-by default.  Without it, upstream debug.h defines static inline __ath12k_dbg /
-ath12k_dbg_dump, which conflict with the externally linked definitions in
-src/nw_debug.c.  The gate therefore defaults to 0 (keep the define).
+The local ``patch_source_storage`` transform keeps ``build-sheng-source-storage.py``
+on a global ``-fno-vectorize -fno-slp-vectorize`` baseline with no global
+``-O3``: VerifiedRoot (``SHENG_VROOT_SHRINK_OZ``) and the cold storage sources
+(``SHENG_COLD_STORAGE_OZ``) get ``-Oz -moutline``, while all other storage
+sources get ``-O3``.
+
+Environment gates and defaults:
+  SHENG_XNU_HOT_O3=1           XNU hot objects -> -O3 (0 -> -O2 fallback)
+  SHENG_COLD_OZ_MOUTLINE=1     XNU cold objects -> -Oz -moutline
+  SHENG_ENABLE_ORDER_FILE=1    -Wl,-order_file,<abs path>/kernel.order
+  SHENG_CORECRYPTO_THINLTO=1   corecrypto archive-scoped ThinLTO
+  SHENG_LIBPTHREAD_THINLTO=1   libpthread archive-scoped ThinLTO
+  SHENG_DRIVER_O3=1            driver/kernel objects -> -O3 (no vectorize)
+  SHENG_VROOT_SHRINK_OZ=1      VerifiedRoot objects -> -Oz -moutline
+  SHENG_COLD_STORAGE_OZ=1      cold storage objects -> -Oz -moutline
+  SHENG_ATH12K_STRIP_DEBUG=0   keep ath12k debug symbols unless explicitly 1
+  SHENG_MNO_OUTLINE_ATOMICS=1  add -mno-outline-atomics where safe
+  SHENG_PGO_MODE=off           PGO hook mode: off | gen | use
+  SHENG_PGO_PROFDATA=...       merged .profdata path (required for mode=use)
+
+All transforms are pure, exact-anchor, LF-only and idempotent on raw pinned
+inputs and on Stage-1 prepared inputs.
 """
 
 from __future__ import annotations
 
 import argparse
-import os
+import importlib.util
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 
+_HERE = Path(__file__).resolve().parent
+
+
 class PatchError(RuntimeError):
-    """Raised when an expected exact anchor is missing or ambiguous."""
+    """Raised when a Stage-3 anchor, transform or verification fails."""
+
+
+def _load_sibling(module_name: str):
+    path = _HERE / f"{module_name}.py"
+    if not path.is_file():
+        raise PatchError(f"missing sibling module: {path}")
+    spec = importlib.util.spec_from_file_location(
+        f"_sheng_stage3_{module_name}", path
+    )
+    if spec is None or spec.loader is None:
+        raise PatchError(f"unable to load sibling module: {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+stage3_xnu_lists = _load_sibling("stage3_xnu_lists")
+stage3_thinlto = _load_sibling("stage3_thinlto")
+stage3_drivers_o3 = _load_sibling("stage3_drivers_o3")
+pgo_hooks = _load_sibling("pgo_hooks")
+
+
+XNU_SCRIPT = "scripts/build-xnu-4k-baseline.sh"
+CORECRYPTO_SCRIPT = "scripts/build-corecrypto-14.py"
+LIBPTHREAD_SCRIPT = "scripts/build-libpthread-kernel.py"
+SOURCE_STORAGE_SCRIPT = "scripts/build-sheng-source-storage.py"
+ADRENO_ACCEL_SCRIPT = "scripts/build-adreno740-accelerator.py"
+ARM_DRIVER_SCRIPT = "scripts/build-arm-driver.py"
+ADRENO_KITS_SCRIPT = "scripts/build-adreno740-kits.py"
+GOP_DRIVER_SCRIPT = "scripts/build-gop-legacy-display-27.py"
+ATH12K_SCRIPT = "scripts/build-ath12k-wifi.py"
+
+DRIVER_SCRIPTS = (
+    ADRENO_ACCEL_SCRIPT,
+    ARM_DRIVER_SCRIPT,
+    ADRENO_KITS_SCRIPT,
+    GOP_DRIVER_SCRIPT,
+    ATH12K_SCRIPT,
+)
+
+TARGETS = (
+    (XNU_SCRIPT, "core"),
+    (CORECRYPTO_SCRIPT, "core"),
+    (LIBPTHREAD_SCRIPT, "core"),
+    (SOURCE_STORAGE_SCRIPT, "core"),
+    (ADRENO_ACCEL_SCRIPT, "core"),
+    (ARM_DRIVER_SCRIPT, "core"),
+    (ADRENO_KITS_SCRIPT, "device"),
+    (GOP_DRIVER_SCRIPT, "device"),
+    (ATH12K_SCRIPT, "device"),
+)
+
+COLD_STORAGE_SOURCES = (
+    "BootLog.c",
+    "BootLogDefaults.c",
+    "BootReset.c",
+    "BootProcessProbe.c",
+    "BootUiTraceProbe.c",
+    "BootProcessWorker.c",
+    "BootWatchdogPolicy.c",
+    "BootDiagExport.c",
+    "BootLatencyTrace.c",
+    "WifiFirmware.c",
+    "BluetoothFirmware.c",
+)
+
+_SOURCE_STORAGE_FLAGS_RAW = (
+    "    flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',\n"
+    "             '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1']"
+)
+
+_SOURCE_STORAGE_FLAGS_STAGE1 = (
+    "    flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',\n"
+    "             '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1',\n"
+    "             '-O3', '-fno-vectorize', '-fno-slp-vectorize']"
+)
+
+_SOURCE_STORAGE_FLAGS_NEW = (
+    "    flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',\n"
+    "             '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1',\n"
+    "             '-fno-vectorize', '-fno-slp-vectorize']\n"
+    "    if os.environ.get('SHENG_MNO_OUTLINE_ATOMICS', '1') != '0':\n"
+    "        flags.append('-mno-outline-atomics')"
+)
+
+_SOURCE_STORAGE_LOOP_OLD = (
+    "    for source in sources:\n"
+    "        record = (bsd if source.name in bsd_sources else c) if source.suffix == '.c' else cpp\n"
+    "        output = out / (source.stem + '.o')\n"
+    "        command = build.compile_command(record, source, output, includes, flags)"
+)
+
+_SOURCE_STORAGE_LOOP_NEW = (
+    "    for source in sources:\n"
+    "        record = (bsd if source.name in bsd_sources else c) if source.suffix == '.c' else cpp\n"
+    "        output = out / (source.stem + '.o')\n"
+    "        cold_storage_sources = {"
+    + ", ".join(repr(name) for name in COLD_STORAGE_SOURCES)
+    + "}\n"
+    "        if ((os.environ.get('SHENG_VROOT_SHRINK_OZ', '1') != '0' and 'VerifiedRoot' in str(source))\n"
+    "                or (os.environ.get('SHENG_COLD_STORAGE_OZ', '1') != '0' and source.name in cold_storage_sources)):\n"
+    "            source_opt = ['-Oz', '-moutline']\n"
+    "        else:\n"
+    "            source_opt = ['-O3']\n"
+    "        command = build.compile_command(record, source, output, includes, [*flags, *source_opt])"
+)
 
 
 def _replace_exact(text: str, old: str, new: str, label: str) -> str:
@@ -43,489 +166,236 @@ def _replace_exact(text: str, old: str, new: str, label: str) -> str:
     return text.replace(old, new, 1)
 
 
-def _patch(text: str, marker: str, pairs: list[tuple[str, str]], label: str) -> tuple[str, bool]:
-    """Apply the first matching (old, new) pair unless marker is already present."""
-    if marker and marker in text:
-        return text, False
-    for old, new in pairs:
-        count = text.count(old)
-        if count > 1:
-            raise PatchError(f"{label}: anchor occurred {count} times")
-        if count == 1:
-            return text.replace(old, new, 1), True
-    counts = ", ".join(str(text.count(old)) for old, _ in pairs)
-    raise PatchError(f"{label}: no unique anchor found (variant counts: {counts})")
-
-
-def _order_expr(core: Path, ci_root: Path) -> str:
-    """Return the absolute POSIX path to the order file (core kept for API symmetry)."""
-    return (ci_root / "compiler-opt" / "kernel.order").resolve().as_posix()
-
-
-# ---------------------------------------------------------------------------
-# corecrypto: archive-scoped ThinLTO
-# ---------------------------------------------------------------------------
-
-def patch_corecrypto(text: str) -> tuple[str, bool]:
-    changed = False
-
-    text, did = _patch(
-        text,
-        "\nimport os\n",
-        [(
-            "import json\nfrom pathlib import Path\n",
-            "import json\nimport os\nfrom pathlib import Path\n",
-        )],
-        "corecrypto: import os",
-    )
-    changed |= did
-
-    text, did = _patch(
-        text,
-        "from kernel_target import ARCH, IOS_VERSION, TRIPLE, check_object",
-        [(
-            "from kernel_target import TRIPLE, check_object\n",
-            "from kernel_target import ARCH, IOS_VERSION, TRIPLE, check_object\n",
-        )],
-        "corecrypto: import ARCH/IOS_VERSION",
-    )
-    changed |= did
-
-    text, did = _patch(
-        text,
-        "thin_lto = os.environ.get('SHENG_CORECRYPTO_THINLTO'",
-        [(
-            "args = parser.parse_args()\n",
-            "args = parser.parse_args()\n"
-            "thin_lto = os.environ.get('SHENG_CORECRYPTO_THINLTO', '1') != '0'\n",
-        )],
-        "corecrypto: thin_lto gate",
-    )
-    changed |= did
-
-    text, did = _patch(
-        text,
-        "'-flto=thin'",
-        [(
-            "           '-fno-vectorize', '-fno-slp-vectorize', '-mno-implicit-float',\n",
-            "           '-fno-vectorize', '-fno-slp-vectorize', '-mno-implicit-float',\n"
-            "           *(['-mno-outline-atomics'] if os.environ.get('SHENG_MNO_OUTLINE_ATOMICS', '1') != '0' else []),\n"
-            "           *(['-flto=thin'] if thin_lto else []),\n",
-        )],
-        "corecrypto: clang -flto=thin / -mno-outline-atomics",
-    )
-    changed |= did
-
-    text, did = _patch(
-        text,
-        "ThreadPoolExecutor(max_workers=max(4, os.cpu_count() or 4))",
-        [(
-            "with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:\n",
-            "with concurrent.futures.ThreadPoolExecutor(max_workers=max(4, os.cpu_count() or 4)) as executor:\n",
-        )],
-        "corecrypto: dynamic ThreadPoolExecutor workers",
-    )
-    changed |= did
-
-    old_archive = (
-        "for result in results:\n"
-        "    check_object((object_dir / result['object']).read_bytes(), result['object'])\n"
-        "archive = OUT / f'libcorecrypto_kernel_noasm{variant}.a'\n"
-        "archive.unlink(missing_ok=True)\n"
-        "subprocess.run(['xcrun', 'ar', 'rcs', archive, *[object_dir / result['object'] for result in results]], check=True)\n"
-    )
-    new_archive = (
-        "archive = OUT / f'libcorecrypto_kernel_noasm{variant}.a'\n"
-        "archive.unlink(missing_ok=True)\n"
-        "if thin_lto:\n"
-        "    collapsed = object_dir / 'corecrypto_thinlto.o'\n"
-        "    collapsed.unlink(missing_ok=True)\n"
-        "    subprocess.run(['xcrun', 'ld', '-r', '-arch', ARCH, '-platform_version', 'ios', IOS_VERSION, IOS_VERSION,\n"
-        "                    '-o', collapsed, *[object_dir / result['object'] for result in results]], check=True)\n"
-        "    check_object(collapsed.read_bytes(), collapsed.name)\n"
-        "    subprocess.run(['xcrun', 'ar', 'rcs', archive, collapsed], check=True)\n"
-        "else:\n"
-        "    for result in results:\n"
-        "        check_object((object_dir / result['object']).read_bytes(), result['object'])\n"
-        "    subprocess.run(['xcrun', 'ar', 'rcs', archive, *[object_dir / result['object'] for result in results]], check=True)\n"
-    )
-    text, did = _patch(
-        text,
-        "corecrypto_thinlto.o",
-        [(old_archive, new_archive)],
-        "corecrypto: ld -r ThinLTO collapse",
-    )
-    changed |= did
-
-    return text, changed
-
-
-# ---------------------------------------------------------------------------
-# XNU build script
-# ---------------------------------------------------------------------------
-
-HOT_VM_OBJECTS = (
-    "vm_fault.o vm_map.o vm_object.o vm_pageout.o vm_compressor.o vm_resident.o"
-)
-HOT_OBJECTS = (
-    "pmap.o sched_prim.o ipc_kmsg.o vfs_subr.o vfs_cache.o vfs_vnops.o "
-    "ipc_mqueue.o ipc_right.o locks_arm.o sleh.o thread_act.o turnstile.o "
-    "mach_msg.o ipc_port.o syscall_subr.o"
-)
-COLD_OBJECTS = (
-    "kdp.o kdp_machdep.o kdp_udp.o kdp_core.o dtrace.o debug.o kern_debug.o"
-)
-
-
-def patch_xnu(text: str, order_expr: str) -> tuple[str, bool]:
-    changed = False
-
-    # Stage-1 compatible hot object promotions (no-op if prepare.py already ran).
-    text, did = _patch(
-        text,
-        "ubc_subr.o_CFLAGS_ADD=-DXNU_NATIVE_CS_HASH_CACHE=$CS_HASH_CACHE_MODE -O2",
-        [(
-            'EXTRA_MAKE_ARGS+=("ubc_subr.o_CFLAGS_ADD=-DXNU_NATIVE_CS_HASH_CACHE=$CS_HASH_CACHE_MODE")\n',
-            'EXTRA_MAKE_ARGS+=("ubc_subr.o_CFLAGS_ADD=-DXNU_NATIVE_CS_HASH_CACHE=$CS_HASH_CACHE_MODE -O2")\n',
-        )],
-        "xnu: ubc_subr.o -O2",
-    )
-    changed |= did
-
-    text, did = _patch(
-        text,
-        "zalloc.o_CFLAGS_ADD=-DXNU_ZONE_PGZ_ALIGNMENT_PROBE=$ZONE_PGZ_PROBE -O2",
-        [(
-            'EXTRA_MAKE_ARGS+=("zalloc.o_CFLAGS_ADD=-DXNU_ZONE_PGZ_ALIGNMENT_PROBE=$ZONE_PGZ_PROBE")\n',
-            'EXTRA_MAKE_ARGS+=("zalloc.o_CFLAGS_ADD=-DXNU_ZONE_PGZ_ALIGNMENT_PROBE=$ZONE_PGZ_PROBE -O2")\n',
-        )],
-        "xnu: zalloc.o -O2",
-    )
-    changed |= did
-
-    text, did = _patch(
-        text,
-        "copyio.o_CFLAGS_ADD=-march=armv8.1-a -O2",
-        [(
-            '  EXTRA_MAKE_ARGS+=("copyio.o_CFLAGS_ADD=-march=armv8.1-a")\n',
-            '  EXTRA_MAKE_ARGS+=("copyio.o_CFLAGS_ADD=-march=armv8.1-a -O2")\n',
-        )],
-        "xnu: copyio.o -O2",
-    )
-    changed |= did
-
-    # pcb.o already carries -march=armv8.1-a: preserve it and merge -O2.
-    old_pcb = '  EXTRA_MAKE_ARGS+=("pcb.o_CFLAGS_ADD=-march=armv8.1-a")\n'
-    new_pcb = (
-        '  if [ "${SHENG_XNU_HOT_O2:-1}" = "1" ]; then\n'
-        '    EXTRA_MAKE_ARGS+=("pcb.o_CFLAGS_ADD=-march=armv8.1-a -O2")\n'
-        "  else\n"
-        '    EXTRA_MAKE_ARGS+=("pcb.o_CFLAGS_ADD=-march=armv8.1-a")\n'
-        "  fi\n"
-    )
-    text, did = _patch(
-        text,
-        "pcb.o_CFLAGS_ADD=-march=armv8.1-a -O2",
-        [(old_pcb, new_pcb)],
-        "xnu: pcb.o merged -O2",
-    )
-    changed |= did
-
-    hot_cold_block = (
-        "# Stage-2: hot VM objects -> preserve XNU's -DVM_UNSAFE_TYPES + -O2\n"
-        'if [ "${SHENG_XNU_HOT_O2:-1}" = "1" ]; then\n'
-        "  for _hot_vm_obj in "
-        + HOT_VM_OBJECTS.replace(" vm_compressor", " \\\n      vm_compressor")
-        + "; do\n"
-        '    EXTRA_MAKE_ARGS+=("${_hot_vm_obj}_CFLAGS_ADD=-DVM_UNSAFE_TYPES -O2")\n'
-        "  done\n"
-        "# Stage-2: other collision-free hot XNU objects -> -O2\n"
-        "  for _hot_obj in "
-        + HOT_OBJECTS.replace(" ipc_right", " \\\n      ipc_right").replace(
-            " turnstile", " \\\n      turnstile"
-        )
-        + "; do\n"
-        '    EXTRA_MAKE_ARGS+=("${_hot_obj}_CFLAGS_ADD=-O2")\n'
-        "  done\n"
-        "fi\n"
-        "# Stage-2: cold diagnostic/KDP/panic/dtrace objects -> -Oz -moutline (reclaim __TEXT_EXEC)\n"
-        'if [ "${SHENG_COLD_OZ_MOUTLINE:-1}" = "1" ]; then\n'
-        "  for _cold_obj in " + COLD_OBJECTS + "; do\n"
-        '    EXTRA_MAKE_ARGS+=("${_cold_obj}_CFLAGS_ADD=-Oz -moutline")\n'
-        "  done\n"
-        "fi\n"
-    )
-    old_stage1_loop = (
-        "for _hot_obj in vm_fault.o pmap.o sched_prim.o ipc_kmsg.o; do\n"
-        '  EXTRA_MAKE_ARGS+=("${_hot_obj}_CFLAGS_ADD=-O2")\n'
-        "done\n"
-    )
-    boot_line = 'EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_BOOT_PROGRESS=$BOOT_PROGRESS"\n'
-    text, did = _patch(
-        text,
-        "_hot_vm_obj",
-        [
-            (old_stage1_loop, hot_cold_block),
-            (boot_line, boot_line + hot_cold_block),
-        ],
-        "xnu: expanded hot -O2 + cold -Oz -moutline",
-    )
-    changed |= did
-
-    if "SHENG_ENABLE_ORDER_FILE" not in text:
-        old_linker = '  DEPLOYMENT_LINKER_FLAGS="-Wl,-ios_version_min,$IOS_VERSION" \\\n'
-        new_linker = (
-            '  DEPLOYMENT_LINKER_FLAGS="-Wl,-ios_version_min,$IOS_VERSION'
-            '${SHENG_ORDER_FLAGS:+ $SHENG_ORDER_FLAGS}" \\\n'
-        )
-        order_block = (
-            'if [ "${SHENG_ENABLE_ORDER_FILE:-1}" = "1" ] && [ -f "' + order_expr + '" ]; then\n'
-            '  SHENG_ORDER_FLAGS="-Wl,-order_file,' + order_expr + '"\n'
-            "else\n"
-            '  SHENG_ORDER_FLAGS=""\n'
-            "fi\n"
-        )
-        text = _replace_exact(text, boot_line, boot_line + order_block, "xnu: order_file shell gate")
-        text = _replace_exact(text, old_linker, new_linker, "xnu: order_file linker flag")
-        changed = True
-
-    return text, changed
-
-
-# ---------------------------------------------------------------------------
-# libpthread / source-storage / adreno740: -mno-outline-atomics
-# ---------------------------------------------------------------------------
-
-def patch_libpthread(text: str) -> tuple[str, bool]:
-    old = "                   '-Wno-deprecated-declarations', '-c', str(source), '-o', str(destination)]\n"
-    new = (
-        "                   '-Wno-deprecated-declarations',\n"
-        "                   *(['-mno-outline-atomics'] if os.environ.get('SHENG_MNO_OUTLINE_ATOMICS', '1') != '0' else []),\n"
-        "                   '-c', str(source), '-o', str(destination)]\n"
-    )
-    return _patch(text, "SHENG_MNO_OUTLINE_ATOMICS", [(old, new)], "libpthread-kernel: -mno-outline-atomics")
+def _call_sibling(label: str, func, *args):
+    try:
+        return func(*args)
+    except (RuntimeError, SyntaxError) as exc:
+        raise PatchError(f"{label}: {exc}") from exc
 
 
 def patch_source_storage(text: str) -> tuple[str, bool]:
-    if "SHENG_VROOT_SHRINK_OZ" in text:
+    """Stage-3 fixed global flags + per-source -Oz/-O3 split for storage."""
+    if "SHENG_COLD_STORAGE_OZ" in text:
         return text, False
-    raw_flags = (
-        "    flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',\n"
-        "             '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1']\n"
-    )
-    staged_flags = (
-        "    flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',\n"
-        "             '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1',\n"
-        "             '-O3', '-fno-vectorize', '-fno-slp-vectorize']\n"
-    )
-    new_flags = (
-        "    flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',\n"
-        "             '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1',\n"
-        "             '-fno-vectorize', '-fno-slp-vectorize']\n"
-        "    if os.environ.get('SHENG_MNO_OUTLINE_ATOMICS', '1') != '0':\n"
-        "        flags.append('-mno-outline-atomics')\n"
-    )
-    old_loop = (
-        "    for source in sources:\n"
-        "        record = (bsd if source.name in bsd_sources else c) if source.suffix == '.c' else cpp\n"
-        "        output = out / (source.stem + '.o')\n"
-        "        command = build.compile_command(record, source, output, includes, flags)\n"
-    )
-    new_loop = (
-        "    for source in sources:\n"
-        "        record = (bsd if source.name in bsd_sources else c) if source.suffix == '.c' else cpp\n"
-        "        output = out / (source.stem + '.o')\n"
-        "        if os.environ.get('SHENG_VROOT_SHRINK_OZ', '1') != '0' and 'VerifiedRoot' in str(source):\n"
-        "            source_opt = ['-Oz', '-moutline']\n"
-        "        else:\n"
-        "            source_opt = ['-O3']\n"
-        "        command = build.compile_command(record, source, output, includes, [*flags, *source_opt])\n"
-    )
-
-    replaced_flags = False
-    for old in (staged_flags, raw_flags):
-        count = text.count(old)
-        if count > 1:
-            raise PatchError(f"sheng-source-storage flags: anchor occurred {count} times")
-        if count == 1:
-            text = text.replace(old, new_flags, 1)
-            replaced_flags = True
-            break
-    if not replaced_flags:
-        raise PatchError("sheng-source-storage flags: no unique raw/Stage-1 anchor found")
-    if text.count(old_loop) != 1:
-        raise PatchError(
-            f"sheng-source-storage compile loop: expected 1 anchor, found {text.count(old_loop)}"
-        )
-    text = text.replace(old_loop, new_loop, 1)
-    return text, True
-
-
-def patch_adreno(text: str) -> tuple[str, bool]:
-    old = "        '-I', str(ROOT / '.cache/xnu-work/osfmk')]\n"
-    new = old + (
-        "if os.environ.get('SHENG_MNO_OUTLINE_ATOMICS', '1') != '0':\n"
-        "    cmd.append('-mno-outline-atomics')\n"
-    )
-    return _patch(text, "SHENG_MNO_OUTLINE_ATOMICS", [(old, new)], "adreno740-accelerator: -mno-outline-atomics")
-
-
-# ---------------------------------------------------------------------------
-# Ath12k Wi-Fi build script
-# ---------------------------------------------------------------------------
-
-def patch_ath12k(text: str) -> tuple[str, bool]:
     changed = False
 
-    text, did = _patch(
-        text,
-        "import hashlib, json, os, shlex",
-        [(
-            "import hashlib, json, shlex, shutil, subprocess, sys\n",
-            "import hashlib, json, os, shlex, shutil, subprocess, sys\n",
-        )],
-        "ath12k: import os",
-    )
-    changed |= did
+    for old_flags in (_SOURCE_STORAGE_FLAGS_RAW, _SOURCE_STORAGE_FLAGS_STAGE1):
+        count = text.count(old_flags)
+        if count > 1:
+            raise PatchError(
+                f"source-storage: global flags anchor occurred {count} times"
+            )
+        if count == 1:
+            text = text.replace(old_flags, _SOURCE_STORAGE_FLAGS_NEW, 1)
+            changed = True
+            break
+    else:
+        raise PatchError("source-storage: no unique global flags block anchor found")
 
-    old_debug = "         '-DCONFIG_ATH12K_DEBUG', '-DCONFIG_CFG80211=1', '-DCONFIG_MAC80211=1',\n"
-    new_debug = (
-        "         # Default 0: upstream debug.h maps __ath12k_dbg to static inline without\n"
-        "         # CONFIG_ATH12K_DEBUG, conflicting with src/nw_debug.c external definitions.\n"
-        "         *(['-DCONFIG_ATH12K_DEBUG'] if os.environ.get('SHENG_ATH12K_STRIP_DEBUG', '0') != '1' else []),\n"
-        "         '-DCONFIG_CFG80211=1', '-DCONFIG_MAC80211=1',\n"
-    )
-    text, did = _patch(
+    text = _replace_exact(
         text,
-        "SHENG_ATH12K_STRIP_DEBUG",
-        [(old_debug, new_debug)],
-        "ath12k: CONFIG_ATH12K_DEBUG gate",
+        _SOURCE_STORAGE_LOOP_OLD,
+        _SOURCE_STORAGE_LOOP_NEW,
+        "source-storage: per-source optimization loop",
     )
-    changed |= did
-
-    old_flags = "flags += ['-I', str(module / 'out')]\n"
-    new_flags = (
-        old_flags
-        + "flags += ['-mno-outline-atomics'] if os.environ.get('SHENG_MNO_OUTLINE_ATOMICS', '1') != '0' else []\n"
-        "if os.environ.get('SHENG_MTUNE_FLAG'):\n"
-        "    flags.append(os.environ['SHENG_MTUNE_FLAG'])\n"
-    )
-    text, did = _patch(
-        text,
-        "SHENG_MNO_OUTLINE_ATOMICS",
-        [(old_flags, new_flags)],
-        "ath12k: -mno-outline-atomics + SHENG_MTUNE_FLAG",
-    )
-    changed |= did
-
     return text, changed
 
 
-# ---------------------------------------------------------------------------
-# Validation and Stage-1 compatibility simulation
-# ---------------------------------------------------------------------------
+def patch_xnu(text: str, order_expr: str) -> tuple[str, bool]:
+    updated, c1 = _call_sibling(
+        "xnu Stage-3", stage3_xnu_lists.patch_xnu_stage3, text, order_expr
+    )
+    updated, c2 = _call_sibling(
+        "xnu PGO hooks", pgo_hooks.patch_xnu_pgo_hooks, updated
+    )
+    return updated, (c1 or c2)
 
-EXPECTED_MARKERS = {
-    "scripts/build-corecrypto-14.py": [
-        "SHENG_CORECRYPTO_THINLTO",
-        "SHENG_MNO_OUTLINE_ATOMICS",
-        "ARCH, IOS_VERSION, TRIPLE, check_object",
-        "max(4, os.cpu_count() or 4)",
-        "'-flto=thin'",
-        "'ld', '-r'",
-        "corecrypto_thinlto.o",
-    ],
-    "scripts/build-xnu-4k-baseline.sh": [
-        "SHENG_XNU_HOT_O2",
-        "SHENG_COLD_OZ_MOUTLINE",
-        "SHENG_ENABLE_ORDER_FILE",
-        "SHENG_ORDER_FLAGS",
-        "-Wl,-order_file,",
-        "pcb.o_CFLAGS_ADD=-march=armv8.1-a -O2",
-        "_hot_vm_obj",
-        "_hot_obj",
-        "_cold_obj",
-        "-DVM_UNSAFE_TYPES -O2",
-        "vm_resident.o",
-        "mach_msg.o",
-        "ipc_port.o",
-        "syscall_subr.o",
-        "kdp.o",
-    ],
-    "scripts/build-libpthread-kernel.py": ["SHENG_MNO_OUTLINE_ATOMICS", "-mno-outline-atomics"],
-    "scripts/build-sheng-source-storage.py": [
-        "SHENG_MNO_OUTLINE_ATOMICS",
-        "-mno-outline-atomics",
-        "SHENG_VROOT_SHRINK_OZ",
-        "source_opt = ['-Oz', '-moutline']",
-        "source_opt = ['-O3']",
-        "'VerifiedRoot' in str(source)",
-        "[*flags, *source_opt]",
-    ],
-    "scripts/build-adreno740-accelerator.py": ["SHENG_MNO_OUTLINE_ATOMICS", "-mno-outline-atomics"],
-    "scripts/build-ath12k-wifi.py": [
-        "SHENG_ATH12K_STRIP_DEBUG",
-        "SHENG_MNO_OUTLINE_ATOMICS",
-        "SHENG_MTUNE_FLAG",
-        "-mno-outline-atomics",
-        "-DCONFIG_ATH12K_DEBUG",
-    ],
-}
+
+def patch_corecrypto(text: str) -> tuple[str, bool]:
+    return _call_sibling(
+        "corecrypto ThinLTO", stage3_thinlto.patch_corecrypto, text
+    )
+
+
+def patch_libpthread(text: str) -> tuple[str, bool]:
+    return _call_sibling(
+        "libpthread ThinLTO",
+        stage3_thinlto.patch_libpthread_thinlto,
+        text,
+    )
+
+
+def patch_adreno(text: str) -> tuple[str, bool]:
+    return _call_sibling(
+        "adreno740-accelerator",
+        stage3_drivers_o3.patch_adreno_accel,
+        text,
+    )
+
+
+def patch_ath12k(text: str) -> tuple[str, bool]:
+    return _call_sibling(
+        "ath12k-wifi", stage3_drivers_o3.patch_ath12k_stage3, text
+    )
+
+
+def _transform(name: str, text: str, order_expr: str) -> tuple[str, bool]:
+    if name == XNU_SCRIPT:
+        return patch_xnu(text, order_expr)
+    if name == CORECRYPTO_SCRIPT:
+        return patch_corecrypto(text)
+    if name == LIBPTHREAD_SCRIPT:
+        return patch_libpthread(text)
+    if name == SOURCE_STORAGE_SCRIPT:
+        return patch_source_storage(text)
+    if name == ADRENO_ACCEL_SCRIPT:
+        return patch_adreno(text)
+    if name == ARM_DRIVER_SCRIPT:
+        return _call_sibling(
+            "arm-driver", stage3_drivers_o3.patch_arm_driver, text
+        )
+    if name == ADRENO_KITS_SCRIPT:
+        return _call_sibling(
+            "adreno740-kits", stage3_drivers_o3.patch_adreno_kits, text
+        )
+    if name == GOP_DRIVER_SCRIPT:
+        return _call_sibling(
+            "gop-legacy-display-27",
+            stage3_drivers_o3.patch_gop_driver_o3,
+            text,
+        )
+    if name == ATH12K_SCRIPT:
+        return patch_ath12k(text)
+    raise PatchError(f"unknown Stage-3 target: {name}")
+
+
+def _order_expr(core: Path, ci_root: Path) -> str:
+    del core
+    return (ci_root / "compiler-opt" / "kernel.order").resolve().as_posix()
 
 
 def _validate_syntax(name: str, text: str) -> None:
+    if "\r" in text:
+        raise PatchError(f"{name}: CR character present (expected LF only)")
     if name.endswith(".py"):
-        compile(text, name, "exec")
+        try:
+            compile(text, name, "exec")
+        except SyntaxError as exc:
+            raise PatchError(f"{name}: syntax error: {exc}") from exc
     elif name.endswith(".sh"):
         bash = shutil.which("bash")
-        if bash:
-            result = subprocess.run(
-                [bash, "-n"], input=text, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        if bash is None:
+            raise PatchError(f"{name}: unable to locate bash for bash -n")
+        try:
+            proc = subprocess.run(
+                [bash, "-n"],
+                input=text.encode("utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
             )
-            if result.returncode != 0:
-                raise PatchError(f"{name}: bash -n failed:\n{result.stdout}")
+        except OSError as exc:
+            raise PatchError(f"{name}: unable to run bash -n: {exc}") from exc
+        if proc.returncode != 0:
+            out = proc.stdout.decode("utf-8", errors="replace").strip()
+            raise PatchError(f"{name}: bash -n failed: {out}")
+
+
+def _verify_source_storage(text: str) -> None:
+    _validate_syntax(SOURCE_STORAGE_SCRIPT, text)
+
+    flags_start = text.find("    flags = [")
+    if flags_start < 0:
+        raise PatchError("source-storage: global flags block missing")
+    flags_end = text.find("]", flags_start)
+    if flags_end < 0:
+        raise PatchError("source-storage: global flags block unterminated")
+    flags_block = text[flags_start:flags_end + 1]
+    if "-O3" in flags_block:
+        raise PatchError("source-storage: global flags must not contain -O3")
+    if "'-fno-vectorize'" not in flags_block:
+        raise PatchError("source-storage: global flags missing -fno-vectorize")
+    if "'-fno-slp-vectorize'" not in flags_block:
+        raise PatchError("source-storage: global flags missing -fno-slp-vectorize")
+    if "flags.append('-mno-outline-atomics')" not in text:
+        raise PatchError("source-storage: missing conditional -mno-outline-atomics")
+
+    required_markers = (
+        "SHENG_MNO_OUTLINE_ATOMICS",
+        "SHENG_VROOT_SHRINK_OZ",
+        "SHENG_COLD_STORAGE_OZ",
+        "cold_storage_sources = {",
+        "source_opt = ['-Oz', '-moutline']",
+        "source_opt = ['-O3']",
+        "command = build.compile_command(record, source, output, includes, [*flags, *source_opt])",
+    )
+    for marker in required_markers:
+        if marker not in text:
+            raise PatchError(f"source-storage: missing expected marker {marker!r}")
+
+    cold_start = text.find("cold_storage_sources = {")
+    cold_end = text.find("}", cold_start)
+    if cold_start < 0 or cold_end < 0:
+        raise PatchError("source-storage: cold_storage_sources literal malformed")
+    cold_block = text[cold_start:cold_end + 1]
+    for filename in COLD_STORAGE_SOURCES:
+        if repr(filename) not in cold_block:
+            raise PatchError(
+                f"source-storage: cold_storage_sources missing {filename}"
+            )
+    for filename in ("NativeUfs.cpp", "NativeRamBlock.cpp"):
+        if filename in cold_block:
+            raise PatchError(
+                f"source-storage: {filename} must not be in cold_storage_sources"
+            )
+    if "'VerifiedRoot' in str(source)" not in text:
+        raise PatchError("source-storage: missing VerifiedRoot shrink condition")
 
 
 def _verify_output(name: str, text: str) -> None:
-    for marker in EXPECTED_MARKERS.get(name, []):
-        if marker not in text:
-            raise PatchError(f"{name}: missing expected marker {marker!r}")
-    if name == "scripts/build-corecrypto-14.py":
-        ld_lines = [line for line in text.splitlines() if "'xcrun', 'ld'" in line]
-        if len(ld_lines) != 1:
-            raise PatchError("corecrypto: expected exactly one xcrun ld collapse line")
-        if "-flto=thin" in ld_lines[0]:
-            raise PatchError("corecrypto: -flto=thin must not be passed to xcrun ld")
-        if "'-platform_version', 'ios', IOS_VERSION, IOS_VERSION" not in ld_lines[0]:
-            raise PatchError("corecrypto: ld -r platform_version tuple missing")
-    if name == "scripts/build-xnu-4k-baseline.sh":
-        if "for _hot_obj in vm_fault.o pmap.o sched_prim.o ipc_kmsg.o; do" in text:
-            raise PatchError("xnu: old 4-object Stage-1 loop still present")
-        if "panic_dialog.o" in text:
-            raise PatchError("xnu: nonexistent panic_dialog.o must not be referenced")
-        if text.count("for _hot_vm_obj in ") != 1 or text.count("for _hot_obj in ") != 1:
-            raise PatchError("xnu: expected exactly one VM hot loop and one non-VM hot loop")
-    if name == "scripts/build-sheng-source-storage.py":
-        flags_start = text.find("    flags = [")
-        flags_end = text.find("]", flags_start)
-        if flags_start < 0 or flags_end < 0:
-            raise PatchError("sheng-source-storage: flags declaration not found")
-        flags_block = text[flags_start:flags_end]
-        if "-O3" in flags_block:
-            raise PatchError("sheng-source-storage: global flags must not contain -O3")
-        for required in ("-fno-vectorize", "-fno-slp-vectorize"):
-            if required not in flags_block:
-                raise PatchError(f"sheng-source-storage: global flags missing {required}")
-    if name == "scripts/build-ath12k-wifi.py":
-        if "SHENG_ATH12K_STRIP_DEBUG', '0'" not in text:
-            raise PatchError("ath12k: strip-debug gate must default to 0")
+    if name == XNU_SCRIPT:
+        _validate_syntax(name, text)
+        _call_sibling(
+            "verify xnu Stage-3",
+            stage3_xnu_lists.verify_xnu_stage3,
+            text,
+        )
+        _call_sibling(
+            "verify xnu PGO hooks", pgo_hooks.verify_pgo_hooks, text
+        )
+    elif name == CORECRYPTO_SCRIPT:
+        _validate_syntax(name, text)
+        _call_sibling(
+            "verify corecrypto ThinLTO",
+            stage3_thinlto.verify_thinlto,
+            name,
+            text,
+        )
+    elif name == LIBPTHREAD_SCRIPT:
+        _validate_syntax(name, text)
+        _call_sibling(
+            "verify libpthread ThinLTO",
+            stage3_thinlto.verify_thinlto,
+            name,
+            text,
+        )
+    elif name == SOURCE_STORAGE_SCRIPT:
+        _verify_source_storage(text)
+    elif name in DRIVER_SCRIPTS:
+        _call_sibling(
+            f"verify {name}",
+            stage3_drivers_o3.verify_driver_o3,
+            name,
+            text,
+        )
+    else:
+        raise PatchError(f"unknown Stage-3 target: {name}")
 
 
 def _simulate_prepare_stage1(texts: dict[str, str]) -> dict[str, str]:
-    """Apply the Stage-1 prepare.py replacements in memory (for compatibility checks)."""
+    """Apply the Stage-1 prepare.py replacements in memory (compat check)."""
     out = dict(texts)
 
-    t = out["scripts/build-xnu-4k-baseline.sh"]
+    t = out[XNU_SCRIPT]
     t = _replace_exact(
         t,
         '  BUILD_LTO=0 BOUND_CHECKS=0 BUILD_WERROR="${XNU_BUILD_WERROR:-0}" MAKEJOBS=-j"${JOBS:-4}" \\\n',
@@ -560,9 +430,9 @@ def _simulate_prepare_stage1(texts: dict[str, str]) -> dict[str, str]:
         "done",
         "stage1 xnu hot loop",
     )
-    out["scripts/build-xnu-4k-baseline.sh"] = t
+    out[XNU_SCRIPT] = t
 
-    t = out["scripts/build-corecrypto-14.py"]
+    t = out[CORECRYPTO_SCRIPT]
     t = _replace_exact(
         t,
         "           '-mkernel', '-ffreestanding', '-fno-builtin', '-fno-stack-check', '-std=gnu99', '-fblocks', '-O2',\n"
@@ -572,9 +442,9 @@ def _simulate_prepare_stage1(texts: dict[str, str]) -> dict[str, str]:
         "           *([__import__('os').environ['SHENG_MTUNE_FLAG']] if __import__('os').environ.get('SHENG_MTUNE_FLAG') else []),",
         "stage1 corecrypto -O3 + mtune",
     )
-    out["scripts/build-corecrypto-14.py"] = t
+    out[CORECRYPTO_SCRIPT] = t
 
-    t = out["scripts/build-libpthread-kernel.py"]
+    t = out[LIBPTHREAD_SCRIPT]
     t = _replace_exact(
         t,
         "                   '-std=gnu11', '-fblocks', '-O2', '-mno-implicit-float',",
@@ -582,21 +452,18 @@ def _simulate_prepare_stage1(texts: dict[str, str]) -> dict[str, str]:
         "                   *([os.environ['SHENG_MTUNE_FLAG']] if os.environ.get('SHENG_MTUNE_FLAG') else []),",
         "stage1 libpthread -O3 + mtune",
     )
-    out["scripts/build-libpthread-kernel.py"] = t
+    out[LIBPTHREAD_SCRIPT] = t
 
-    t = out["scripts/build-sheng-source-storage.py"]
+    t = out[SOURCE_STORAGE_SCRIPT]
     t = _replace_exact(
         t,
-        "    flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',\n"
-        "             '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1']",
-        "    flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',\n"
-        "             '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1',\n"
-        "             '-O3', '-fno-vectorize', '-fno-slp-vectorize']",
+        _SOURCE_STORAGE_FLAGS_RAW,
+        _SOURCE_STORAGE_FLAGS_STAGE1,
         "stage1 source-storage -O3",
     )
-    out["scripts/build-sheng-source-storage.py"] = t
+    out[SOURCE_STORAGE_SCRIPT] = t
 
-    t = out["scripts/build-adreno740-accelerator.py"]
+    t = out[ADRENO_ACCEL_SCRIPT]
     t = _replace_exact(
         t,
         "        '-I', str(ROOT / '.cache/xnu-work/osfmk')]",
@@ -604,64 +471,23 @@ def _simulate_prepare_stage1(texts: dict[str, str]) -> dict[str, str]:
         "        '-I', str(ROOT / '.cache/xnu-work/osfmk')]",
         "stage1 adreno740 -O3",
     )
-    out["scripts/build-adreno740-accelerator.py"] = t
+    out[ADRENO_ACCEL_SCRIPT] = t
 
     return out
 
 
-def _patch_files(core: Path, device: Path, order_expr: str) -> list[tuple[str, Path, object]]:
-    return [
-        ("scripts/build-corecrypto-14.py", core / "scripts/build-corecrypto-14.py", patch_corecrypto),
-        (
-            "scripts/build-xnu-4k-baseline.sh",
-            core / "scripts/build-xnu-4k-baseline.sh",
-            lambda text: patch_xnu(text, order_expr),
-        ),
-        (
-            "scripts/build-libpthread-kernel.py",
-            core / "scripts/build-libpthread-kernel.py",
-            patch_libpthread,
-        ),
-        (
-            "scripts/build-sheng-source-storage.py",
-            core / "scripts/build-sheng-source-storage.py",
-            patch_source_storage,
-        ),
-        (
-            "scripts/build-adreno740-accelerator.py",
-            core / "scripts/build-adreno740-accelerator.py",
-            patch_adreno,
-        ),
-        ("scripts/build-ath12k-wifi.py", device / "scripts/build-ath12k-wifi.py", patch_ath12k),
-    ]
-
-
-def apply(core: Path, device: Path, ci_root: Path) -> None:
-    core, device, ci_root = Path(core), Path(device), Path(ci_root)
-    order_path = (ci_root / "compiler-opt" / "kernel.order").resolve()
-    if not order_path.is_file():
-        raise PatchError(f"missing order file: {order_path}")
-    order_expr = _order_expr(core, ci_root)
-
-    for name, path, transform in _patch_files(core, device, order_expr):
-        if not path.is_file():
-            raise PatchError(f"missing target file: {path}")
-        original = path.read_bytes().decode("utf-8")
-        updated, changed = transform(original)
-        _validate_syntax(name, updated)
-        _verify_output(name, updated)
-        if not changed or updated == original:
-            print(f"unchanged: {path}")
-            continue
-        path.write_bytes(updated.encode("utf-8"))
-        print(f"patched: {path}")
+def _target_path(name: str, repo_key: str, core: Path, device: Path) -> Path:
+    return (core if repo_key == "core" else device) / name
 
 
 def _validate_order_file(ci_root: Path) -> int:
     order_path = (ci_root / "compiler-opt" / "kernel.order").resolve()
     if not order_path.is_file():
         raise PatchError(f"missing order file: {order_path}")
-    lines = order_path.read_text(encoding="utf-8").splitlines()
+    raw = order_path.read_bytes().decode("utf-8")
+    if "\r" in raw:
+        raise PatchError("kernel.order: CR character present (expected LF only)")
+    lines = raw.splitlines()
     if not lines:
         raise PatchError("kernel.order is empty")
     seen = set()
@@ -674,23 +500,54 @@ def _validate_order_file(ci_root: Path) -> int:
     return len(lines)
 
 
+def apply(core: Path, device: Path, ci_root: Path) -> None:
+    core, device, ci_root = Path(core), Path(device), Path(ci_root)
+    _validate_order_file(ci_root)
+    order_expr = _order_expr(core, ci_root)
+
+    for name, repo_key in TARGETS:
+        path = _target_path(name, repo_key, core, device)
+        if not path.is_file():
+            raise PatchError(f"missing target file: {path}")
+        original = path.read_bytes().decode("utf-8")
+        updated, changed = _transform(name, original, order_expr)
+        _validate_syntax(name, updated)
+        _verify_output(name, updated)
+        if not changed or updated == original:
+            print(f"unchanged: {path}")
+            continue
+        path.write_bytes(updated.encode("utf-8"))
+        print(f"patched: {path}")
+
+
+def _check_transform(name: str, text: str, order_expr: str, label: str) -> None:
+    updated, _ = _transform(name, text, order_expr)
+    _validate_syntax(name, updated)
+    _verify_output(name, updated)
+
+    again, changed2 = _transform(name, updated, order_expr)
+    if changed2 or again != updated:
+        raise PatchError(
+            f"{name}: {label} transform is not idempotent (second run changed={changed2})"
+        )
+    _validate_syntax(name, again)
+    _verify_output(name, again)
+
+
 def check_only(core: Path, device: Path, ci_root: Path) -> None:
     core, device, ci_root = Path(core), Path(device), Path(ci_root)
     order_lines = _validate_order_file(ci_root)
     order_expr = _order_expr(core, ci_root)
     texts: dict[str, str] = {}
-    paths: dict[str, Path] = {}
-    for name, path, _ in _patch_files(core, device, order_expr):
+    for name, repo_key in TARGETS:
+        path = _target_path(name, repo_key, core, device)
         if not path.is_file():
             raise PatchError(f"missing target file: {path}")
         texts[name] = path.read_bytes().decode("utf-8")
-        paths[name] = path
 
-    # 1) Transform raw pinned inputs in memory.
-    for name, _, transform in _patch_files(core, device, order_expr):
-        updated, _ = transform(texts[name])
-        _validate_syntax(name, updated)
-        _verify_output(name, updated)
+    # 1) Raw pinned inputs in memory.
+    for name, _ in TARGETS:
+        _check_transform(name, texts[name], order_expr, "raw")
         print(f"check-only raw ok: {name}")
 
     # 2) Simulate prepare.py Stage-1 edits in memory, then transform again.
@@ -699,41 +556,38 @@ def check_only(core: Path, device: Path, ci_root: Path) -> None:
     except PatchError as exc:
         print(f"check-only stage1 simulation skipped (not raw pinned files?): {exc}")
     else:
-        for name, _, transform in _patch_files(core, device, order_expr):
-            updated, _ = transform(staged[name])
-            _validate_syntax(name, updated)
-            _verify_output(name, updated)
-            if name == "scripts/build-xnu-4k-baseline.sh":
-                if updated.count("for _hot_vm_obj in ") != 1:
-                    raise PatchError("xnu: VM hot loop duplicated on Stage-1 prepared tree")
-                if updated.count("for _hot_obj in ") != 1:
-                    raise PatchError("xnu: hot loop duplicated on Stage-1 prepared tree")
-                if updated.count("for _cold_obj in ") != 1:
-                    raise PatchError("xnu: cold loop duplicated on Stage-1 prepared tree")
-                if updated.count("if [ \"${SHENG_ENABLE_ORDER_FILE:-1}\"") != 1:
-                    raise PatchError("xnu: order gate duplicated on Stage-1 prepared tree")
-            if name == "scripts/build-sheng-source-storage.py":
-                if "SHENG_VROOT_SHRINK_OZ" not in updated:
-                    raise PatchError("sheng-source-storage: Stage-1 compatible output missing shrink gate")
-            if name == "scripts/build-corecrypto-14.py":
-                for required in ("-O3", "-flto=thin", "-mno-outline-atomics"):
-                    if required not in updated:
-                        raise PatchError(f"corecrypto: Stage-1 compatible output missing {required}")
+        for name, _ in TARGETS:
+            _check_transform(name, staged[name], order_expr, "stage1-compat")
             print(f"check-only stage1-compat ok: {name}")
 
-    print(f"check-only OK: kernel.order={order_lines} symbols, order={order_expr}, files={len(texts)}")
+    print(
+        f"check-only OK: kernel.order={order_lines} symbols, "
+        f"order={order_expr}, files={len(texts)}"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core", required=True, help="path to UniXNU core repo (13774047 or prepared copy)")
-    parser.add_argument("--device", required=True, help="path to UniXNU-sheng device repo (4727ca48 or prepared copy)")
+    parser.add_argument(
+        "--core",
+        required=True,
+        help="path to UniXNU core repo (13774047 or prepared copy)",
+    )
+    parser.add_argument(
+        "--device",
+        required=True,
+        help="path to UniXNU-sheng device repo (4727ca48 or prepared copy)",
+    )
     parser.add_argument(
         "--ci-root",
         default=str(Path(__file__).resolve().parents[1]),
         help="CI repo root containing compiler-opt/kernel.order (default: parent of compiler-opt)",
     )
-    parser.add_argument("--check-only", action="store_true", help="verify anchors and syntax without writing")
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help="verify anchors and syntax without writing",
+    )
     args = parser.parse_args(argv)
 
     core, device, ci_root = Path(args.core), Path(args.device), Path(args.ci_root)

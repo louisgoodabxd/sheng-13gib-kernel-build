@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -985,6 +986,169 @@ def check_capacity(artifact_dir: Path, report: AuditReport, allow_missing_meta: 
         )
 
 
+def _parse_int_offset(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value, 0)
+        except ValueError:
+            return None
+    return None
+
+
+def verify_sealed_hmac(
+    artifact_dir: Path,
+    kernel_path: Path,
+    kernel_sha256: Optional[str],
+) -> Dict[str, Any]:
+    report_path = artifact_dir / "kernel.macho.crypto-hmac.json"
+    result: Dict[str, Any] = {
+        "present": report_path.is_file(),
+        "path": str(report_path),
+        "verified": False,
+        "kernel_sha256_match": False,
+        "hmac_sha256_match": False,
+        "stored_hmac_match": False,
+        "problems": [],
+        "report": None,
+    }
+    if not result["present"]:
+        return result
+
+    try:
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        result["problems"].append(
+            f"cannot parse kernel.macho.crypto-hmac.json: {exc}"
+        )
+        return result
+
+    if not isinstance(data, dict):
+        result["problems"].append(
+            "kernel.macho.crypto-hmac.json top-level is not an object"
+        )
+        return result
+
+    result["report"] = data
+    problems: List[str] = result["problems"]
+
+    sealed_kernel_sha = data.get("kernel_sha256")
+    if not isinstance(sealed_kernel_sha, str) or not sealed_kernel_sha:
+        problems.append(
+            "kernel.macho.crypto-hmac.json missing kernel_sha256"
+        )
+    elif not kernel_sha256:
+        problems.append(
+            "actual kernel.macho SHA-256 unavailable for sealed comparison"
+        )
+    elif sealed_kernel_sha.lower() != kernel_sha256.lower():
+        problems.append(
+            "kernel.macho.crypto-hmac.json kernel_sha256 "
+            f"{sealed_kernel_sha} != actual kernel.macho SHA-256 "
+            f"{kernel_sha256}"
+        )
+    else:
+        result["kernel_sha256_match"] = True
+
+    code_off = _parse_int_offset(data.get("code_file_offset"))
+    code_len = data.get("code_bytes")
+    hmac_off = _parse_int_offset(data.get("hmac_file_offset"))
+    hmac_sha = data.get("hmac_sha256")
+
+    if code_off is None:
+        problems.append("invalid/missing code_file_offset in crypto-hmac json")
+    if (
+        not isinstance(code_len, int)
+        or isinstance(code_len, bool)
+        or code_len < 0
+    ):
+        problems.append("invalid/missing code_bytes in crypto-hmac json")
+        code_len = None
+    if hmac_off is None:
+        problems.append("invalid/missing hmac_file_offset in crypto-hmac json")
+    if not isinstance(hmac_sha, str) or not hmac_sha:
+        problems.append("invalid/missing hmac_sha256 in crypto-hmac json")
+
+    if (
+        code_off is not None
+        and code_len is not None
+        and hmac_off is not None
+        and kernel_path.is_file()
+        and not any(
+            "code_file_offset" in p
+            or "code_bytes" in p
+            or "hmac_file_offset" in p
+            for p in problems
+        )
+    ):
+        file_size = kernel_path.stat().st_size
+        bounds_ok = True
+        if code_off < 0 or code_off + code_len > file_size:
+            problems.append(
+                f"crypto-hmac code range {code_off:#x}..{code_off + code_len:#x} "
+                f"exceeds kernel size {file_size:#x}"
+            )
+            bounds_ok = False
+        if hmac_off < 0 or hmac_off + 32 > file_size:
+            problems.append(
+                f"crypto-hmac hmac range {hmac_off:#x}..{hmac_off + 32:#x} "
+                f"exceeds kernel size {file_size:#x}"
+            )
+            bounds_ok = False
+        if bounds_ok:
+            try:
+                with kernel_path.open("rb") as f:
+                    f.seek(code_off)
+                    code_bytes = f.read(code_len)
+                    f.seek(hmac_off)
+                    stored_hmac = f.read(32)
+            except OSError as exc:
+                problems.append(f"cannot read kernel.macho for HMAC check: {exc}")
+                code_bytes = None
+                stored_hmac = None
+
+            if code_bytes is not None and len(code_bytes) != code_len:
+                problems.append(
+                    f"short read for crypto-hmac code range: got "
+                    f"{len(code_bytes)} of {code_len} bytes"
+                )
+                code_bytes = None
+            if stored_hmac is not None and len(stored_hmac) != 32:
+                problems.append(
+                    f"short read for crypto-hmac stored HMAC: got "
+                    f"{len(stored_hmac)} of 32 bytes"
+                )
+                stored_hmac = None
+
+            if code_bytes is not None and stored_hmac is not None:
+                computed = hmac.digest(b"\x00", code_bytes, "sha256").hex()
+                if isinstance(hmac_sha, str) and computed == hmac_sha.lower():
+                    result["hmac_sha256_match"] = True
+                else:
+                    problems.append(
+                        f"crypto-hmac computed POST HMAC {computed} != "
+                        f"json hmac_sha256 {hmac_sha!r}"
+                    )
+                if stored_hmac.hex() == computed:
+                    result["stored_hmac_match"] = True
+                else:
+                    problems.append(
+                        f"crypto-hmac stored bytes {stored_hmac.hex()} != "
+                        f"computed POST HMAC {computed}"
+                    )
+
+    result["verified"] = (
+        not problems
+        and result["kernel_sha256_match"]
+        and result["hmac_sha256_match"]
+        and result["stored_hmac_match"]
+    )
+    return result
+
+
 def check_kernel_json(
     artifact_dir: Path,
     report: AuditReport,
@@ -1065,20 +1229,71 @@ def check_kernel_json(
     if data.get("format") not in (None, "MH_FILESET"):
         problems.append(f"format is {data.get('format')!r}, expected 'MH_FILESET'")
 
-    candidate_sha = data.get("candidate_sha256")
-    if candidate_sha and kernel_sha256 and candidate_sha.lower() != kernel_sha256.lower():
+    kernel_path = artifact_dir / "kernel.macho"
+    actual_size = kernel_path.stat().st_size if kernel_path.is_file() else None
+    candidate_bytes = data.get("candidate_bytes")
+    if (
+        candidate_bytes is not None
+        and actual_size is not None
+        and candidate_bytes != actual_size
+    ):
         problems.append(
-            f"candidate_sha256 {candidate_sha} does not match actual "
-            f"kernel.macho SHA-256 {kernel_sha256}"
+            f"candidate_bytes {candidate_bytes} does not match actual "
+            f"kernel.macho size {actual_size}"
         )
+
+    sealed = verify_sealed_hmac(artifact_dir, kernel_path, kernel_sha256)
+    summary["sealed"] = sealed["present"]
+    summary["sealed_hmac_verified"] = sealed["verified"]
+    summary["sealed_hmac"] = {
+        "kernel_sha256_match": sealed["kernel_sha256_match"],
+        "hmac_sha256_match": sealed["hmac_sha256_match"],
+        "stored_hmac_match": sealed["stored_hmac_match"],
+        "problems": sealed["problems"],
+    }
+
+    notes: List[str] = []
+    candidate_sha = data.get("candidate_sha256")
+    if sealed["present"]:
+        problems.extend(sealed["problems"])
+        if (
+            candidate_sha
+            and kernel_sha256
+            and candidate_sha.lower() != kernel_sha256.lower()
+        ):
+            notes.append(
+                f"pre-seal candidate_sha256 {candidate_sha} differs from "
+                f"post-seal actual SHA-256 {kernel_sha256} (expected for "
+                f"sealed artifact; crypto-hmac.json verified)"
+            )
+    else:
+        if (
+            candidate_sha
+            and kernel_sha256
+            and candidate_sha.lower() != kernel_sha256.lower()
+        ):
+            problems.append(
+                f"candidate_sha256 {candidate_sha} does not match actual "
+                f"kernel.macho SHA-256 {kernel_sha256} (unsealed artifact)"
+            )
 
     detail = (
         f"mapping_complete={data.get('mapping_complete')}, "
         f"missing={summary['missing']}, stubbed={summary['stubbed']}, "
         f"native_original_branches={native_branches_count}, "
         f"native_chain_sites={native_chain_sites}, "
-        f"kext_chain_sites={kext_chain_sites}"
+        f"kext_chain_sites={kext_chain_sites}, "
+        f"candidate_bytes={candidate_bytes}, sealed={sealed['present']}"
     )
+    if sealed["present"]:
+        detail += (
+            f", sealed_hmac_verified={sealed['verified']} "
+            f"(kernel_sha256_match={sealed['kernel_sha256_match']}, "
+            f"hmac_sha256_match={sealed['hmac_sha256_match']}, "
+            f"stored_hmac_match={sealed['stored_hmac_match']})"
+        )
+    if notes:
+        detail += " | notes: " + "; ".join(notes)
     if problems:
         report.add(
             "artifact.kernel_json",
@@ -1539,6 +1754,8 @@ def print_report(
             "kext_chain_sites_kept",
             "candidate_sha256",
             "candidate_bytes",
+            "sealed",
+            "sealed_hmac_verified",
         ):
             if key in kernel_json_summary:
                 print(f"  {key}: {kernel_json_summary[key]}")
