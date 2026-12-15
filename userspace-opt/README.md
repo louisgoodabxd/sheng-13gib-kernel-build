@@ -27,8 +27,8 @@ scripts are identical at both commits).
 | Variable | Default | Behavior |
 |---|---|---|
 | `SHENG_MTUNE_FLAG` | `-mtune=cortex-x3` | Tuning flag appended to compile flags in all four clang-driven scripts (Turnip, AIR/NIR, Adreno Metal plugin, Sheng Audio HAL). Set to an empty string (`""`) to omit the flag, or to another flag such as `-mtune=cortex-a710` when using a probed fallback CPU target. |
-| `SHENG_TURNIP_THINLTO` | `1` (enabled unless `0`) | Set to `0` to omit `-Db_lto=true -Db_lto_mode=thin` from Turnip's cross Meson options. |
-| `SHENG_AIR_NIR_THINLTO` | `1` (enabled unless `0`) | Set to `0` to omit `-Db_lto=true -Db_lto_mode=thin` from the AIR/NIR Meson options. |
+| `SHENG_TURNIP_THINLTO` | `0` (disabled; opt-in) | Set to `1` to add `-Db_lto=true -Db_lto_mode=thin` to Turnip's cross Meson options. Mesa `meson.build:52` explicitly rejects `-Db_lto=true` (`Building Mesa with LTO is not supported`), so this is off by default. |
+| `SHENG_AIR_NIR_THINLTO` | `0` (disabled; opt-in) | Set to `1` to add `-Db_lto=true -Db_lto_mode=thin` to the AIR/NIR Meson options. AIR/NIR also builds from `.cache/mesa-work/meson.build:52`, which rejects LTO, so this is off by default. |
 | `SHENG_PLUGIN_THINLTO` | unset (off) | Set to `1` to append `-flto=thin` to the Adreno Metal plugin's clang base flags. Verify `rust-pac-rewrite.py` linker-map compatibility before enabling in CI. |
 
 ## What is patched
@@ -42,15 +42,16 @@ scripts are identical at both commits).
   passed to the linker. The script's post-link check for the exported `vk_icdGetInstanceProcAddr`
   symbol remains the export-preservation guard.
 - Meson options: `-Db_lto=true -Db_lto_mode=thin` (cross targets only; host stays debugoptimized),
-  gated by `SHENG_TURNIP_THINLTO != '0'`.
+  opt-in only via `SHENG_TURNIP_THINLTO=1`. Mesa `meson.build:52` explicitly rejects
+  `-Db_lto=true`, so this is disabled by default.
 
 ### `core/scripts/build-air-nir-ios.py`
 - `-Dbuildtype=release`, `-Db_ndebug=true` (was `debugoptimized` / `false`).
 - Cross compile `flags`: `-fno-math-errno -fno-trapping-math -mno-outline-atomics`, plus the
   `SHENG_MTUNE_FLAG` value when non-empty.
-- Meson options: `-Db_lto=true -Db_lto_mode=thin`, gated by `SHENG_AIR_NIR_THINLTO != '0'`.
-  Disable that variable if thin LTO with the static LLVM archives proves incompatible on a
-  specific host toolchain.
+- Meson options: `-Db_lto=true -Db_lto_mode=thin`, opt-in only via `SHENG_AIR_NIR_THINLTO=1`.
+  AIR/NIR builds from the same `.cache/mesa-work/meson.build:52` that rejects `-Db_lto=true`, so
+  this is disabled by default.
 
 ### `core/scripts/build-adreno-metal-plugin.py`
 - Adds `import os` for the environment gates and `SHENG_MTUNE_FLAG`.

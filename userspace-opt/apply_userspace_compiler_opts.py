@@ -59,7 +59,7 @@ CORE_FILES = [
                     "    # Thin LTO across Mesa/Turnip translation units (cross targets only; the host keeps debugoptimized).\n"
                     "    options += ['-Dlibunwind=disabled', '-Dlmsensors=disabled', '-Dvalgrind=disabled', '-Dexpat=disabled',\n"
                     "                '-Dzstd=disabled', '-Dbuildtype=release', '-Db_ndebug=true']\n"
-                    "    if os.environ.get('SHENG_TURNIP_THINLTO', '1') != '0':\n"
+                    "    if os.environ.get('SHENG_TURNIP_THINLTO', '0') == '1':\n"
                     "        options += ['-Db_lto=true', '-Db_lto_mode=thin']\n"
                 ),
             },
@@ -87,7 +87,7 @@ CORE_FILES = [
                 "new": (
                     "    '-Dbuildtype=release','-Db_ndebug=true','-Doffline-air-nir-dir='+str(ROOT/'kits/AirNir'),\n"
                     "    '-Doffline-air-nir-llvm-config='+str(wrapper)]\n"
-                    "if os.environ.get('SHENG_AIR_NIR_THINLTO', '1') != '0':\n"
+                    "if os.environ.get('SHENG_AIR_NIR_THINLTO', '0') == '1':\n"
                     "    options+=['-Db_lto=true','-Db_lto_mode=thin']\n"
                 ),
             },

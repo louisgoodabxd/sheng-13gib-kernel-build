@@ -16,7 +16,7 @@ on:
       enable_turnip_thinlto:
         description: 'Set SHENG_TURNIP_THINLTO=1 for Turnip Meson ThinLTO'
         required: false
-        default: true
+        default: false
         type: boolean
 
 permissions:
