@@ -83,7 +83,7 @@ jobs:
           path: |
             .venv
             mesa-build
-          key: mesa-arm64e-macos15-${{ env.MESA_COMMIT }}-v2
+          key: mesa-arm64e-macos15-${{ env.MESA_COMMIT }}-v3
 
       - name: Configure Mesa cross file (arm64e)
         shell: bash
