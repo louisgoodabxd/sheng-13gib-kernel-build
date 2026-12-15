@@ -71,8 +71,12 @@ for patch in extra_patches:
     if not patch.is_file():
         raise SystemExit(f'missing XNU patch {patch}')
     stripped_name = re.sub(r'^\d+-', '', patch.name)
-    if patch.name in existing_basenames or stripped_name in existing_basenames:
-        print(f'xnu-patches: skipping {patch.name} (already present upstream as {stripped_name})')
+    if (
+        patch.name in existing_basenames
+        or stripped_name in existing_basenames
+        or (patch.name == 'macos-perf-strip-dev-extra.patch' and 'macos-perf-strip-dev-overhead.patch' in existing_basenames)
+    ):
+        print(f'xnu-patches: skipping {patch.name} (already covered upstream)')
         continue
     target = profile_patches / 'xnu-12377' / patch.name
     target.write_bytes(patch.read_bytes())
