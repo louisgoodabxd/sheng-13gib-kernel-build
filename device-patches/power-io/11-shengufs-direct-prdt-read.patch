@@ -1,8 +1,8 @@
 diff --git a/NativeUfs.cpp b/NativeUfs.cpp
-index 410af98..6f87012 100644
+index 410af98..f35e855 100644
 --- a/NativeUfs.cpp
 +++ b/NativeUfs.cpp
-@@ -1945,6 +1945,141 @@ static volatile uint64_t gWindowRequests = 0, gWindowBytes = 0, gWindowTicks = 0
+@@ -1945,6 +1945,142 @@ static volatile uint64_t gWindowRequests = 0, gWindowBytes = 0, gWindowTicks = 0
  // [0] requested bounce KiB (default 128), [1] active bounce KiB, [2] contiguous buffers allocated, [3] fallback steps taken.
  extern "C" volatile uint32_t native_ufs_bounce_stats[4] = { 128u, 128u, 0u, 0u };
  
@@ -23,12 +23,12 @@ index 410af98..6f87012 100644
 +
 +static void directDmaClean (void *ctx, uint64_t offset, uint64_t bytes)
 +{
-+  cacheCivac (static_cast<uint8_t *> (ctx) + offset, static_cast<size_t> (bytes));
++  cacheCivac (static_cast<uint8_t *> (ctx) + static_cast<size_t> (offset), static_cast<size_t> (bytes));
 +}
 +
 +static void directDmaInvalidate (void *ctx, uint64_t offset, uint64_t bytes)
 +{
-+  cacheInvalidate (static_cast<uint8_t *> (ctx) + offset, static_cast<size_t> (bytes));
++  cacheInvalidate (static_cast<uint8_t *> (ctx) + static_cast<size_t> (offset), static_cast<size_t> (bytes));
 +}
 +
 +// Transport adapter for ufsDirectRead (RootDirectRead.h): owns the descriptor prepare/complete pair,
@@ -79,13 +79,13 @@ index 410af98..6f87012 100644
 +    if (!buffer || !bytes) return nullptr;
 +    if (IOBufferMemoryDescriptor *bufMem = OSDynamicCast (IOBufferMemoryDescriptor, buffer)) {
 +      void *const noCopy = bufMem->getBytesNoCopy ();
-+      if (noCopy && bufMem->getLength () >= bytes &&
++      if (noCopy && static_cast<uint64_t> (bufMem->getLength ()) >= bytes &&
 +          ((reinterpret_cast<uintptr_t> (noCopy) & 63) == 0)) return noCopy;
 +    }
 +    IOMemoryMap *map = buffer->createMappingInTask (kernel_task, 0, kIOMapAnywhere);
 +    if (!map) return nullptr;
-+    const IOByteCount length = map->getLength ();
-+    const uintptr_t address = map->getVirtualAddress ();
++    const uint64_t length = static_cast<uint64_t> (map->getLength ());
++    const uintptr_t address = static_cast<uintptr_t> (map->getVirtualAddress ());
 +    if (length < bytes || !address || (address & 63)) {
 +      map->release ();
 +      return nullptr;
@@ -137,14 +137,15 @@ index 410af98..6f87012 100644
 +{
 +  DirectReadOps ops;
 +  ops.buffer = buffer;
-+  return ufsDirectRead (ops, absolute, bytes, block, count, buffer ? buffer->getLength () : 0, gDmaLimit);
++  const uint64_t bufferBytes = buffer ? static_cast<uint64_t> (buffer->getLength ()) : 0;
++  return ufsDirectRead (ops, absolute, bytes, block, count, bufferBytes, gDmaLimit);
 +}
 +#endif
 +
  // One read-only window of the root image as a block device: 512-byte sectors on top of 4096-byte
  // UFS blocks, so the unchanged dmg disk images (GPT with 512-byte sectors) parse as they do on
  // the virtio path.
-@@ -2596,6 +2731,31 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
+@@ -2596,6 +2732,31 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
    if (!online) {
      return kIOReturnNotReady;
    }
@@ -176,7 +177,7 @@ index 410af98..6f87012 100644
    struct Operations {
      IOMemoryDescriptor *buffer;
  #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !SHENG_SKIP_VROOT_VERIFY
-@@ -2652,7 +2812,6 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
+@@ -2652,7 +2813,6 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
      , &verified, &table
  #endif
    };
@@ -447,7 +448,7 @@ index c856dbf..7638cda 100644
        (bytes ? (!direction || !buf) : direction)) return kIOReturnBadArgument;
 diff --git a/RootDirectRead.h b/RootDirectRead.h
 new file mode 100644
-index 0000000..7a90b9e
+index 0000000..0468c91
 --- /dev/null
 +++ b/RootDirectRead.h
 @@ -0,0 +1,226 @@
@@ -455,7 +456,7 @@ index 0000000..7a90b9e
 +// Zero-copy root window reads: eligibility, physical-segment planning and a transport-agnostic
 +// descriptor/bounce fallback engine. No IOKit headers; the caller supplies IOReturn and the ops.
 +#pragma once
-+#include <cstdint>
++#include <stdint.h>
 +#include "RootWindowRead.h"
 +
 +// One DMA-visible physical run of the caller's buffer, and one PRDT entry (up to kPrdMax bytes).
@@ -484,7 +485,7 @@ index 0000000..7a90b9e
 +};
 +
 +// Eligibility: 4 KiB aligned block and byte count, inside the window and the caller's buffer.
-+static bool ufsDirectEligible (uint64_t absolute, uint64_t windowBytes, uint64_t block, uint64_t count,
++__attribute__((unused)) static bool ufsDirectEligible (uint64_t absolute, uint64_t windowBytes, uint64_t block, uint64_t count,
 +                               uint64_t bufferBytes, uint64_t *lbaOut = nullptr, uint64_t *blocksOut = nullptr,
 +                               uint64_t *reqBytesOut = nullptr)
 +{
@@ -511,7 +512,7 @@ index 0000000..7a90b9e
 +// Planners validate every range before producing output; any failure rejects the whole request before DMA.
 +// Ranges are in logical order. Contiguous ranges are merged, runs split at kPrdMax, then PRDs are greedily
 +// packed into commands with at most kMaxPrds entries and at most kXferMax bytes.
-+static bool ufsDirectPlan (const UfsPhysicalRange *ranges, unsigned rangeCount, uint64_t dmaLimit,
++__attribute__((unused)) static bool ufsDirectPlan (const UfsPhysicalRange *ranges, unsigned rangeCount, uint64_t dmaLimit,
 +                           uint64_t expectedBytes,
 +                           UfsPrd *prds, unsigned prdCapacity,
 +                           UfsDirectChunk *chunks, unsigned chunkCapacity,
