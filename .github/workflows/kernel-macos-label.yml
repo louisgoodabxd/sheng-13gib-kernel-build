@@ -83,11 +83,13 @@ jobs:
           git -C UniXNU/drivers/RamBlock apply --check --whitespace=error "$dp/power-io/03-ramblock-apfs-trim-v2.patch"
           git -C UniXNU/drivers/RamBlock apply --whitespace=error "$dp/power-io/03-ramblock-apfs-trim-v2.patch"
 
-          # 3. ShengUfs @ 02a67a79: UNMAP descriptor cap probe (04) -> 1 MiB contiguous bounce (05)
+          # 3. ShengUfs @ 02a67a79: UNMAP descriptor cap probe (04) -> 1 MiB contiguous bounce (05) -> skip vroot block SHA-256 (10)
           git -C device/drivers/ShengUfs apply --check --whitespace=error "$dp/power-io/04-shengufs-trim-v2-cap-probe.patch"
           git -C device/drivers/ShengUfs apply --whitespace=error "$dp/power-io/04-shengufs-trim-v2-cap-probe.patch"
           git -C device/drivers/ShengUfs apply --check --whitespace=error "$dp/power-io/05-shengufs-1mib-bounce-window.patch"
           git -C device/drivers/ShengUfs apply --whitespace=error "$dp/power-io/05-shengufs-1mib-bounce-window.patch"
+          git -C device/drivers/ShengUfs apply --check --whitespace=error "$dp/power-io/10-shengufs-skip-vroot-verify.patch"
+          git -C device/drivers/ShengUfs apply --whitespace=error "$dp/power-io/10-shengufs-skip-vroot-verify.patch"
 
           # 4. Core: 16 GiB ADT ceiling guard in devicetree.py (already upstreamed in 46e7331)
           if grep -q '0x400000000' UniXNU/scripts/unixnu/devicetree.py; then

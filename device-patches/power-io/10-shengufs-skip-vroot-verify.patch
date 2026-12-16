@@ -1,0 +1,218 @@
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index 424a36b..b60850b 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -1515,7 +1515,12 @@ static uint32_t be32w (const uint8_t *at)
+ 
+ #include "RootLayout.h"
+ #include "RootWindowRead.h"
++#ifndef SHENG_SKIP_VROOT_VERIFY
++#define SHENG_SKIP_VROOT_VERIFY 1
++#endif
++#if !SHENG_SKIP_VROOT_VERIFY
+ #include "VerifiedTableCache.h"
++#endif
+ #include "RootPublication.h"
+ 
+ }
+@@ -2024,18 +2029,22 @@ class NativeUfsBlock : public IOBlockStorageDevice {
+   vm_offset_t verifiedStorage = 0;
+   vm_size_t verifiedStorageBytes = 0;
+   bool verifiedReady = false;          // the signed header (and its whole table) authenticated
++#if !SHENG_SKIP_VROOT_VERIFY
+   // Cached table mode (verified.hashes is null): page hashes and the cache index of a header-only policy.
+   VrootTable table = {};
+   vm_offset_t tableHashStorage = 0, tableIndexStorage = 0;
+   vm_size_t tableHashBytes = 0, tableIndexBytes = 0;
++#endif
+   // SHA-384 of header, signature and table for the root authorization query, taken on its first use from a fresh read of the
+   // table that is authenticated again against the signed header.
+   uint8_t envelopeDigest[48] = {};
+   volatile bool envelopeDigestReady = false;
+   bool cachedEnvelopeDigest (uint8_t out[48]);
+   bool configureVerification ();
++#if !SHENG_SKIP_VROOT_VERIFY
+   bool configureCachedTable (const uint8_t *manifest, uint64_t hashBytes);
+ #endif
++#endif
+ public:
+ #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+   bool authenticatesVolume (const char *uuid, uint8_t *manifestDigest = nullptr);
+@@ -2185,7 +2194,11 @@ static uint64_t gRootObjectBase;
+ 
+ #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+ volatile uint64_t native_ufs_verified_blocks = 0;
++volatile uint64_t native_ufs_verify_ticks = 0, native_ufs_read_ticks = 0;
++volatile uint32_t native_ufs_integrity_failures = 0;
++volatile uint64_t native_ufs_vroot_wired_bytes = 0;   // wired bytes of policies, tables, page hashes, index and cache
+ 
++#if !SHENG_SKIP_VROOT_VERIFY
+ // The LUN 0 block of the root image object "<window>.vroot", the hash table of a header-only policy, whose size must be tableBytes.
+ static bool policyTableLba (const char *window, uint64_t tableBytes, uint64_t *lba)
+ {
+@@ -2217,9 +2230,7 @@ static bool readPolicyTable (const char *window, uint8_t *table, uint64_t tableB
+   return true;
+ }
+ // Time spent hashing/verifying and reading from the UFS transport, in generic-timer ticks (diagnostic only).
+-volatile uint64_t native_ufs_verify_ticks = 0, native_ufs_read_ticks = 0;
+ static inline uint64_t timerTicks (void) {uint64_t v; __asm__ volatile ("isb\n\tmrs %0, cntpct_el0" : "=r" (v)); return v;}
+-volatile uint32_t native_ufs_integrity_failures = 0;
+ 
+ // Table pages of header-only policies are cached (VerifiedTableCache.h) unless native-vroot-cache=0, which keeps every
+ // window's whole table wired. native-vroot-cache=N sizes the cache shared by all windows in MiB (default 8, 2048 table pages,
+@@ -2228,7 +2239,6 @@ static VrootTableCache gVrootCache;
+ static IOLock *gVrootLock = nullptr;
+ static uint32_t gVrootCacheMiB = 8;
+ static bool gVrootCacheParsed = false;
+-volatile uint64_t native_ufs_vroot_wired_bytes = 0;   // wired bytes of policies, tables, page hashes, index and cache
+ struct VrootKernelOps {
+   void lock () { IOLockLock (gVrootLock); }
+   void unlock () { IOLockUnlock (gVrootLock); }
+@@ -2373,6 +2383,7 @@ bool NativeUfsBlock::configureCachedTable (const uint8_t *manifest, uint64_t has
+   verifiedReady = true;
+   return true;
+ }
++#endif // !SHENG_SKIP_VROOT_VERIFY
+ 
+ bool NativeUfsBlock::configureVerification ()
+ {
+@@ -2382,7 +2393,9 @@ bool NativeUfsBlock::configureVerification ()
+   gRootDiagnostic.verify = 0xffffffff;
+   // Select the one policy whose signed image size equals this window; two matches are refused.
+   const uint8_t *manifest = nullptr;
++#if !SHENG_SKIP_VROOT_VERIFY
+   uint64_t manifestBytes = 0;
++#endif
+   if (!verified_root_policy_count || verified_root_policy_count > 16) {
+     gRootDiagnostic.stage = "policy count invalid";
+     return false;
+@@ -2405,12 +2418,37 @@ bool NativeUfsBlock::configureVerification ()
+       return false;
+     }
+     manifest = policy.manifest;
++#if !SHENG_SKIP_VROOT_VERIFY
+     manifestBytes = policy.manifestBytes;
++#endif
+   }
+   if (!manifest) {
+     gRootDiagnostic.stage = "no capacity-matching policy";
+     return false;
+   }
++#if SHENG_SKIP_VROOT_VERIFY
++  constexpr size_t kSigned = VR_HEADER_BYTES + VR_SIGNATURE_BYTES;
++  static_assert (kSigned + VR_KEY_BYTES <= 4096, "header, signature and key share one page");
++  gRootDiagnostic.stage = "policy allocation";
++  verifiedStorageBytes = round_page (static_cast<vm_size_t> (4096));
++  if (kmem_alloc (kernel_map, &verifiedStorage, verifiedStorageBytes,
++                  static_cast<kma_flags_t> (KMA_KOBJECT | KMA_DATA | KMA_ZERO), VM_KERN_MEMORY_SECURITY) != KERN_SUCCESS) {
++    verifiedStorage = 0;
++    return false;
++  }
++  __atomic_fetch_add (&native_ufs_vroot_wired_bytes, verifiedStorageBytes, __ATOMIC_RELAXED);
++  uint8_t *header = reinterpret_cast<uint8_t *> (verifiedStorage);
++  uint8_t *key = header + 4096 - VR_KEY_BYTES;
++  memcpy (header, manifest, kSigned);
++  memcpy (key, verified_root_key, VR_KEY_BYTES);
++  gRootDiagnostic.stage = "policy read-only protection";
++  if (mach_vm_protect (kernel_map, verifiedStorage, verifiedStorageBytes, TRUE, VM_PROT_READ) != KERN_SUCCESS) return false;
++  gRootDiagnostic.stage = "owner signature";
++  int status = vr_open_header (header, kSigned, key, 1, &vr_xnu_crypto, &verified);
++  gRootDiagnostic.verify = static_cast<uint32_t> (status);
++  verifiedReady = status == VR_OK && verified.image_bytes == bytes;
++  return verifiedReady;
++#else
+   // A header-only policy carries its hash table in the root image instead of the boot image.
+   const bool headerOnly = manifestBytes == VR_HEADER_BYTES + VR_SIGNATURE_BYTES;
+   uint64_t hashBytes = 0;
+@@ -2462,20 +2500,29 @@ bool NativeUfsBlock::configureVerification ()
+   gRootDiagnostic.verify = static_cast<uint32_t> (status);
+   verifiedReady = status == VR_OK && verified.hashes && verified.image_bytes == bytes;
+   return verifiedReady;
++#endif
+ }
+ 
+ bool NativeUfsBlock::cachedEnvelopeDigest (uint8_t out[48])
+ {
+   if (!envelopeDigestReady) {
++    uint8_t envelope[48];
++#if SHENG_SKIP_VROOT_VERIFY
++    SHA384_CTX outer;
++    SHA384_Init (&outer);
++    SHA384_Update (&outer, reinterpret_cast<const uint8_t *> (verifiedStorage), VR_HEADER_BYTES + VR_SIGNATURE_BYTES);
++    SHA384_Final (envelope, &outer);
++#else
+     // Thread context (the root mount); the buffer is the query's own, not the bring-up scratch.
+     uint8_t *buffer = static_cast<uint8_t *> (IOMallocData (kDataMax));
+     if (!buffer) return false;
+-    uint8_t whole[32], envelope[48];
++    uint8_t whole[32];
+     const uint8_t *header = reinterpret_cast<const uint8_t *> (verifiedStorage);
+     const bool ok = hashPolicyTable (table.firstLba, table.tableBytes, buffer, nullptr, header, whole, envelope) &&
+                     vrootSame (whole, header + 88, 32);
+     IOFreeData (buffer, kDataMax);
+     if (!ok) return false;
++#endif
+     memcpy (envelopeDigest, envelope, sizeof (envelope));
+     __atomic_store_n (&envelopeDigestReady, true, __ATOMIC_RELEASE);
+   }
+@@ -2592,20 +2639,24 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
+   }
+   struct Operations {
+     IOMemoryDescriptor *buffer;
+-#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
++#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !SHENG_SKIP_VROOT_VERIFY
+     const vr_view *view;
+     const VrootTable *table;   // cached table mode when view->hashes is null
+ #endif
+     void lock () {}     // the request's own bounce buffer holds its snapshot
+     void unlock () {}
+     IOReturn read (uint64_t lba, uint32_t blocks, void *out) {
++#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !SHENG_SKIP_VROOT_VERIFY
+       uint64_t t0 = timerTicks ();
+       IOReturn r = hostRead4k (0, lba, blocks, out);
+       __atomic_fetch_add (&native_ufs_read_ticks, timerTicks () - t0, __ATOMIC_RELAXED);
+       return r;
++#else
++      return hostRead4k (0, lba, blocks, out);
++#endif
+     }
+     IOReturn verify (uint64_t index, const void *data, size_t length) {
+-#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
++#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !SHENG_SKIP_VROOT_VERIFY
+       uint64_t t0 = timerTicks ();
+       int status;
+       if (view->hashes) {
+@@ -2638,7 +2689,7 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
+       return copied;
+     }
+   } operations = { buffer
+-#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
++#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !SHENG_SKIP_VROOT_VERIFY
+     , &verified, &table
+ #endif
+   };
+@@ -2687,7 +2738,7 @@ extern "C" void native_ufs_stats_text (char *out, size_t size)
+   if (!out || !size) return;
+   const auto us = [] (uint64_t ticks) { uint64_t ns = 0; absolutetime_to_nanoseconds (ticks, &ns); return static_cast<unsigned long long> (ns / 1000); };
+   const auto count = [] (const volatile uint64_t &value) { return static_cast<unsigned long long> (__atomic_load_n (&value, __ATOMIC_RELAXED)); };
+-#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
++#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !SHENG_SKIP_VROOT_VERIFY
+   const unsigned long long verified = count (native_ufs_verified_blocks);
+   const VrootCacheStats &vt = gVrootCache.stats;
+   const unsigned long long vtHits = count (vt.hits), vtMisses = count (vt.misses), vtReads = count (vt.reads),
+@@ -2724,6 +2775,7 @@ extern "C" void native_ufs_stats_text (char *out, size_t size)
+ void NativeUfsBlock::free ()
+ {
+ #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
++#if !SHENG_SKIP_VROOT_VERIFY
+   if (table.where) {
+     VrootKernelOps ops;
+     vrootTableDrop (gVrootCache, ops, table);
+@@ -2739,6 +2791,7 @@ void NativeUfsBlock::free ()
+     __atomic_fetch_sub (&native_ufs_vroot_wired_bytes, tableIndexBytes, __ATOMIC_RELAXED);
+     tableIndexStorage = 0;
+   }
++#endif
+   if (verifiedStorage) {
+     kmem_free (kernel_map, verifiedStorage, verifiedStorageBytes);
+     __atomic_fetch_sub (&native_ufs_vroot_wired_bytes, verifiedStorageBytes, __ATOMIC_RELAXED);

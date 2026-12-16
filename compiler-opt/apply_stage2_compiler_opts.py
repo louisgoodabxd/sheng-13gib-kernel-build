@@ -125,6 +125,9 @@ COLD_STORAGE_SOURCES = (
     "BootLatencyTrace.c",
     "WifiFirmware.c",
     "BluetoothFirmware.c",
+    "SourceRootPolicies.cpp",
+    "SourceRootBinding.cpp",
+    "RootAnchor.c",
 )
 
 _SOURCE_STORAGE_FLAGS_RAW = (
