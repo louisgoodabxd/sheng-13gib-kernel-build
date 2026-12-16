@@ -1,0 +1,16 @@
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+index a4ad3a5..b15ff41 100644
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -6247,6 +6247,11 @@ vm_pageout_idle_compress_start(void)
+ 		vm_idle_compress_target_mb = (max_mem_mb * 7u) / 10u;
+ 		vm_idle_compress_interval_sec = 10;
+ 		vm_idle_compress_batch_pages = 8192;
++		/*
++		 * Keep the idle compressor cap in step with vm_compression_limit=1572864
++		 * (1536 MiB); the <= 50% in-core occupancy guard still applies.
++		 */
++		vm_idle_compress_max_comp_mb = 1536;
+ 		vm_idle_compress_startup_delay_sec = 180;
+ 	}
+ 	PE_parse_boot_argn("vm_idle_compress_target_mb",

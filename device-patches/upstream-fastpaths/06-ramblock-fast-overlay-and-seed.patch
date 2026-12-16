@@ -1,0 +1,383 @@
+diff --git a/NativeRamBlock.cpp b/NativeRamBlock.cpp
+index 680d290..43288b7 100644
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -68,6 +68,7 @@ volatile uint64_t native_data_persist_pages = 0, native_data_persist_loaded = 0,
+ volatile uint64_t native_data_trim_ops = 0, native_data_trim_blocks = 0, native_data_trim_errors = 0,
+                   native_data_trim_unaligned = 0, native_data_trim_capped = 0;
+ volatile uint32_t native_data_trim_enabled = 0, native_data_trim_budget_mib = 0;
++volatile uint32_t native_data_stage_stats[2] = { 128u, 0u };   // [active_stage_kb, pool_slots]
+ }
+ 
+ class NativeRamBlock : public IOBlockStorageDevice {
+@@ -83,8 +84,15 @@ class NativeRamBlock : public IOBlockStorageDevice {
+   bool isBig = false;
+   uint8_t seedHash[32] = {};
+   persist::Overlay overlay;
+-  uint8_t *overlayBits = nullptr, *stage = nullptr;   // stage: kStagePages pages, one write or read run
++  uint8_t *overlayBits = nullptr, *stage = nullptr;   // stage: stagePages pages, one write or read run
+   static constexpr uint32_t kStagePages = 32;
++  uint32_t stagePages = kStagePages;
++  static uint32_t normalizeStagePages(bool present, uint32_t kb) {
++    if (!present || kb < 256u) return kStagePages;
++    if (kb >= 1024u) return 256u;
++    if (kb >= 512u) return 128u;
++    return 64u;
++  }
+   // Direct mode runs requests concurrently; only a request's own state is unshared:
+   //  - a staging buffer from the pool (stage is its first entry), taken for the request;
+   //  - a write holds its page range (writes to the same pages never overlap; a partial page is read, merged and written back) and the
+@@ -237,8 +245,17 @@ public:
+       } else {
+         native_data_persist_first_lba = first;
+         uint64_t bb = persist::bitmapBlocks(pages);
++        uint32_t stageKbArg = 0;
++        const bool stagePresent = PE_parse_boot_argn("data-stage-kb", &stageKbArg, sizeof stageKbArg);
++        stagePages = normalizeStagePages(stagePresent, stageKbArg);
+         overlayBits = static_cast<uint8_t *>(IOMallocZero(bb * persist::kBlock));
+-        stage = static_cast<uint8_t *>(IOMallocZero(kStagePages * persist::kBlock));
++        while (stagePages > kStagePages) {
++          stage = static_cast<uint8_t *>(IOMallocZero(stagePages * persist::kBlock));
++          if (stage) break;
++          stagePages >>= 1;
++        }
++        if (!stage) { stagePages = kStagePages; stage = static_cast<uint8_t *>(IOMallocZero(stagePages * persist::kBlock)); }
++        native_data_stage_stats[0] = stagePages * 4u;
+         StoreOps ops;
+         persist::Open result = overlayBits && stage ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested())
+                                                           : persist::Open::Failed;
+@@ -276,7 +293,7 @@ public:
+               return true;
+             }
+           } load = { this };
+-          if (overlay.forEachPresent(ops, load, stage, kStagePages)) {
++          if (overlay.forEachPresent(ops, load, stage, stagePages)) {
+             native_data_persist_state = mode == 1 ? 6 : 2;
+             native_ram_block_resident_bytes = sparse.resident;
+           } else {
+@@ -306,11 +323,29 @@ public:
+         if (direct) {
+           stagePool[0] = stage; stageCount = 1;
+           while (stageCount < kStagePool) {
+-            uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(kStagePages * persist::kBlock));
++            uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(stagePages * persist::kBlock));
+             if (!buffer) break;
+             stagePool[stageCount++] = buffer;
+           }
+-          stageFree = (1u << stageCount) - 1;
++          if (stageCount < 2 && stagePages > kStagePages) {
++            // Keep >=2 concurrent direct-mode slots by cascading back to 128 KiB if memory is tight.
++            // Allocate replacement BEFORE freeing stage so OOM never leaves stageCount==0 (stageTake deadlock).
++            uint8_t *fallbackStage = static_cast<uint8_t *>(IOMallocZero(kStagePages * persist::kBlock));
++            if (fallbackStage) {
++              IOFree(stage, stagePages * persist::kBlock);
++              stagePages = kStagePages;
++              stage = fallbackStage;
++              stagePool[0] = stage; stageCount = 1;
++              while (stageCount < kStagePool) {
++                uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(stagePages * persist::kBlock));
++                if (!buffer) break;
++                stagePool[stageCount++] = buffer;
++              }
++            }
++          }
++          stageFree = stageCount ? ((1u << stageCount) - 1) : 0;
++          native_data_stage_stats[0] = stagePages * 4u;
++          native_data_stage_stats[1] = stageCount;
+         }
+         native_data_persist_present = overlay.present;
+         native_data_persist_gpt_after = native_ufs_store_gpt_check();
+@@ -539,7 +574,7 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
+       uint64_t firstPage=block*512/4096,lastPage=(block*512+bytes-1)/4096;
+       for(uint64_t i=firstPage;i<=lastPage && overlay.active;){
+         uint32_t n=0;
+-        while(n<kStagePages && i+n<=lastPage && sparse.pages[i+n]){memcpy(stage+(uint64_t)n*persist::kBlock,sparse.pages[i+n],persist::kBlock);++n;}
++        while(n<stagePages && i+n<=lastPage && sparse.pages[i+n]){memcpy(stage+(uint64_t)n*persist::kBlock,sparse.pages[i+n],persist::kBlock);++n;}
+         if(!n || !overlay.writeRun(store,i,n,stage)){persistFailed();break;}
+         __atomic_fetch_add(&native_data_persist_writes,n,__ATOMIC_RELAXED);
+         __atomic_fetch_add(&native_data_persist_syncs,1,__ATOMIC_RELAXED);   // one run = one durable commit
+@@ -687,8 +722,8 @@ IOReturn NativeRamBlock::directReadWrite(IOMemoryDescriptor *buffer, uint64_t of
+   StoreOps store; store.cached = writeBack;
+   BitCommit commit = {this, store};
+   bool storeError = false;
+-  *actual = isBig ? directDiskIO(big, overlay, store, buf, kStagePages, write, offset, bytes, bops, &storeError, commit)
+-                  : directDiskIO(sparse, overlay, store, buf, kStagePages, write, offset, bytes, bops, &storeError, commit);
++  *actual = isBig ? directDiskIO(big, overlay, store, buf, stagePages, write, offset, bytes, bops, &storeError, commit)
++                  : directDiskIO(sparse, overlay, store, buf, stagePages, write, offset, bytes, bops, &storeError, commit);
+   if (storeError) {
+     if (write) __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);
+     native_data_persist_state = 5;
+@@ -726,9 +761,9 @@ void NativeRamBlock::free()
+   if (flushCall) { thread_call_cancel_wait(flushCall); thread_call_free(flushCall); flushCall = nullptr; }
+   if (dirtyBits) { IOFree(dirtyBits, dirtyBytes); dirtyBits = nullptr; dirtyBytes = 0; overlay.dirty = nullptr; }
+   if (overlayBits) { IOFree(overlayBits, persist::bitmapBlocks(sparse.bytes / 4096) * persist::kBlock); overlayBits = nullptr; }
+-  for (unsigned k = 1; k < stageCount; ++k) { IOFree(stagePool[k], kStagePages * persist::kBlock); stagePool[k] = nullptr; }
++  for (unsigned k = 1; k < stageCount; ++k) { IOFree(stagePool[k], stagePages * persist::kBlock); stagePool[k] = nullptr; }
+   stageCount = 0;
+-  if (stage) { IOFree(stage, kStagePages * persist::kBlock); stage = nullptr; }
++  if (stage) { IOFree(stage, stagePages * persist::kBlock); stage = nullptr; }
+   if (isBig) {
+     for (uint64_t k = 0; k < big.count; ++k) IOFree(big.page[k], 4096);
+     if (big.index) IOFree(big.index, (big.capacity ? big.capacity : 1) * sizeof(uint64_t));
+diff --git a/PersistOverlay.h b/PersistOverlay.h
+index a372c84..aceb734 100644
+--- a/PersistOverlay.h
++++ b/PersistOverlay.h
+@@ -44,6 +44,44 @@ inline uint32_t get32 (const uint8_t *p) { uint32_t v = 0; for (int i = 3; i >=
+ inline uint64_t get64 (const uint8_t *p) { uint64_t v = 0; for (int i = 7; i >= 0; --i) v = (v << 8) | p[i]; return v; }
+ 
+ inline uint64_t bitmapBlocks (uint64_t pages) { return (pages + 8ULL * kBlock - 1) / (8ULL * kBlock); }
++constexpr uint32_t kBitmapIoMaxBlocks = 256;   // 1 MiB max transfer per bitmap read/write
++inline uint64_t loadU64 (const uint8_t *p) { uint64_t v; memcpy (&v, p, sizeof (v)); return v; }
++inline bool tailBitsClear (const uint8_t *bits, uint64_t pages, uint64_t bb)
++{
++  const uint64_t totalBytes = bb * kBlock;
++  uint64_t byteAt = pages >> 3;
++  const unsigned bitRem = static_cast<unsigned> (pages & 7);
++  if (bitRem) {
++    if (bits[byteAt] & static_cast<uint8_t> (0xffu << bitRem)) return false;
++    ++byteAt;
++  }
++  while (byteAt < totalBytes && (byteAt & 7)) { if (bits[byteAt++]) return false; }
++  while (byteAt + 8 <= totalBytes) {
++    if (loadU64 (bits + byteAt)) return false;
++    byteAt += 8;
++  }
++  while (byteAt < totalBytes) { if (bits[byteAt++]) return false; }
++  return true;
++}
++inline uint64_t popcountBitmap (const uint8_t *bits, uint64_t pages)
++{
++  uint64_t count = 0;
++  const uint64_t fullWords = pages >> 6;
++  for (uint64_t w = 0; w < fullWords; ++w) count += static_cast<uint64_t> (__builtin_popcountll (loadU64 (bits + w * 8)));
++  const unsigned rem = static_cast<unsigned> (pages & 63);
++  if (rem) count += static_cast<uint64_t> (__builtin_popcountll (loadU64 (bits + fullWords * 8) & ((1ULL << rem) - 1ULL)));
++  return count;
++}
++template <class Ops> inline bool writeBitmapSpan (Ops &ops, uint64_t firstBlock, uint64_t count, const uint8_t *bits)
++{
++  while (count) {
++    const uint32_t run = count > kBitmapIoMaxBlocks ? kBitmapIoMaxBlocks : static_cast<uint32_t> (count);
++    if (!ops.write (1 + firstBlock, run, bits + firstBlock * kBlock)) return false;
++    firstBlock += run;
++    count -= run;
++  }
++  return true;
++}
+ inline uint64_t windowBlocks (uint64_t pages) { return 1 + bitmapBlocks (pages) + pages; }
+ inline uint64_t pageBlock (uint64_t pages, uint64_t index) { return 1 + bitmapBlocks (pages) + index; }
+ 
+@@ -98,10 +136,15 @@ struct Overlay {
+     header = checkHeader (block, pages, seed, &generation);
+     if (header == 0 && reset && !ro) header = 3;   // the caller asked to start over: handled like a stale overlay
+     if (header == 0) {
+-      for (uint64_t b = 0; b < bb; ++b) if (!ops.read (1 + b, 1, bitmap + b * kBlock)) return Open::Failed;
++      for (uint64_t b = 0; b < bb;) {
++        const uint32_t run = (bb - b) > kBitmapIoMaxBlocks ? kBitmapIoMaxBlocks : static_cast<uint32_t> (bb - b);
++        if (!ops.read (1 + b, run, bitmap + b * kBlock)) return Open::Failed;
++        b += run;
++      }
++      __atomic_thread_fence (__ATOMIC_ACQUIRE);
+       // Bits past the last page must be clear, or the loader would read blocks outside the window.
+-      for (uint64_t i = pages; i < bb * 8ULL * kBlock; ++i) if (has (i)) return Open::Failed;
+-      for (uint64_t i = 0; i < pages; ++i) present += has (i);
++      if (!tailBitsClear (bitmap, pages, bb)) return Open::Failed;
++      present = popcountBitmap (bitmap, pages);
+       active = true;
+       return Open::Resumed;
+     }
+@@ -125,10 +168,23 @@ struct Overlay {
+   template <class Ops, class Load> bool forEachPresent (Ops &ops, Load &load, uint8_t *scratch, uint32_t maxRun)
+   {
+     if (!maxRun) return false;
++    __atomic_thread_fence (__ATOMIC_ACQUIRE);
+     for (uint64_t i = 0; i < pages;) {
++      if (!(i & 63)) {
++        while (i + 64 <= pages && !loadU64 (bitmap + (i >> 3))) i += 64;
++        if (i >= pages) break;
++        if (i + 64 <= pages) { i += static_cast<uint64_t> (__builtin_ctzll (loadU64 (bitmap + (i >> 3)))); }
++      }
+       if (!has (i)) { ++i; continue; }
+       uint32_t n = 1;
+-      while (n < maxRun && i + n < pages && has (i + n)) ++n;
++      while (n < maxRun && i + n < pages) {
++        if (!((i + n) & 63) && maxRun - n >= 64 && pages - (i + n) >= 64 && loadU64 (bitmap + ((i + n) >> 3)) == ~0ULL) {
++          n += 64;
++          continue;
++        }
++        if (!has (i + n)) break;
++        ++n;
++      }
+       if (!ops.read (pageBlock (pages, i), n, scratch)) return false;
+       for (uint32_t k = 0; k < n; ++k) if (!load (i + k, scratch + (uint64_t) k * kBlock)) return false;
+       i += n;
+@@ -157,22 +213,33 @@ struct Overlay {
+   {
+     if (readOnly || !active || !count || index >= pages || count > pages - index) return false;
+     uint64_t firstBlock = ~0ULL, lastBlock = 0;
+-    for (uint64_t i = index; i < index + count; ++i) {
+-      if (has (i)) continue;
+-      uint64_t b = i / (8ULL * kBlock);
+-      if (firstBlock == ~0ULL) firstBlock = b;
+-      lastBlock = b;
++    // Single-pass byte-coalesced atomic OR: sets up to 8 contiguous bits per atomic RMW.
++    const uint64_t end = index + count;
++    for (uint64_t i = index; i < end;) {
++      const uint64_t byteIdx = i >> 3;
++      const unsigned startBit = static_cast<unsigned> (i & 7);
++      const uint64_t rem = end - i;
++      const unsigned take = rem < (8u - startBit) ? static_cast<unsigned> (rem) : (8u - startBit);
++      const uint8_t mask = static_cast<uint8_t> (((1u << take) - 1u) << startBit);
++      const uint8_t cur = __atomic_load_n (&bitmap[byteIdx], __ATOMIC_ACQUIRE);
++      if ((cur & mask) != mask) {
++        const uint8_t old = __atomic_fetch_or (&bitmap[byteIdx], mask, __ATOMIC_RELEASE);
++        const uint8_t added = static_cast<uint8_t> (mask & ~old);
++        if (added) {
++          present += static_cast<uint64_t> (__builtin_popcount (added));
++          const uint64_t b = byteIdx / kBlock;
++          if (firstBlock == ~0ULL) firstBlock = b;
++          lastBlock = b;
++        }
++      }
++      i += take;
+     }
+-    // Set the bits only after the pages are written; in write through the bitmap blocks follow before this call returns.
+-    for (uint64_t i = index; i < index + count; ++i)
+-      if (!has (i)) { __atomic_fetch_or (&bitmap[i >> 3], uint8_t (1 << (i & 7)), __ATOMIC_RELEASE); ++present; }
+     if (firstBlock == ~0ULL) return true;
+     if (dirty) {
+       for (uint64_t b = firstBlock; b <= lastBlock; ++b) if (!dirty[b]) { dirty[b] = 1; ++dirtyBlocks; }
+       return true;
+     }
+-    for (uint64_t b = firstBlock; b <= lastBlock; ++b) if (!ops.write (1 + b, 1, bitmap + b * kBlock)) return false;
+-    return true;
++    return writeBitmapSpan (ops, firstBlock, lastBlock - firstBlock + 1, bitmap);
+   }
+ 
+   // Clear the presence bits for a range of pages. The caller serializes this with commits and flushes (bitLock), so `present` and
+@@ -182,13 +249,25 @@ struct Overlay {
+   {
+     if (readOnly || !active || !count || index >= pages || count > pages - index) return false;
+     uint64_t firstBlock = ~0ULL, lastBlock = 0;
+-    for (uint64_t i = index; i < index + count; ++i) {
+-      if (!has (i)) continue;
+-      const uint64_t b = i / (8ULL * kBlock);
+-      if (firstBlock == ~0ULL) firstBlock = b;
+-      lastBlock = b;
+-      __atomic_fetch_and (&bitmap[i >> 3], uint8_t (~(1u << (i & 7))), __ATOMIC_RELEASE);
+-      --present;
++    const uint64_t end = index + count;
++    for (uint64_t i = index; i < end;) {
++      const uint64_t byteIdx = i >> 3;
++      const unsigned startBit = static_cast<unsigned> (i & 7);
++      const uint64_t rem = end - i;
++      const unsigned take = rem < (8u - startBit) ? static_cast<unsigned> (rem) : (8u - startBit);
++      const uint8_t mask = static_cast<uint8_t> (((1u << take) - 1u) << startBit);
++      const uint8_t cur = __atomic_load_n (&bitmap[byteIdx], __ATOMIC_ACQUIRE);
++      if (cur & mask) {
++        const uint8_t old = __atomic_fetch_and (&bitmap[byteIdx], static_cast<uint8_t> (~mask), __ATOMIC_RELEASE);
++        const uint8_t cleared = static_cast<uint8_t> (old & mask);
++        if (cleared) {
++          present -= static_cast<uint64_t> (__builtin_popcount (cleared));
++          const uint64_t b = byteIdx / kBlock;
++          if (firstBlock == ~0ULL) firstBlock = b;
++          lastBlock = b;
++        }
++      }
++      i += take;
+     }
+     if (firstBlock == ~0ULL) return true;
+     if (!durable) {
+@@ -198,8 +277,7 @@ struct Overlay {
+       }
+       return true;
+     }
+-    for (uint64_t b = firstBlock; b <= lastBlock; ++b)
+-      if (!ops.write (1 + b, 1, bitmap + b * kBlock)) return false;
++    if (!writeBitmapSpan (ops, firstBlock, lastBlock - firstBlock + 1, bitmap)) return false;
+     if (!ops.sync ()) return false;
+     if (dirty) {
+       for (uint64_t b = firstBlock; b <= lastBlock; ++b)
+@@ -219,10 +297,13 @@ struct Overlay {
+     if (!dirty || !dirtyBlocks) return true;
+     const uint64_t bb = bitmapBlocks (pages);
+     uint64_t written = 0;
+-    for (uint64_t b = 0; b < bb; ++b) {
+-      if (!dirty[b]) continue;
+-      if (!ops.write (1 + b, 1, bitmap + b * kBlock)) return false;
+-      ++written;
++    for (uint64_t b = 0; b < bb;) {
++      if (!dirty[b]) { ++b; continue; }
++      uint64_t run = 1;
++      while (b + run < bb && dirty[b + run] && run < kBitmapIoMaxBlocks) ++run;
++      if (!ops.write (1 + b, static_cast<uint32_t> (run), bitmap + b * kBlock)) return false;
++      written += run;
++      b += run;
+     }
+     if (!ops.sync ()) return false;
+     memset (dirty, 0, bb);
+diff --git a/SeedDisk.h b/SeedDisk.h
+index 5f5d374..9f331ab 100644
+--- a/SeedDisk.h
++++ b/SeedDisk.h
+@@ -12,6 +12,7 @@ struct SeedDisk {
+   uint64_t *index = nullptr;       // capacity entries, ascending, count used
+   uint8_t **page = nullptr;
+   const uint8_t *find(uint64_t i) const {
++    if (!count || i < index[0] || i > index[count - 1]) return nullptr;
+     uint64_t lo = 0, hi = count;
+     while (lo < hi) {
+       uint64_t mid = lo + (hi - lo) / 2;
+@@ -29,10 +30,7 @@ static bool seedCountNonzero(const uint8_t *p, uint64_t n, uint64_t *pages) {
+   for (uint64_t i = 0; i < count; ++i) {
+     uint64_t len = ramU64(p + 40 + i * 16);
+     for (uint64_t j = 0; j < len; j += 4096) {
+-      const uint8_t *src = p + cursor + j;
+-      uint8_t any = 0;
+-      for (unsigned k = 0; k < 4096; ++k) any |= src[k];
+-      if (any) ++total;
++      if (ramPageNonzero(p + cursor + j)) ++total;
+     }
+     cursor += len;
+   }
+@@ -49,9 +47,7 @@ template<class Ops> static bool seedImportSparse(SeedDisk &d, const uint8_t *p,
+     uint64_t at = ramU64(p + 32 + i * 16), len = ramU64(p + 40 + i * 16);
+     for (uint64_t j = 0; j < len; j += 4096) {
+       const uint8_t *src = p + cursor + j;
+-      uint8_t any = 0;
+-      for (unsigned k = 0; k < 4096; ++k) any |= src[k];
+-      if (!any) continue;
++      if (!ramPageNonzero(src)) continue;
+       if (d.count >= d.capacity) return false;
+       uint8_t *copy = ops.allocate();
+       if (!copy) return false;
+diff --git a/SparseDisk.h b/SparseDisk.h
+index 20cd248..f4cdc08 100644
+--- a/SparseDisk.h
++++ b/SparseDisk.h
+@@ -10,6 +10,12 @@ struct RamSparseDisk {
+ };
+ static uint32_t ramU32(const uint8_t *p){uint32_t v;memcpy(&v,p,4);return v;}
+ static uint64_t ramU64(const uint8_t *p){uint64_t v;memcpy(&v,p,8);return v;}
++static inline bool ramPageNonzero(const uint8_t *src) {
++  for (unsigned off = 0; off < 4096; off += 32) {
++    if (ramU64(src + off) | ramU64(src + off + 8) | ramU64(src + off + 16) | ramU64(src + off + 24)) return true;
++  }
++  return false;
++}
+ static bool ramPackedLayout(const uint8_t *p,uint64_t n,uint64_t *logical) {
+   if(!p || n<32 || n>0x10000000 || memcmp(p,"DBRDISK1",8) || ramU32(p+8)!=1 || ramU32(p+12)!=4096)return false;
+   uint64_t size=ramU64(p+16),count=ramU64(p+24),end=0;
+@@ -29,9 +35,8 @@ template<class Ops> static bool ramSparseImport(RamSparseDisk &d,const uint8_t *
+   for(uint64_t i=0;i<count;++i){
+     uint64_t at=ramU64(p+32+i*16),len=ramU64(p+40+i*16);
+     for(uint64_t j=0;j<len;j+=4096){
+-      const uint8_t *src=p+cursor+j;uint8_t any=0;
+-      for(unsigned k=0;k<4096;++k)any|=src[k];
+-      if(!any)continue;
++      const uint8_t *src=p+cursor+j;
++      if(!ramPageNonzero(src))continue;
+       uint8_t *page=ops.allocate();if(!page)return false;
+       memcpy(page,src,4096);d.pages[(at+j)/4096]=page;d.resident+=4096;
+     }

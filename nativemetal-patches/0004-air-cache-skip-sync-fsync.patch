@@ -1,0 +1,35 @@
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index 11a37d9..f114236 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -926,8 +926,10 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
+         }
+     }
+ 
++    const char *cache_fsync_env = std::getenv("NATIVE_METAL_AIR_CACHE_FSYNC");
++    const bool cache_fsync = (cache_fsync_env != nullptr && std::strcmp(cache_fsync_env, "1") == 0);
+     const bool wrote = write_all(fd, file_buf.data(), file_buf.size());
+-    const bool synced = wrote && fsync_fd(fd);
++    const bool synced = wrote && (!cache_fsync || fsync_fd(fd));
+     const bool closed = (::close(fd) == 0);
+     if (!synced || !closed) {
+         (void)::unlink(tmp_path.c_str());
+@@ -939,11 +941,13 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
+         return NM_AIR_CACHE_ERR_IO;
+     }
+ 
+-    // Best-effort parent directory fsync for crash durability
+-    const int dfd = ::open(sub.c_str(), O_RDONLY);
+-    if (dfd >= 0) {
+-        (void)::fsync(dfd);
+-        (void)::close(dfd);
++    if (cache_fsync) {
++        // Best-effort parent directory fsync for crash durability
++        const int dfd = ::open(sub.c_str(), O_RDONLY);
++        if (dfd >= 0) {
++            (void)::fsync(dfd);
++            (void)::close(dfd);
++        }
+     }
+     return NM_AIR_CACHE_STORED;
+ }

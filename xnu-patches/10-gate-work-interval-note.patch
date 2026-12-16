@@ -1,0 +1,39 @@
+diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
+index 7847781..d001947 100644
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -41,16 +41,33 @@
+ #include <sys/proc.h>
+ #include <sys/sysctl.h>
+ #include <kern/policy_internal.h>
++#include <pexpert/pexpert.h>
+ 
+ /* Board bring-up diagnostic: the last work-interval CREATE2 results, read by the boot-progress banner. */
+ char native_wi_log[4][100];
+ volatile unsigned native_wi_count;
++static int native_wi_trace = -1;
+ static void
+ native_wi_note(const char *what, int error, int kret, uint32_t flags)
+ {
+ 	char name[20];
++	unsigned slot;
++	int trace = __atomic_load_n(&native_wi_trace, __ATOMIC_RELAXED);
++
++	if (trace < 0) {
++		int value = 0;
++		if (PE_parse_boot_argn("wi-trace", &value, sizeof(value)) && value != 0) {
++			trace = 1;
++		} else {
++			trace = 0;
++		}
++		__atomic_store_n(&native_wi_trace, trace, __ATOMIC_RELAXED);
++	}
++	if (trace == 0) {
++		return;
++	}
+ 	proc_selfname(name, sizeof(name));
+-	unsigned slot = native_wi_count++ % 4;
++	slot = native_wi_count++ % 4;
+ 	snprintf(native_wi_log[slot], sizeof(native_wi_log[slot]), "WI#%u p%d %s %s err=%d kret=%d flags=%x app=%d",
+ 	    native_wi_count, proc_selfpid(), name, what, error, kret, flags, (int)task_is_app(current_task()));
+ }

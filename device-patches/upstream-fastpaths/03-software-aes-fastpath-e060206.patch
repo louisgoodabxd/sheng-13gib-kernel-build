@@ -1,0 +1,311 @@
+diff --git a/NativeAES.cpp b/NativeAES.cpp
+index d2cf23d..5dc29cb 100644
+--- a/NativeAES.cpp
++++ b/NativeAES.cpp
+@@ -32,10 +32,30 @@ volatile uint64_t native_aes_bytes = 0, native_aes_ticks = 0;
+ // /chosen/unique-chip-id (NativeAESSoftwareKeysOnly = true). Shared GID selectors (such as 0x8a1, parent 1001) and raw hardware keys
+ // stay unsupported and record native_aes_last_unsupported_selector.
+ enum : uint32_t { kFairPlayLocalKeySelector = 0x899, kNonceEntangleSelector = 0x8a4 };
++static constexpr size_t kSmallStackBounceBytes = 256;
++static constexpr size_t kBulkBounceCapBytes = 16384;
++static constexpr size_t kFallbackBounceBytes = 4096;
++static constexpr size_t kDirectKernelChunkBytes = 1048576;
+ static const char kFairPlayKeyLabel[] = "UniXNU software AES key 0x899";
+ static const char kNonceKeyLabel[] = "UniXNU software AES key 0x8a4";
++
++// /chosen/unique-chip-id is immutable hardware identity after boot; cache it and its two derived 128-bit keys lock-free
++// to avoid IORegistry traversal, locking, object retain/release, and SHA-256 on every FairPlay/Image4 call.
++struct CachedDerivedKey {
++  uint32_t state;  // 0 = uninitialized, 1 = populating, 2 = ready
++  unsigned char bytes[16];
++};
++static uint32_t gChipIdState = 0;
++static uint64_t gCachedChipId = 0;
++static CachedDerivedKey gFairPlayKeyCache = {0, {}};
++static CachedDerivedKey gNonceKeyCache = {0, {}};
++
+ static bool readUniqueChipId(uint64_t *chipOut)
+ {
++  if (__builtin_expect(__atomic_load_n(&gChipIdState, __ATOMIC_ACQUIRE) == 2U, 1)) {
++    if (chipOut) *chipOut = gCachedChipId;
++    return true;
++  }
+   uint64_t chip = 0;
+   if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+     OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
+@@ -43,11 +63,23 @@ static bool readUniqueChipId(uint64_t *chipOut)
+     chosen->release();
+   }
+   if (!chip) return false;
++  uint32_t expected = 0;
++  if (__atomic_compare_exchange_n(&gChipIdState, &expected, 1U, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++    gCachedChipId = chip;
++    __atomic_store_n(&gChipIdState, 2U, __ATOMIC_RELEASE);
++  }
+   if (chipOut) *chipOut = chip;
+   return true;
+ }
+-static bool derivedDeviceKey(const char *label, size_t labelBytes, IOAESKeyData *out)
++
++static bool derivedDeviceKey(const char *label, size_t labelBytes, CachedDerivedKey *cache, IOAESKeyData *out)
+ {
++  if (__builtin_expect(__atomic_load_n(&cache->state, __ATOMIC_ACQUIRE) == 2U, 1)) {
++    memset(out, 0, sizeof(*out));
++    out->bits = 128;
++    memcpy(out->bytes, cache->bytes, 16);
++    return true;
++  }
+   uint64_t chip = 0;
+   if (!readUniqueChipId(&chip)) return false;
+   unsigned char digest[SHA256_DIGEST_LENGTH];
+@@ -56,6 +88,11 @@ static bool derivedDeviceKey(const char *label, size_t labelBytes, IOAESKeyData
+   SHA256_Update(&context, label, labelBytes);
+   SHA256_Update(&context, &chip, sizeof(chip));
+   SHA256_Final(digest, &context);
++  uint32_t expected = 0;
++  if (__atomic_compare_exchange_n(&cache->state, &expected, 1U, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++    memcpy(cache->bytes, digest, 16);
++    __atomic_store_n(&cache->state, 2U, __ATOMIC_RELEASE);
++  }
+   memset(out, 0, sizeof(*out));
+   out->bits = 128;
+   memcpy(out->bytes, digest, 16);
+@@ -89,25 +126,69 @@ public:
+ };
+ OSDefineMetaClassAndStructors(NativeAES, IOAESAccelerator)
+ 
++// Expand the AES round keys once per request instead of once per 4 KiB chunk, preserving registered corecrypto modes
++// and unconditionally scrubbing round-key material on scope exit.
++struct AesKeySession {
++  union { aes_encrypt_ctx encrypt; aes_decrypt_ctx decrypt; } context;
++  IOAESOperation operation;
++
++  int init(const IOAESKeyData &key, IOAESOperation op)
++  {
++    operation = op;
++    if (op == IOAESDecrypt) {
++      return aes_decrypt_key(key.bytes, key.bits / 8, &context.decrypt);
++    }
++    return aes_encrypt_key(key.bytes, key.bits / 8, &context.encrypt);
++  }
++
++  int run(const unsigned char *input, unsigned char *output, size_t bytes, unsigned char iv[16])
++  {
++    unsigned char nextIV[16];
++    int result;
++    if (operation == IOAESDecrypt) {
++      memcpy(nextIV, input + bytes - 16, 16);
++      result = aes_decrypt_cbc(input, iv, static_cast<unsigned>(bytes / 16), output, &context.decrypt);
++    } else {
++      result = aes_encrypt_cbc(input, iv, static_cast<unsigned>(bytes / 16), output, &context.encrypt);
++      if (!result) memcpy(nextIV, output + bytes - 16, 16);
++    }
++    if (!result) memcpy(iv, nextIV, 16);
++    cc_clear(sizeof(nextIV), nextIV);
++    return result;
++  }
++
++  ~AesKeySession()
++  {
++    cc_clear(sizeof(context), &context);
++  }
++};
++
++static IOReturn resolveAesRequest(IOAESKeyData *&key, IOAESKeyData &derived, IOAESOperation operation)
++{
++  if (key->selector == kNonceEntangleSelector && key->bits == 128 &&
++      derivedDeviceKey(kNonceKeyLabel, sizeof(kNonceKeyLabel), &gNonceKeyCache, &derived)) {
++    __atomic_fetch_add(&native_aes_nonce_key_uses, 1, __ATOMIC_RELAXED);
++    key = &derived;
++  } else if (key->selector == kFairPlayLocalKeySelector && key->bits == 128 &&
++             derivedDeviceKey(kFairPlayKeyLabel, sizeof(kFairPlayKeyLabel), &gFairPlayKeyCache, &derived)) {
++    __atomic_fetch_add(&native_aes_fairplay_key_uses, 1, __ATOMIC_RELAXED);
++    key = &derived;
++  }
++  if (key->selector || (operation != IOAESEncrypt && operation != IOAESDecrypt)) {
++    if (key->selector) __atomic_store_n(&native_aes_last_unsupported_selector, key->selector, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&native_aes_unsupported_key, 1, __ATOMIC_RELAXED);
++    return kIOReturnUnsupported;
++  }
++  return kIOReturnSuccess;
++}
++
+ // No padding, hidden device keys, or change to the registered corecrypto modes.
+ static int cbc(const unsigned char *input, unsigned char *output, size_t bytes,
+                unsigned char iv[16], const IOAESKeyData &key, IOAESOperation operation)
+ {
+-  union { aes_encrypt_ctx encrypt; aes_decrypt_ctx decrypt; } context;
+-  unsigned char nextIV[16];
+-  int result;
+-  if (operation == IOAESDecrypt) {
+-    memcpy(nextIV, input + bytes - 16, 16);
+-    result = aes_decrypt_key(key.bytes, key.bits / 8, &context.decrypt);
+-    if (!result) result = aes_decrypt_cbc(input, iv, static_cast<unsigned>(bytes / 16), output, &context.decrypt);
+-  } else {
+-    result = aes_encrypt_key(key.bytes, key.bits / 8, &context.encrypt);
+-    if (!result) result = aes_encrypt_cbc(input, iv, static_cast<unsigned>(bytes / 16), output, &context.encrypt);
+-    if (!result) memcpy(nextIV, output + bytes - 16, 16);
+-  }
+-  if (!result) memcpy(iv, nextIV, 16);
+-  cc_clear(sizeof(context), &context);
+-  cc_clear(sizeof(nextIV), nextIV);
++  AesKeySession session;
++  int result = session.init(key, operation);
++  if (!result) result = session.run(input, output, bytes, iv);
+   return result;
+ }
+ 
+@@ -210,47 +291,54 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
+     IOAESKeyData *data;
+     ~DerivedKeyScrubber() { cc_clear(sizeof(*data), data); }
+   } derivedScrubber{&derived};
+-  if (key->selector == kNonceEntangleSelector && key->bits == 128 &&
+-      derivedDeviceKey(kNonceKeyLabel, sizeof(kNonceKeyLabel), &derived)) {
+-    __atomic_fetch_add(&native_aes_nonce_key_uses, 1, __ATOMIC_RELAXED);
+-    key = &derived;
+-  } else if (key->selector == kFairPlayLocalKeySelector && key->bits == 128 &&
+-             derivedDeviceKey(kFairPlayKeyLabel, sizeof(kFairPlayKeyLabel), &derived)) {
+-    __atomic_fetch_add(&native_aes_fairplay_key_uses, 1, __ATOMIC_RELAXED);
+-    key = &derived;
+-  }
+-  if (key->selector || (operation != IOAESEncrypt && operation != IOAESDecrypt)) {
+-    if (key->selector) __atomic_store_n(&native_aes_last_unsupported_selector, key->selector, __ATOMIC_RELAXED);
+-    __atomic_fetch_add(&native_aes_unsupported_key, 1, __ATOMIC_RELAXED);
+-    return kIOReturnUnsupported;
+-  }
++  IOReturn keyStatus = resolveAesRequest(key, derived, operation);
++  if (keyStatus != kIOReturnSuccess) return keyStatus;
+   if (inputOffset > input->getLength() || bytes > input->getLength() - inputOffset ||
+       outputOffset > output->getLength() || bytes > output->getLength() - outputOffset) return kIOReturnBadArgument;
+   const uint64_t entered = mach_absolute_time();
+-  unsigned char *buffer = static_cast<unsigned char *>(IOMalloc(4096));
+-  if (!buffer) return kIOReturnNoMemory;
++  unsigned char stackBuffer[kSmallStackBounceBytes];
++  unsigned char *buffer = stackBuffer;
++  size_t bufferCap = static_cast<size_t>(bytes);
++  bool heapAllocated = false;
++  if (bytes > kSmallStackBounceBytes) {
++    bufferCap = bytes > kBulkBounceCapBytes ? kBulkBounceCapBytes : static_cast<size_t>(bytes);
++    buffer = static_cast<unsigned char *>(IOMalloc(bufferCap));
++    if (!buffer && bufferCap > kFallbackBounceBytes) {
++      bufferCap = kFallbackBounceBytes;
++      buffer = static_cast<unsigned char *>(IOMalloc(bufferCap));
++    }
++    if (!buffer) return kIOReturnNoMemory;
++    heapAllocated = true;
++  }
+   IOReturn result = input->prepare();
+   if (result) {
+-    IOFree(buffer, 4096);
++    if (heapAllocated) IOFree(buffer, bufferCap);
+     return result;
+   }
+   result = output->prepare();
+   if (result) {
+     input->complete();
+-    IOFree(buffer, 4096);
++    if (heapAllocated) IOFree(buffer, bufferCap);
+     return result;
+   }
+   unsigned char chaining[16];
+   memcpy(chaining, iv->bytes, 16);
+-  for (unsigned long long done = 0; done < bytes; ) {
+-    size_t count = static_cast<size_t>(bytes - done > 4096 ? 4096 : bytes - done);
+-    if (input->readBytes(inputOffset + done, buffer, count) != count ||
+-        cbc(buffer, buffer, count, chaining, *key, operation) ||
+-        output->writeBytes(outputOffset + done, buffer, count) != count) {
++  {
++    AesKeySession session;
++    if (session.init(*key, operation)) {
+       result = kIOReturnIOError;
+-      break;
++    } else {
++      for (unsigned long long done = 0; done < bytes; ) {
++        size_t count = static_cast<size_t>(bytes - done > bufferCap ? bufferCap : bytes - done);
++        if (input->readBytes(inputOffset + done, buffer, count) != count ||
++            session.run(buffer, buffer, count, chaining) ||
++            output->writeBytes(outputOffset + done, buffer, count) != count) {
++          result = kIOReturnIOError;
++          break;
++        }
++        done += count;
++      }
+     }
+-    done += count;
+   }
+   if (!result) {
+     memcpy(iv->bytes, chaining, 16);
+@@ -258,8 +346,8 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
+     __atomic_fetch_add(&native_aes_bytes, bytes, __ATOMIC_RELAXED);
+     __atomic_fetch_add(&native_aes_ticks, mach_absolute_time() - entered, __ATOMIC_RELAXED);
+   }
+-  cc_clear(4096, buffer);
+-  IOFree(buffer, 4096);
++  cc_clear(bufferCap, buffer);
++  if (heapAllocated) IOFree(buffer, bufferCap);
+   cc_clear(sizeof(chaining), chaining);
+   output->complete();
+   input->complete();
+@@ -275,6 +363,62 @@ IOReturn NativeAES::performAES(void *input, void *output, task_t task, unsigned
+                               IOAESCompletion callback, void *refcon)
+ {
+   if (!task || !input || !output || !bytes) return kIOReturnBadArgument;
++  if (task == kernel_task) {
++    if (!key || !iv || (bytes & 15) ||
++        (key->bits != 128 && key->bits != 192 && key->bits != 256)) return kIOReturnBadArgument;
++    const uintptr_t inAddr = reinterpret_cast<uintptr_t>(input);
++    const uintptr_t outAddr = reinterpret_cast<uintptr_t>(output);
++    const uintptr_t kMaxPtr = ~static_cast<uintptr_t>(0);
++    if (bytes > kMaxPtr || inAddr > kMaxPtr - bytes || outAddr > kMaxPtr - bytes) {
++      return kIOReturnBadArgument;
++    }
++    const bool directSafe = (input == output) ||
++        (inAddr < outAddr ? (outAddr - inAddr) >= bytes : (inAddr - outAddr) >= bytes);
++    if (__builtin_expect(directSafe, 1)) {
++      IOAESKeyData derived = {};
++      struct DerivedKeyScrubber {
++        IOAESKeyData *data;
++        ~DerivedKeyScrubber() { cc_clear(sizeof(*data), data); }
++      } derivedScrubber{&derived};
++      IOReturn keyStatus = resolveAesRequest(key, derived, operation);
++      if (keyStatus != kIOReturnSuccess) return keyStatus;
++      const uint64_t entered = mach_absolute_time();
++      unsigned char chaining[16];
++      memcpy(chaining, iv->bytes, 16);
++      IOReturn result = kIOReturnSuccess;
++      {
++        AesKeySession session;
++        if (session.init(*key, operation)) {
++          result = kIOReturnIOError;
++        } else {
++          const unsigned char *src = static_cast<const unsigned char *>(input);
++          unsigned char *dst = static_cast<unsigned char *>(output);
++          for (unsigned long long done = 0; done < bytes; ) {
++            size_t count = static_cast<size_t>(bytes - done > kDirectKernelChunkBytes
++                                                   ? kDirectKernelChunkBytes
++                                                   : bytes - done);
++            if (session.run(src + done, dst + done, count, chaining)) {
++              result = kIOReturnIOError;
++              break;
++            }
++            done += count;
++          }
++        }
++      }
++      if (!result) {
++        memcpy(iv->bytes, chaining, 16);
++        __atomic_fetch_add(&native_aes_completed, 1, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&native_aes_bytes, bytes, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&native_aes_ticks, mach_absolute_time() - entered, __ATOMIC_RELAXED);
++      }
++      cc_clear(sizeof(chaining), chaining);
++      if (callback) {
++        callback(refcon, result);
++        return kIOReturnSuccess;
++      }
++      return result;
++    }
++  }
+   IOMemoryDescriptor *source = IOMemoryDescriptor::withAddressRange(
+       reinterpret_cast<mach_vm_address_t>(input), bytes, kIODirectionOut, task);
+   IOMemoryDescriptor *destination = IOMemoryDescriptor::withAddressRange(

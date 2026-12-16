@@ -1,0 +1,392 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 973604d..303aece 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3104,24 +3104,86 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+ 
+ - (void)_reapPendingSharedTransientBos {
+     if (!_dev || !_hasPendingSharedTransientBos.load(std::memory_order_acquire)) return;
+-    std::vector<std::pair<NmV2ResourceInfo, uint64_t>> batch;
++    struct ReapScratch {
++        std::vector<std::pair<NmV2ResourceInfo, uint64_t>> batch;
++        std::vector<std::pair<NmV2ResourceInfo, uint64_t>> ready;
++        std::vector<std::pair<NmV2ResourceInfo, uint64_t>> stillBusy;
++        std::vector<NmV2ResourceInfo> toDestroy;
++        std::vector<uint64_t> bIds;
++        std::vector<uint32_t> bGens;
++        std::vector<uint16_t> bKinds;
++        std::vector<uint16_t> bFlags;
++        std::vector<uint32_t> bReuse;
++        void clear() {
++            batch.clear();
++            ready.clear();
++            stillBusy.clear();
++            toDestroy.clear();
++            bIds.clear();
++            bGens.clear();
++            bKinds.clear();
++            bFlags.clear();
++            bReuse.clear();
++        }
++        void trim() {
++            if (batch.capacity() > 256) {
++                std::vector<std::pair<NmV2ResourceInfo, uint64_t>>().swap(batch);
++            }
++            if (ready.capacity() > 256) {
++                std::vector<std::pair<NmV2ResourceInfo, uint64_t>>().swap(ready);
++            }
++            if (stillBusy.capacity() > 256) {
++                std::vector<std::pair<NmV2ResourceInfo, uint64_t>>().swap(stillBusy);
++            }
++            if (toDestroy.capacity() > 256) {
++                std::vector<NmV2ResourceInfo>().swap(toDestroy);
++            }
++            if (bIds.capacity() > 256) {
++                std::vector<uint64_t>().swap(bIds);
++            }
++            if (bGens.capacity() > 256) {
++                std::vector<uint32_t>().swap(bGens);
++            }
++            if (bKinds.capacity() > 256) {
++                std::vector<uint16_t>().swap(bKinds);
++            }
++            if (bFlags.capacity() > 256) {
++                std::vector<uint16_t>().swap(bFlags);
++            }
++            if (bReuse.capacity() > 256) {
++                std::vector<uint32_t>().swap(bReuse);
++            }
++        }
++    };
++    static thread_local ReapScratch scratch;
++    scratch.clear();
++    bool gotBatch = false;
+     NMV2_LOCK(self) {
+-        if (_pendingSharedTransientBos.empty()) {
+-            _hasPendingSharedTransientBos.store(false, std::memory_order_release);
+-            return;
++        if (!_pendingSharedTransientBos.empty()) {
++            scratch.batch.swap(_pendingSharedTransientBos);
++            gotBatch = true;
+         }
+-        batch.swap(_pendingSharedTransientBos);
+         _hasPendingSharedTransientBos.store(false, std::memory_order_release);
+     }
+-    std::vector<std::pair<NmV2ResourceInfo, uint64_t>> ready;
+-    std::vector<std::pair<NmV2ResourceInfo, uint64_t>> stillBusy;
+-    std::vector<NmV2ResourceInfo> toDestroy;
++    if (!gotBatch) {
++        scratch.trim();
++        return;
++    }
++    auto &batch = scratch.batch;
++    auto &ready = scratch.ready;
++    auto &stillBusy = scratch.stillBusy;
++    auto &toDestroy = scratch.toDestroy;
+     const size_t nBatch = batch.size();
+-    std::vector<uint64_t> bIds(nBatch);
+-    std::vector<uint32_t> bGens(nBatch);
+-    std::vector<uint16_t> bKinds(nBatch);
+-    std::vector<uint16_t> bFlags(nBatch);
+-    std::vector<uint32_t> bReuse(nBatch, 0u);
++    auto &bIds = scratch.bIds;
++    auto &bGens = scratch.bGens;
++    auto &bKinds = scratch.bKinds;
++    auto &bFlags = scratch.bFlags;
++    auto &bReuse = scratch.bReuse;
++    bIds.resize(nBatch);
++    bGens.resize(nBatch);
++    bKinds.resize(nBatch);
++    bFlags.resize(nBatch);
++    bReuse.assign(nBatch, 0u);
+     for (size_t i = 0; i < nBatch; ++i) {
+         bIds[i] = batch[i].first.token_id;
+         bGens[i] = batch[i].first.token_generation;
+@@ -3189,6 +3251,7 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+     if (recycleDeadline != 0ULL) {
+         [self _scheduleIoSurfaceSweepForDeadlineNs:recycleDeadline];
+     }
++    scratch.trim();
+ }
+ 
+ - (void)_purgeTransientBoPool {
+@@ -27689,18 +27752,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         resolveDesc.store_action = NM_STORE_ACTION_STORE;
+         resolvePtr = &resolveDesc;
+ 
+-        std::vector<NMV2CmdPhysAccess> acc;
+-        nm_v2_append_texture_accesses(acc, rtex, YES);
++        _scratchPhysAcc.clear();
++        nm_v2_append_texture_accesses(_scratchPhysAcc, rtex, YES);
+         if (mapped == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
+-            nm_v2_append_texture_accesses(acc, ctex, YES);
++            nm_v2_append_texture_accesses(_scratchPhysAcc, ctex, YES);
+         }
+-        if (![_cmdBuf _recordCommandAccesses:acc allowSplit:NO outDidSplit:nullptr]) {
++        if (![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) {
+             return;
+         }
+     } else if (mapped == NM_STORE_ACTION_STORE) {
+-        std::vector<NMV2CmdPhysAccess> acc;
+-        nm_v2_append_texture_accesses(acc, ctex, YES);
+-        if (![_cmdBuf _recordCommandAccesses:acc allowSplit:NO outDidSplit:nullptr]) {
++        _scratchPhysAcc.clear();
++        nm_v2_append_texture_accesses(_scratchPhysAcc, ctex, YES);
++        if (![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) {
+             return;
+         }
+     }
+@@ -27745,9 +27808,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         return;
+     }
+     if (mapped == NM_STORE_ACTION_STORE) {
+-        std::vector<NMV2CmdPhysAccess> acc;
+-        nm_v2_append_texture_accesses(acc, _depthAttachment, YES);
+-        if (![_cmdBuf _recordCommandAccesses:acc allowSplit:NO outDidSplit:nullptr]) {
++        _scratchPhysAcc.clear();
++        nm_v2_append_texture_accesses(_scratchPhysAcc, _depthAttachment, YES);
++        if (![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) {
+             return;
+         }
+     }
+@@ -27787,9 +27850,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         return;
+     }
+     if (mapped == NM_STORE_ACTION_STORE) {
+-        std::vector<NMV2CmdPhysAccess> acc;
+-        nm_v2_append_texture_accesses(acc, _stencilAttachment, YES);
+-        if (![_cmdBuf _recordCommandAccesses:acc allowSplit:NO outDidSplit:nullptr]) {
++        _scratchPhysAcc.clear();
++        nm_v2_append_texture_accesses(_scratchPhysAcc, _stencilAttachment, YES);
++        if (![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) {
+             return;
+         }
+     }
+@@ -29655,9 +29718,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                 return;
+             }
+             if (!memoSafe) {
+-                std::vector<NMV2CmdPhysAccess> acc;
+-                nm_v2_append_buffer_subrange_access(acc, b, 0ULL, (uint64_t)b->_length, isWriteBool);
+-                if (![_cmdBuf _recordCommandAccesses:acc allowSplit:NO outDidSplit:nullptr]) return;
++                _scratchPhysAcc.clear();
++                nm_v2_append_buffer_subrange_access(_scratchPhysAcc, b, 0ULL, (uint64_t)b->_length, isWriteBool);
++                if (![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) return;
+             }
+             const int32_t rc = nm_v2_batch_use_resource(
+                 _cmdBuf->_batch, b->_res.token_id, b->_res.token_generation,
+@@ -29697,9 +29760,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                 return;
+             }
+             if (!memoSafe) {
+-                std::vector<NMV2CmdPhysAccess> acc;
+-                nm_v2_append_texture_accesses(acc, t, isWriteBool);
+-                if (![_cmdBuf _recordCommandAccesses:acc allowSplit:NO outDidSplit:nullptr]) return;
++                _scratchPhysAcc.clear();
++                nm_v2_append_texture_accesses(_scratchPhysAcc, t, isWriteBool);
++                if (![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) return;
+             }
+             const int32_t rc = nm_v2_batch_use_resource(
+                 _cmdBuf->_batch, t->_res.token_id, t->_res.token_generation,
+@@ -30034,10 +30097,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                         ? (uint64_t)c.src->_layerSizeBytes : ((uint64_t)d32L.layer_size + (uint64_t)s8L.layer_size);
+                     const uint64_t dstSliceStride = c.dst->_layerSizeBytes
+                         ? (uint64_t)c.dst->_layerSizeBytes : ((uint64_t)d32L.layer_size + (uint64_t)s8L.layer_size);
+-                    std::vector<NMV2CmdPhysAccess> acc;
+-                    nm_v2_append_texture_accesses(acc, c.src, NO);
+-                    nm_v2_append_texture_accesses(acc, c.dst, YES);
+-                    if (![_cmdBuf _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) {
++                    _scratchPhysAcc.clear();
++                    nm_v2_append_texture_accesses(_scratchPhysAcc, c.src, NO);
++                    nm_v2_append_texture_accesses(_scratchPhysAcc, c.dst, YES);
++                    if (![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:YES outDidSplit:nullptr]) {
+                         continue;
+                     }
+                     [_cmdBuf->_retainedObjects addObject:c.src];
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 7aff4d4..8a7e332 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -583,13 +583,6 @@ impl NmV2Device {
+ 
+     /// Returns a frozen (or abandoned) plan to the pool (reset runs outside `d.inner`).
+     fn checkin_plan(&self, mut plan: CommandPlan) {
+-        let should_keep = match self.batch_pools.lock() {
+-            Ok(bp) => bp.plan_pool.len() < MAX_POOLED_PLANS,
+-            Err(_) => false,
+-        };
+-        if !should_keep {
+-            return;
+-        }
+         plan.reset_for_reuse(0, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS);
+         if let Ok(mut bp) = self.batch_pools.lock() {
+             if bp.plan_pool.len() < MAX_POOLED_PLANS {
+@@ -598,35 +591,53 @@ impl NmV2Device {
+         }
+     }
+ 
+-    fn checkout_wire_buf(&self) -> Vec<u8> {
++    fn checkout_submit_scratch(&self) -> (Vec<u8>, metal_plan::PreparedVecs) {
+         match self.batch_pools.lock() {
+-            Ok(mut bp) => bp.wire_buf_pool.pop().unwrap_or_default(),
+-            Err(_) => Vec::new(),
++            Ok(mut bp) => (
++                bp.wire_buf_pool.pop().unwrap_or_default(),
++                bp.prepared_vecs_pool.pop().unwrap_or_default(),
++            ),
++            Err(_) => (Vec::new(), metal_plan::PreparedVecs::default()),
+         }
+     }
+ 
+-    fn checkin_wire_buf(&self, mut buf: Vec<u8>) {
+-        if buf.capacity() > 0 && buf.capacity() <= MAX_POOLED_WIRE_BUF_CAP {
+-            buf.clear();
+-            if let Ok(mut bp) = self.batch_pools.lock() {
+-                if bp.wire_buf_pool.len() < MAX_POOLED_WIRE_BUFS {
+-                    bp.wire_buf_pool.push(buf);
++    fn checkin_submit_scratch(
++        &self,
++        mut wire_buf: Vec<u8>,
++        prepared_vecs: Option<metal_plan::PreparedVecs>,
++    ) {
++        let keep_wire = wire_buf.capacity() > 0 && wire_buf.capacity() <= MAX_POOLED_WIRE_BUF_CAP;
++        if keep_wire {
++            wire_buf.clear();
++        }
++        // Only real checked-out scratch with allocated capacity may enter the small (4-slot)
++        // preparse-vec pool; a fresh all-zero `PreparedVecs::default()` reports
++        // `fits_pool_budget() == true` and would evict warmed entries.
++        let mut pooled_vecs = match prepared_vecs {
++            Some(mut vecs) => {
++                let has_capacity = vecs.resources.capacity() > 0
++                    || vecs.pending_cache_prep.capacity() > 0
++                    || vecs.commands.capacity() > 0
++                    || vecs.relocs.capacity() > 0
++                    || vecs.fences.capacity() > 0
++                    || vecs.payload.capacity() > 0;
++                if has_capacity && vecs.fits_pool_budget() {
++                    vecs.clear_for_pool();
++                    Some(vecs)
++                } else {
++                    None
+                 }
+             }
++            None => None,
++        };
++        if !keep_wire && pooled_vecs.is_none() {
++            return;
+         }
+-    }
+-
+-    fn checkout_prepared_vecs(&self) -> metal_plan::PreparedVecs {
+-        match self.batch_pools.lock() {
+-            Ok(mut bp) => bp.prepared_vecs_pool.pop().unwrap_or_default(),
+-            Err(_) => metal_plan::PreparedVecs::default(),
+-        }
+-    }
+-
+-    fn checkin_prepared_vecs(&self, mut vecs: metal_plan::PreparedVecs) {
+-        if vecs.fits_pool_budget() {
+-            vecs.clear_for_pool();
+-            if let Ok(mut bp) = self.batch_pools.lock() {
++        if let Ok(mut bp) = self.batch_pools.lock() {
++            if keep_wire && bp.wire_buf_pool.len() < MAX_POOLED_WIRE_BUFS {
++                bp.wire_buf_pool.push(wire_buf);
++            }
++            if let Some(vecs) = pooled_vecs.take() {
+                 if bp.prepared_vecs_pool.len() < MAX_POOLED_WIRE_BUFS {
+                     bp.prepared_vecs_pool.push(vecs);
+                 }
+@@ -8168,8 +8179,7 @@ fn batch_commit_impl(
+         };
+ 
+         // Checkout pooled buffers from leaf `batch_pools` OUTSIDE `d.inner` to minimize lock hold.
+-        let prepared_vecs = d.checkout_prepared_vecs();
+-        let wire_buf = d.checkout_wire_buf();
++        let (wire_buf, prepared_vecs) = d.checkout_submit_scratch();
+ 
+         // Poll `/tmp/nm_prof_trigger_*` OUTSIDE `d.inner` every 256 submits so kernel `stat()`
+         // never runs under the global device mutex.
+@@ -8213,8 +8223,7 @@ fn batch_commit_impl(
+         let phase1_res = {
+             let Ok(mut g) = d.inner.lock() else {
+                 d.checkin_plan(taken_plan);
+-                d.checkin_wire_buf(wire_buf);
+-                d.checkin_prepared_vecs(prepared_vecs);
++                d.checkin_submit_scratch(wire_buf, Some(prepared_vecs));
+                 return NM_V2_ERR_FAULT;
+             };
+             d.drain_pending_destroys(&mut g);
+@@ -8236,8 +8245,7 @@ fn batch_commit_impl(
+                 }
+                 drop(g);
+                 d.checkin_plan(taken_plan);
+-                d.checkin_wire_buf(wire_buf);
+-                d.checkin_prepared_vecs(prepared_vecs);
++                d.checkin_submit_scratch(wire_buf, Some(prepared_vecs));
+                 unsafe {
+                     *out_fence_value = reused_fence;
+                 }
+@@ -8571,7 +8579,7 @@ fn batch_commit_impl(
+         let (as_gen, prepared, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_from_trigger, prof_trigger_path) = match phase1_res {
+             Ok(v) => v,
+             Err(rc) => {
+-                d.checkin_wire_buf(wire_buf);
++                d.checkin_submit_scratch(wire_buf, None);
+                 return rc;
+             }
+         };
+@@ -8670,7 +8678,14 @@ fn batch_commit_impl(
+             let enable_ib2 = *GMEM_IB2_ENABLED.get_or_init(|| {
+                 std::env::var("NM_V2_DISABLE_GMEM_IB2").as_deref() != Ok("1")
+             });
+-            let mut lrz_guard = d.lrz_tracker.lock().ok();
++            let need_lrz_tracker = lrz_reset_tracker
++                || (lrz_scratch_va != 0
++                    && lrz_scratch_bytes >= (NM_PM4_LRZ_MAX_SLOTS as u32) * 0x2000);
++            let mut lrz_guard = if need_lrz_tracker {
++                d.lrz_tracker.lock().ok()
++            } else {
++                None
++            };
+             let lrz_tracker_ptr: *mut NmPm4LrzTracker = if let Some(ref mut tr) = lrz_guard {
+                 if lrz_reset_tracker {
+                     **tr = NmPm4LrzTracker::default();
+@@ -9118,8 +9133,7 @@ fn batch_commit_impl(
+             vsc_commit_pin.disarm_locked(&mut g);
+             drop(borrowed_pm4);
+             drop(g);
+-            d.checkin_wire_buf(core::mem::take(&mut frozen.batch_bytes));
+-            d.checkin_prepared_vecs(recycled_vecs);
++            d.checkin_submit_scratch(core::mem::take(&mut frozen.batch_bytes), Some(recycled_vecs));
+             unsafe {
+                 *out_fence_value = reused_fence;
+             }
+@@ -9414,8 +9428,7 @@ fn batch_commit_impl(
+         g.telemetry.last_submit_ns = g.start_time.elapsed().as_nanos() as u64;
+         let prof_submit_id = g.telemetry.submit_count;
+         drop(g);
+-        d.checkin_wire_buf(core::mem::take(&mut frozen.batch_bytes));
+-        d.checkin_prepared_vecs(recycled_vecs);
++        d.checkin_submit_scratch(core::mem::take(&mut frozen.batch_bytes), Some(recycled_vecs));
+         let _ = (prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_submit_id, prof_from_trigger, &prof_trigger_path);
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         if let Some((entries, total_slots, b_start, b_end)) = prof_captured {
+@@ -16354,7 +16367,7 @@ mod tests {
+                 token_from_raw(res_view.token_id, res_view.token_generation, res_view.token_kind, res_view.token_flags),
+                 metal_plan::ACCESS_READ,
+             );
+-            let vecs = d.checkout_prepared_vecs();
++            let (_, vecs) = d.checkout_submit_scratch();
+             let DeviceInner {
+                 ref registry,
+                 ref mut cache,
+@@ -16404,7 +16417,7 @@ mod tests {
+                 token_from_raw(res_view.token_id, res_view.token_generation, res_view.token_kind, res_view.token_flags),
+                 metal_plan::ACCESS_READ,
+             );
+-            let vecs = d.checkout_prepared_vecs();
++            let (_, vecs) = d.checkout_submit_scratch();
+             let DeviceInner {
+                 ref registry,
+                 ref mut cache,

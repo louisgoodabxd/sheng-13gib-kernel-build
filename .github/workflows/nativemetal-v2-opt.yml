@@ -50,22 +50,41 @@ jobs:
           ref: ${{ env.NATIVEMETAL_COMMIT }}
           path: NativeMetal
 
-      - name: Apply NativeMetal FS max_const_frag cap patch
+      - name: Apply NativeMetal patches (sequential)
         shell: bash
         run: |
           set -euo pipefail
           test "$(git -C NativeMetal rev-parse HEAD)" = "$NATIVEMETAL_COMMIT"
-          PATCH="../build/nativemetal-patches/0001-cap-fs-max-const-frag.patch"
-          (
-            cd NativeMetal
-            test -f "$PATCH"
-            git apply --check "$PATCH"
-            git apply "$PATCH"
-          )
+          PATCH_DIR="$PWD/build/nativemetal-patches"
+          test -f "$PATCH_DIR/0001-cap-fs-max-const-frag.patch"
+          test -f "$PATCH_DIR/0002-ffi-batchpool-objc-scratch.patch"
+          test -f "$PATCH_DIR/0003-backend-submit-scratch-reuse.patch"
+          test -f "$PATCH_DIR/0004-air-cache-skip-sync-fsync.patch"
+          APPLIED_COUNT=0
+          HAS_0001=0
+          while IFS= read -r P; do
+            NAME="$(basename "$P")"
+            if [ "$NAME" = "0001-cap-fs-max-const-frag.patch" ]; then
+              HAS_0001=1
+            fi
+            echo "Applying NativeMetal patch: $NAME"
+            (
+              cd NativeMetal
+              test -f "$P"
+              git apply --check --whitespace=error "$P"
+              git apply "$P"
+            )
+            APPLIED_COUNT=$((APPLIED_COUNT + 1))
+          done < <(find "$PATCH_DIR" -maxdepth 1 -type f -name '*.patch' | LC_ALL=C sort)
+          test "$APPLIED_COUNT" -ge 4
+          test "$HAS_0001" -eq 1
           grep -q "cap_ir3_fs_constlen_for_pipeline" NativeMetal/cpp/air-to-nir/src/air_to_nir_internal.hpp
           grep -q "air-to-nir-v36" NativeMetal/cpp/air-to-nir/src/air_to_nir_cabi.cpp
           grep -q "max_const_pipeline - ctx->ir3->max_const_safe" NativeMetal/cpp/compiler-shim/src/compiler_shim.cpp
-          echo "Applied 0001-cap-fs-max-const-frag.patch onto NativeMetal @ $NATIVEMETAL_COMMIT"
+          grep -q "checkin_submit_scratch" NativeMetal/rust/native-metal-v2-ffi/src/lib.rs
+          grep -q "SubmitScratch" NativeMetal/rust/backend-xnu-adreno/src/lib.rs
+          grep -q "NATIVE_METAL_AIR_CACHE_FSYNC" NativeMetal/cpp/air-to-nir/src/air_cache.cpp
+          echo "Applied $APPLIED_COUNT NativeMetal patch(es) (incl. 0001-cap-fs-max-const-frag.patch) onto NativeMetal @ $NATIVEMETAL_COMMIT"
 
       - name: Fetch UniXNU scripts @ ${{ env.UNIXNU_COMMIT }}
         shell: bash
@@ -124,7 +143,7 @@ jobs:
             ~/.cargo/git
             NativeMetal/target
             mesa-venv
-          key: nativemetal-v2-opt-${{ runner.os }}-${{ inputs.enable_extreme_opt }}-${{ hashFiles('NativeMetal/Cargo.lock', 'NativeMetal/Cargo.toml', 'NativeMetal/.cargo/config.toml', 'NativeMetal/rust/native-metal-v2-ffi/**', 'build/nativemetal-patches/0001-cap-fs-max-const-frag.patch') }}
+          key: nativemetal-v2-opt-${{ runner.os }}-${{ inputs.enable_extreme_opt }}-${{ hashFiles('NativeMetal/Cargo.lock', 'NativeMetal/Cargo.toml', 'NativeMetal/.cargo/config.toml', 'NativeMetal/rust/**', 'build/nativemetal-patches/**') }}
           restore-keys: |
             nativemetal-v2-opt-${{ runner.os }}-${{ inputs.enable_extreme_opt }}-
 
@@ -183,7 +202,7 @@ jobs:
           mesa-venv/bin/python -m pip install meson ninja mako pyyaml packaging
           mesa-venv/bin/meson --version
 
-      - name: Verify macOS 27 SDK target and probe SM8550 -mtune flag
+      - name: Verify macOS 27 SDK target and probe SM8550 compiler, ISA, and ThinLTO support
         shell: bash
         run: |
           set -euo pipefail
@@ -205,8 +224,51 @@ jobs:
             echo "SHENG_MTUNE_FLAG=" >> "$GITHUB_ENV"
             SHENG_MTUNE_FLAG=""
           fi
+          PROBE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$PROBE_DIR"' EXIT
+          # Apple Clang ThinLTO probe: require BOTH compile and -bundle link to succeed.
+          if xcrun --sdk macosx clang++ -target "$TRIPLE" -isysroot "$SDK" -O3 -flto=thin \
+               -x c++ - -c -o "$PROBE_DIR/lto_probe.o" \
+               <<< 'extern "C" int sheng_lto_probe() { return 42; }' 2>/dev/null && \
+             xcrun --sdk macosx clang++ -target "$TRIPLE" -isysroot "$SDK" -flto=thin \
+               -bundle "$PROBE_DIR/lto_probe.o" -o "$PROBE_DIR/lto_probe.bundle" 2>/dev/null && \
+             test -s "$PROBE_DIR/lto_probe.bundle"; then
+            echo "SHENG_LTO_FLAG=-flto=thin" >> "$GITHUB_ENV"
+            SHENG_LTO_FLAG="-flto=thin"
+          else
+            echo "SHENG_LTO_FLAG=" >> "$GITHUB_ENV"
+            SHENG_LTO_FLAG=""
+          fi
+          # SM8550 userspace ISA probe: only individually verified +lse and +dotprod.
+          SHENG_USERSPACE_ISA_FLAGS=""
+          if xcrun --sdk macosx clang++ -target "$TRIPLE" -isysroot "$SDK" -O3 \
+               -Xclang -target-feature -Xclang +lse \
+               -x c++ - -c -o "$PROBE_DIR/isa_lse.o" \
+               <<< 'extern "C" int sheng_lse_probe() { return 1; }' 2>/dev/null; then
+            SHENG_USERSPACE_ISA_FLAGS="${SHENG_USERSPACE_ISA_FLAGS:+$SHENG_USERSPACE_ISA_FLAGS }-Xclang -target-feature -Xclang +lse"
+          fi
+          if xcrun --sdk macosx clang++ -target "$TRIPLE" -isysroot "$SDK" -O3 \
+               -Xclang -target-feature -Xclang +dotprod \
+               -x c++ - -c -o "$PROBE_DIR/isa_dotprod.o" \
+               <<< 'extern "C" int sheng_dotprod_probe() { return 1; }' 2>/dev/null; then
+            SHENG_USERSPACE_ISA_FLAGS="${SHENG_USERSPACE_ISA_FLAGS:+$SHENG_USERSPACE_ISA_FLAGS }-Xclang -target-feature -Xclang +dotprod"
+          fi
+          echo "SHENG_USERSPACE_ISA_FLAGS=$SHENG_USERSPACE_ISA_FLAGS" >> "$GITHUB_ENV"
+          # Rust ISA probe: prefer +lse,+dotprod, otherwise fall back safely to +lse.
+          if rustc --target aarch64-apple-darwin -C target-feature=+lse,+dotprod \
+               --crate-type staticlib - -o "$PROBE_DIR/rust_isa_probe.a" \
+               <<< 'pub fn sheng_rust_isa_probe() -> u32 { 42 }' >/dev/null 2>&1; then
+            echo "SHENG_RUST_TARGET_FEATURES=+lse,+dotprod" >> "$GITHUB_ENV"
+            SHENG_RUST_TARGET_FEATURES="+lse,+dotprod"
+          else
+            echo "SHENG_RUST_TARGET_FEATURES=+lse" >> "$GITHUB_ENV"
+            SHENG_RUST_TARGET_FEATURES="+lse"
+          fi
           echo "TRIPLE=$TRIPLE"
           echo "SHENG_MTUNE_FLAG=${SHENG_MTUNE_FLAG:-<none>}"
+          echo "SHENG_LTO_FLAG=${SHENG_LTO_FLAG:-<none>}"
+          echo "SHENG_USERSPACE_ISA_FLAGS=${SHENG_USERSPACE_ISA_FLAGS:-<none>}"
+          echo "SHENG_RUST_TARGET_FEATURES=$SHENG_RUST_TARGET_FEATURES"
           echo "ENABLE_EXTREME_OPT=$ENABLE_EXTREME_OPT"
 
       - name: Host gates (fail-fast)
@@ -253,6 +315,10 @@ jobs:
                   flags.append(mtune)
               flags += ['-mno-outline-atomics', '-fno-math-errno', '-fno-trapping-math', '-ffp-contract=off']
           flags += ['-fstack-protector-strong']
+          link_flags = list(flags)
+          if extreme:
+              isa_flags = os.environ.get('SHENG_USERSPACE_ISA_FLAGS', '').split()
+              flags += isa_flags
 
           def s(v):
               return repr(v)
@@ -282,9 +348,9 @@ jobs:
           c_args = {s(flags)}
           cpp_args = {s(flags)}
           objc_args = {s(flags)}
-          c_link_args = {s(flags)}
-          cpp_link_args = {s(flags)}
-          objc_link_args = {s(flags)}
+          c_link_args = {s(link_flags)}
+          cpp_link_args = {s(link_flags)}
+          objc_link_args = {s(link_flags)}
           """
           Path('mesa-arm64e.cross').write_text(cross)
           print(cross)
@@ -371,7 +437,7 @@ jobs:
             export CARGO_PROFILE_RELEASE_OPT_LEVEL=3
             export CARGO_PROFILE_RELEASE_LTO=fat
             export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
-            export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-C target-feature=+lse"
+            export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-C target-feature=${SHENG_RUST_TARGET_FEATURES:-+lse}"
           else
             export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS=""
           fi
@@ -396,7 +462,7 @@ jobs:
 
           EXTRA_OPT=""
           if [ "$ENABLE_EXTREME_OPT" = "true" ]; then
-            EXTRA_OPT="$SHENG_MTUNE_FLAG -mno-outline-atomics -fno-math-errno -fno-trapping-math -ffp-contract=off"
+            EXTRA_OPT="$SHENG_MTUNE_FLAG -mno-outline-atomics -fno-math-errno -fno-trapping-math -ffp-contract=off ${SHENG_LTO_FLAG:-} ${SHENG_USERSPACE_ISA_FLAGS:-}"
           fi
 
           CXX_STD=(-std=c++20 -Wall -Wextra -Wno-missing-field-initializers)
@@ -509,8 +575,10 @@ jobs:
           mkdir -p build/obj build/lib
 
           EXTRA_OPT=""
+          EXTRA_LINK_OPT=""
           if [ "$ENABLE_EXTREME_OPT" = "true" ]; then
-            EXTRA_OPT="$SHENG_MTUNE_FLAG -mno-outline-atomics -fno-math-errno -fno-trapping-math -ffp-contract=off"
+            EXTRA_OPT="$SHENG_MTUNE_FLAG -mno-outline-atomics -fno-math-errno -fno-trapping-math -ffp-contract=off ${SHENG_LTO_FLAG:-} ${SHENG_USERSPACE_ISA_FLAGS:-}"
+            EXTRA_LINK_OPT="${SHENG_LTO_FLAG:-}"
           fi
 
           cat > build/metal27_compat.h <<'COMPAT'
@@ -581,7 +649,7 @@ jobs:
           done
           ls -lh "${MESA_LIBS[@]}"
 
-          $CXX -target "$TRIPLE" -isysroot "$SDK" -bundle \
+          $CXX -target "$TRIPLE" -isysroot "$SDK" $EXTRA_LINK_OPT -bundle \
             build/obj/NativeAdrenoMetalV2.o \
             build/obj/RustPacBoundary.o \
             "-Wl,-force_load,$PWD/build/lib/libair_to_nir.a" \
@@ -810,6 +878,10 @@ jobs:
               'pins': {
                   'nativemetal_commit': os.environ.get('NATIVEMETAL_COMMIT', ''),
                   'nativemetal_patch': 'nativemetal-patches/0001-cap-fs-max-const-frag.patch',
+                  'nativemetal_patches': sorted(
+                      'nativemetal-patches/' + p.name
+                      for p in Path('build/nativemetal-patches').glob('*.patch')
+                  ),
                   'unixnu_commit': os.environ.get('UNIXNU_COMMIT', ''),
                   'mesa_commit': os.environ.get('MESA_COMMIT', ''),
                   'mesa_tree': os.environ.get('MESA_TREE', ''),
@@ -818,6 +890,9 @@ jobs:
                   'triple': os.environ.get('TRIPLE', ''),
                   'developer_dir': os.environ.get('DEVELOPER_DIR', ''),
                   'mtune_flag': os.environ.get('SHENG_MTUNE_FLAG', ''),
+                  'lto_flag': os.environ.get('SHENG_LTO_FLAG', ''),
+                  'isa_flags': os.environ.get('SHENG_USERSPACE_ISA_FLAGS', ''),
+                  'rust_target_features': os.environ.get('SHENG_RUST_TARGET_FEATURES', ''),
                   'rustc': cmd('rustc', '--version'),
                   'cargo': cmd('cargo', '--version'),
               },

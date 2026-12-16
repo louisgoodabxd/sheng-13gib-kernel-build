@@ -1,0 +1,418 @@
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index bdc0a00..9f1f22e 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -379,6 +379,85 @@ fn arm64_release_store_barrier() {
+     }
+ }
+ 
++/// Bookkeeping pointer for a backend CPU-mapping view.
++/// `XnuAdrenoBackend` owns these entries exclusively and never dereferences them after a
++/// cross-thread move; mapping release/remap happens on the owning thread.
++#[derive(Copy, Clone)]
++struct SendMutPtr(*mut u8);
++
++impl SendMutPtr {
++    fn raw(self) -> *mut u8 {
++        self.0
++    }
++}
++
++// SAFETY: single-owner backend invariant; wrapped pointer is opaque bookkeeping.
++unsafe impl Send for SendMutPtr {}
++// SAFETY: shared references only copy the opaque address; no concurrent dereference.
++unsafe impl Sync for SendMutPtr {}
++
++struct PreparedSeg {
++    ib1_byte_len: usize,
++    total_bytes: usize,
++    aligned_64: usize,
++    placed_ib2: Vec<(u32, u32, usize)>,
++}
++
++#[derive(Default)]
++struct SubmitScratch {
++    resolved_imports: Vec<(u64, u32, bool, u64)>,
++    scoped_entries: Vec<(u64, u64)>,
++    uploaded: Vec<(u64, Option<u32>, Option<SendMutPtr>, u64, u64)>,
++    prepared_segs: Vec<PreparedSeg>,
++    ib2_pool: Vec<Vec<(u32, u32, usize)>>,
++    spans_scratch: Vec<(usize, usize)>,
++}
++
++impl SubmitScratch {
++    fn clear(&mut self) {
++        self.resolved_imports.clear();
++        self.scoped_entries.clear();
++        self.uploaded.clear();
++        while let Some(mut seg) = self.prepared_segs.pop() {
++            seg.placed_ib2.clear();
++            if self.ib2_pool.len() < 64 {
++                self.ib2_pool.push(seg.placed_ib2);
++            }
++        }
++        self.spans_scratch.clear();
++    }
++}
++
++struct SubmitScratchGuard {
++    scratch: Option<SubmitScratch>,
++}
++
++impl SubmitScratchGuard {
++    fn new(scratch: SubmitScratch) -> Self {
++        Self {
++            scratch: Some(scratch),
++        }
++    }
++
++    fn scratch_mut(&mut self) -> &mut SubmitScratch {
++        self.scratch.get_or_insert_with(SubmitScratch::default)
++    }
++
++    fn finish(mut self) -> SubmitScratch {
++        let mut scratch = self.scratch.take().unwrap_or_default();
++        scratch.clear();
++        scratch
++    }
++}
++
++impl Drop for SubmitScratchGuard {
++    fn drop(&mut self) {
++        if let Some(scratch) = self.scratch.as_mut() {
++            scratch.clear();
++        }
++    }
++}
++
+ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
+     transport: T,
+     params: NativeAdrenoAbiParams,
+@@ -424,6 +503,12 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
+     cached_suspends: u32,
+     cached_recovery_epoch: u32,
+     status_epoch_valid: bool,
++    submit_resolved_imports: Vec<(u64, u32, bool, u64)>,
++    submit_scoped_entries: Vec<(u64, u64)>,
++    submit_uploaded: Vec<(u64, Option<u32>, Option<SendMutPtr>, u64, u64)>,
++    submit_prepared_segs: Vec<PreparedSeg>,
++    submit_ib2_pool: Vec<Vec<(u32, u32, usize)>>,
++    submit_spans_scratch: Vec<(usize, usize)>,
+ }
+ 
+ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+@@ -582,6 +667,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             cached_suspends,
+             cached_recovery_epoch,
+             status_epoch_valid,
++            submit_resolved_imports: Vec::new(),
++            submit_scoped_entries: Vec::new(),
++            submit_uploaded: Vec::new(),
++            submit_prepared_segs: Vec::new(),
++            submit_ib2_pool: Vec::new(),
++            submit_spans_scratch: Vec::new(),
+         })
+     }
+ 
+@@ -2032,6 +2123,51 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         wait_fence: Option<NmFenceToken>,
+         wait_timeout_ns: u64,
+     ) -> Result<NmFenceToken, XnuAdrenoError> {
++        let scratch = SubmitScratch {
++            resolved_imports: std::mem::take(&mut self.submit_resolved_imports),
++            scoped_entries: std::mem::take(&mut self.submit_scoped_entries),
++            uploaded: std::mem::take(&mut self.submit_uploaded),
++            prepared_segs: std::mem::take(&mut self.submit_prepared_segs),
++            ib2_pool: std::mem::take(&mut self.submit_ib2_pool),
++            spans_scratch: std::mem::take(&mut self.submit_spans_scratch),
++        };
++        let mut guard = SubmitScratchGuard::new(scratch);
++        let result = self.submit_ibs_internal_with_scratch(
++            segments,
++            scoped_imports,
++            wait_fence,
++            wait_timeout_ns,
++            guard.scratch_mut(),
++        );
++        let scratch = guard.finish();
++        self.submit_resolved_imports = scratch.resolved_imports;
++        self.submit_scoped_entries = scratch.scoped_entries;
++        self.submit_uploaded = scratch.uploaded;
++        self.submit_prepared_segs = scratch.prepared_segs;
++        self.submit_ib2_pool = scratch.ib2_pool;
++        self.submit_spans_scratch = scratch.spans_scratch;
++        result
++    }
++
++    fn submit_ibs_internal_with_scratch(
++        &mut self,
++        segments: &[IbSubmitSegment<'_>],
++        scoped_imports: Option<&[ScopedImportAccess]>,
++        wait_fence: Option<NmFenceToken>,
++        wait_timeout_ns: u64,
++        scratch: &mut SubmitScratch,
++    ) -> Result<NmFenceToken, XnuAdrenoError> {
++        let resolved_imports = &mut scratch.resolved_imports;
++        let scoped_entries = &mut scratch.scoped_entries;
++        let uploaded = &mut scratch.uploaded;
++        let prepared_segs = &mut scratch.prepared_segs;
++        let ib2_pool = &mut scratch.ib2_pool;
++        let spans_scratch = &mut scratch.spans_scratch;
++        resolved_imports.clear();
++        scoped_entries.clear();
++        uploaded.clear();
++        prepared_segs.clear();
++        spans_scratch.clear();
+         if segments.is_empty() {
+             return Err(XnuAdrenoError::EmptySubmission);
+         }
+@@ -2053,7 +2189,6 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         // forbids same-VM `import ro`+`import rw` physical aliasing, and `surfaceFenceProgress` only tracks
+         // GPU writes. Keeping them out prevents WS from overflowing the 40-slot manifest!
+         let use_manifest = self.manifest_submit_active() && scoped_imports.is_some();
+-        let mut resolved_imports: Vec<(u64, u32, bool, u64)> = Vec::new();
+         let mut imports_all_valid = true;
+         if let Some(leases) = scoped_imports {
+             if use_manifest || self.scoped_submit_supported {
+@@ -2104,21 +2239,18 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 }
+             }
+         }
+-        let scoped_entries: Option<Vec<(u64, u64)>> = if !use_manifest
++        let has_scoped_entries = !use_manifest
+             && self.scoped_submit_supported
+             && scoped_imports.is_some()
+             && imports_all_valid
+-            && segments.len() + resolved_imports.len() <= NATIVE_ADRENO_ABI_SCOPED_MAX_BUFFERS
+-        {
+-            Some(
++            && segments.len() + resolved_imports.len() <= NATIVE_ADRENO_ABI_SCOPED_MAX_BUFFERS;
++        if has_scoped_entries {
++            scoped_entries.extend(
+                 resolved_imports
+                     .iter()
+-                    .map(|&(h, _, is_write, _)| (h, if is_write { 3u64 } else { 1u64 }))
+-                    .collect(),
+-            )
+-        } else {
+-            None
+-        };
++                    .map(|&(h, _, is_write, _)| (h, if is_write { 3u64 } else { 1u64 })),
++            );
++        }
+ 
+         let mut sub = NativeAdrenoAbiSubmit {
+             buffer_count: segments.len() as u32,
+@@ -2130,19 +2262,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         };
+ 
+         // (handle, cpu_token, cpu_ptr, iova, bo_sz)
+-        let mut uploaded: Vec<(u64, Option<u32>, Option<*mut u8>, u64, u64)> =
+-            Vec::with_capacity(segments.len());
++        uploaded.reserve(segments.len());
+         let coherent = self.owned_is_coherent();
+         let rollback_gen = self.address_space_generation;
+ 
+         // Pre-validate every segment & IB2 patch layout BEFORE touching either the PM4 ring or IB pool.
+-        struct PreparedSeg {
+-            ib1_byte_len: usize,
+-            total_bytes: usize,
+-            aligned_64: usize,
+-            placed_ib2: Vec<(u32, u32, usize)>,
+-        }
+-        let mut prepared_segs: Vec<PreparedSeg> = Vec::with_capacity(segments.len());
++        prepared_segs.reserve(segments.len());
+         let mut total_ring_bytes: usize = 0;
+         for seg in segments {
+             let ib1_words = seg.ib1_words;
+@@ -2150,11 +2275,13 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 Some(n) if n > 0 => n,
+                 _ => return Err(XnuAdrenoError::EmptySubmission),
+             };
+-            let mut placed_ib2: Vec<(u32, u32, usize)> = Vec::new();
++            let mut placed_ib2: Vec<(u32, u32, usize)> = ib2_pool.pop().unwrap_or_default();
++            placed_ib2.clear();
+             let mut total_bytes = ib1_byte_len;
+             if !seg.ib2_patches.is_empty() {
+                 let mut cursor = ib1_byte_len;
+-                let mut used_spans: Vec<(usize, usize)> = Vec::with_capacity(seg.ib2_patches.len());
++                spans_scratch.clear();
++                spans_scratch.reserve(seg.ib2_patches.len());
+                 for p in seg.ib2_patches {
+                     let ib1_off = p.ib1_word_offset as usize;
+                     let ib2_off = p.ib2_word_offset as usize;
+@@ -2194,7 +2321,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                             "malformed or out-of-bounds IB2 patch",
+                         ));
+                     };
+-                    if used_spans
++                    if spans_scratch
+                         .iter()
+                         .any(|&(s, e)| pkt_start < e && s < pkt_end)
+                     {
+@@ -2202,7 +2329,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                             "duplicate or overlapping IB1 patch destination",
+                         ));
+                     }
+-                    used_spans.push((pkt_start, pkt_end));
++                    spans_scratch.push((pkt_start, pkt_end));
+                     if !placed_ib2
+                         .iter()
+                         .any(|&(o, c, _)| o == p.ib2_word_offset && c == p.ib2_word_count)
+@@ -2319,8 +2446,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             let aligned_sz = match (total_bytes as u64).checked_add(page_sz - 1) {
+                 Some(v) => (v / page_sz) * page_sz,
+                 None => {
+-                    for (h, tok, ptr, va, sz) in uploaded {
+-                        self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
++                    for &(h, tok, ptr, va, sz) in uploaded.iter() {
++                        self.release_or_quarantine_ib(h, tok, ptr.map(SendMutPtr::raw), va, sz, rollback_gen);
+                     }
+                     return Err(XnuAdrenoError::InvalidArgument("IB size overflow"));
+                 }
+@@ -2364,8 +2491,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                     alloc_res
+                 };
+                 if let Err(e) = alloc_res {
+-                    for (h, tok, ptr, va, sz) in uploaded {
+-                        self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
++                    for &(h, tok, ptr, va, sz) in uploaded.iter() {
++                        self.release_or_quarantine_ib(h, tok, ptr.map(SendMutPtr::raw), va, sz, rollback_gen);
+                     }
+                     return Err(e);
+                 }
+@@ -2375,8 +2502,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                     Ok(va) => va,
+                     Err(e) => {
+                         self.release_or_quarantine_ib(handle, None, None, 0, 0, rollback_gen);
+-                        for (h, tok, ptr, va, sz) in uploaded {
+-                            self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
++                        for &(h, tok, ptr, va, sz) in uploaded.iter() {
++                            self.release_or_quarantine_ib(h, tok, ptr.map(SendMutPtr::raw), va, sz, rollback_gen);
+                         }
+                         return Err(e);
+                     }
+@@ -2397,8 +2524,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                     as_bytes_mut(&mut map_rep),
+                 ) {
+                     self.release_or_quarantine_ib(handle, None, None, iova, alloc_sz, rollback_gen);
+-                    for (h, tok, ptr, va, sz) in uploaded {
+-                        self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
++                    for &(h, tok, ptr, va, sz) in uploaded.iter() {
++                        self.release_or_quarantine_ib(h, tok, ptr.map(SendMutPtr::raw), va, sz, rollback_gen);
+                     }
+                     return Err(e);
+                 }
+@@ -2411,8 +2538,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                     as_bytes_mut(&mut cmap_rep),
+                 ) {
+                     self.release_or_quarantine_ib(handle, None, None, iova, alloc_sz, rollback_gen);
+-                    for (h, tok, ptr, va, sz) in uploaded {
+-                        self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
++                    for &(h, tok, ptr, va, sz) in uploaded.iter() {
++                        self.release_or_quarantine_ib(h, tok, ptr.map(SendMutPtr::raw), va, sz, rollback_gen);
+                     }
+                     return Err(e);
+                 }
+@@ -2428,8 +2555,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                             alloc_sz,
+                             rollback_gen,
+                         );
+-                        for (h, tok, ptr, va, sz) in uploaded {
+-                            self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
++                        for &(h, tok, ptr, va, sz) in uploaded.iter() {
++                            self.release_or_quarantine_ib(h, tok, ptr.map(SendMutPtr::raw), va, sz, rollback_gen);
+                         }
+                         return Err(e);
+                     }
+@@ -2443,8 +2570,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                         alloc_sz,
+                         rollback_gen,
+                     );
+-                    for (h, tok, p, va, sz) in uploaded {
+-                        self.release_or_quarantine_ib(h, tok, p, va, sz, rollback_gen);
++                    for &(h, tok, p, va, sz) in uploaded.iter() {
++                        self.release_or_quarantine_ib(h, tok, p.map(SendMutPtr::raw), va, sz, rollback_gen);
+                     }
+                     return Err(XnuAdrenoError::InvalidArgument(
+                         "map_cpu_view returned mapping smaller than IB alloc_sz",
+@@ -2454,8 +2581,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             };
+             if (total_bytes as u64) > bo_sz {
+                 self.release_or_quarantine_ib(handle, Some(cpu_token), Some(ptr), iova, bo_sz, rollback_gen);
+-                for (h, tok, p, va, sz) in uploaded {
+-                    self.release_or_quarantine_ib(h, tok, p, va, sz, rollback_gen);
++                for &(h, tok, p, va, sz) in uploaded.iter() {
++                    self.release_or_quarantine_ib(h, tok, p.map(SendMutPtr::raw), va, sz, rollback_gen);
+                 }
+                 return Err(XnuAdrenoError::InvalidArgument("IB1+IB2 exceeds BO size"));
+             }
+@@ -2489,7 +2616,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 iova,
+                 bytes: ib1_byte_len as u64,
+             };
+-            uploaded.push((handle, Some(cpu_token), Some(ptr), iova, bo_sz));
++            uploaded.push((handle, Some(cpu_token), Some(SendMutPtr(ptr)), iova, bo_sz));
+         }
+         }
+ 
+@@ -2497,7 +2624,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+         const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
+         let flex_res = if use_manifest {
+-            self.try_submit_manifest_flex(&sub, &resolved_imports, imports_all_valid, &mut rep)
++            self.try_submit_manifest_flex(&sub, resolved_imports.as_slice(), imports_all_valid, &mut rep)
+         } else {
+             None
+         };
+@@ -2595,10 +2722,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 }
+                 res
+             }
+-        } else if let Some(ref entries) = scoped_entries {
++        } else if has_scoped_entries {
+             let mut sub_scoped = NativeAdrenoAbiSubmitScoped {
+                 buffer_count: sub.buffer_count,
+-                reserved: NATIVE_ADRENO_SUBMIT_SCOPED_IMPORTS | (entries.len() as u32),
++                reserved: NATIVE_ADRENO_SUBMIT_SCOPED_IMPORTS | (scoped_entries.len() as u32),
+                 queue: sub.queue,
+                 wait_fence: sub.wait_fence,
+                 wait_timeout_ns: sub.wait_timeout_ns,
+@@ -2606,7 +2733,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             };
+             let n_ib = sub.buffer_count as usize;
+             sub_scoped.buffers[..n_ib].copy_from_slice(&sub.buffers[..n_ib]);
+-            for (i, &(handle, access)) in entries.iter().enumerate() {
++            for (i, &(handle, access)) in scoped_entries.iter().enumerate() {
+                 sub_scoped.buffers[n_ib + i] = NativeAdrenoAbiSubmitBuffer {
+                     handle,
+                     iova: 0,
+@@ -2637,8 +2764,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         };
+         if let Err(e) = submit_res {
+             let g = self.address_space_generation;
+-            for (h, tok, ptr, va, sz) in uploaded {
+-                self.release_or_quarantine_ib(h, tok, ptr, va, sz, g);
++            for &(h, tok, ptr, va, sz) in uploaded.iter() {
++                self.release_or_quarantine_ib(h, tok, ptr.map(SendMutPtr::raw), va, sz, g);
+             }
+             return Err(e);
+         }
+@@ -2662,7 +2789,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             }
+         }
+         let as_gen = self.address_space_generation;
+-        for (handle, cpu_token, cpu_ptr, iova, size_bytes) in uploaded {
++        for &(handle, cpu_token, cpu_ptr, iova, size_bytes) in uploaded.iter() {
+             self.pending_ibs.push_back(PendingIbBo {
+                 fence,
+                 handle,
+@@ -2670,7 +2797,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 size_bytes,
+                 as_generation: as_gen,
+                 cpu_token,
+-                cpu_ptr,
++                cpu_ptr: cpu_ptr.map(SendMutPtr::raw),
+             });
+         }
+         Ok(fence)

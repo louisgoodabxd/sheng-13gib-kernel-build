@@ -1,0 +1,645 @@
+diff --git a/ArmSmmu4K.c b/ArmSmmu4K.c
+index be5f302..e4e5e13 100644
+--- a/ArmSmmu4K.c
++++ b/ArmSmmu4K.c
+@@ -1,8 +1,21 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "ArmSmmu4K.h"
+ #define PAGE_BYTES UINT64_C(4096)
++#define LEAF_SPAN_BYTES (UINT64_C(512) * PAGE_BYTES)
+ #define ADDRESS_MASK UINT64_C(0x0000fffffffff000)
+ 
++static inline unsigned range_class(const ArmSmmu4KRange *r)
++{
++    return (r->writeback & 1u) | ((r->shareability & 3u) << 1) |
++           ((r->permissions & ArmSmmu4KPrivileged) ? 8u : 0u);
++}
++
++static inline uint64_t leaf_span(uint64_t va, uint64_t remaining)
++{
++    uint64_t to_boundary = LEAF_SPAN_BYTES - (va & (LEAF_SPAN_BYTES - 1));
++    return remaining < to_boundary ? remaining : to_boundary;
++}
++
+ static ArmSmmu4KStatus build_region(const ArmSmmu4KConfig *config,
+     const ArmSmmu4KRange *ranges, size_t range_count, uint64_t *tables,
+     size_t capacity, ArmSmmu4KResult *result, unsigned upper)
+@@ -27,6 +40,9 @@ static ArmSmmu4KStatus build_region(const ArmSmmu4KConfig *config,
+         return ArmSmmu4KBadRange;
+     size_t leaves = 0;
+     uint64_t previous_end = 0;
++    uint16_t seen_classes = 0;
++    uint64_t cls_min[16], cls_max[16];
++    for (unsigned k = 0; k < 16; ++k) { cls_min[k] = UINT64_MAX; cls_max[k] = 0; }
+     for (size_t i = 0; i < range_count; ++i) {
+         const ArmSmmu4KRange *r = &ranges[i];
+         if (!r->bytes || ((r->iova | r->physical | r->bytes) & 4095) ||
+@@ -40,27 +56,47 @@ static ArmSmmu4KStatus build_region(const ArmSmmu4KConfig *config,
+         previous_end = r->iova + (r->bytes-1);
+         if (r->physical < pool + pool_bytes && pool < r->physical + r->bytes)
+             return ArmSmmu4KOverlap;
+-        for (size_t j = 0; j < i; ++j) {
+-            if ((r->writeback != ranges[j].writeback || r->shareability != ranges[j].shareability || ((r->permissions ^ ranges[j].permissions) & ArmSmmu4KPrivileged)) && r->physical < ranges[j].physical + ranges[j].bytes &&
+-                ranges[j].physical < r->physical + r->bytes) return ArmSmmu4KOverlap;
++        unsigned cls = range_class(r);
++        uint16_t bit = (uint16_t)(1u << cls);
++        uint64_t r_end = r->physical + (r->bytes - 1);
++        uint16_t other_mask = (uint16_t)(seen_classes & ~bit);
++        if (other_mask) {
++            int may_overlap = 0;
++            for (unsigned k = 0; k < 16; ++k) {
++                if ((other_mask & (1u << k)) && r->physical <= cls_max[k] && cls_min[k] <= r_end) {
++                    may_overlap = 1;
++                    break;
++                }
++            }
++            if (may_overlap) {
++                for (size_t j = 0; j < i; ++j) {
++                    if (range_class(&ranges[j]) != cls && r->physical < ranges[j].physical + ranges[j].bytes &&
++                        ranges[j].physical < r->physical + r->bytes) return ArmSmmu4KOverlap;
++                }
++            }
+         }
++        seen_classes |= bit;
++        if (r->physical < cls_min[cls]) cls_min[cls] = r->physical;
++        if (r_end > cls_max[cls]) cls_max[cls] = r_end;
+         uint64_t pages = r->bytes / PAGE_BYTES;
+         if (pages > config->leaf_budget - leaves) return ArmSmmu4KBudget;
+         leaves += (size_t)pages;
+     }
+     /* Each range has at least one leaf, so the validated leaf budget also
+-     * bounds the range/alias loops. Sorted IOVAs make prefix counting exact. */
++     * bounds the range/alias loops. Sorted IOVAs make prefix counting exact;
++     * stepping by 2 MiB leaf-table boundaries avoids 512x redundant iterations. */
+     unsigned levels = (config->input_bits - 12 + 8) / 9;
+     unsigned start = 4 - levels;
+     size_t required = 1;
+     uint64_t last[3] = {UINT64_MAX, UINT64_MAX, UINT64_MAX};
+     for (size_t i = 0; i < range_count; ++i) {
+-        for (uint64_t offset = 0; offset < ranges[i].bytes; offset += PAGE_BYTES) {
++        for (uint64_t offset = 0; offset < ranges[i].bytes; ) {
+             uint64_t va = ranges[i].iova + offset;
+             for (unsigned level = start; level < 3; ++level) {
+                 uint64_t prefix = va >> (39 - 9 * level);
+                 if (prefix != last[level]) { ++required; last[level] = prefix; }
+             }
++            offset += leaf_span(va, ranges[i].bytes - offset);
+         }
+     }
+     if (required > capacity) return ArmSmmu4KCapacity;
+@@ -74,8 +110,9 @@ static ArmSmmu4KStatus build_region(const ArmSmmu4KConfig *config,
+         if (!(r->permissions & ArmSmmu4KWrite)) attributes |= 1u << 7;
+         attributes |= (uint64_t)r->shareability << 8;
+         if (r->writeback) attributes |= 1u << 2;
+-        for (uint64_t offset = 0; offset < r->bytes; offset += PAGE_BYTES) {
++        for (uint64_t offset = 0; offset < r->bytes; ) {
+             uint64_t va = r->iova + offset;
++            uint64_t span = leaf_span(va, r->bytes - offset);
+             size_t table = 0;
+             for (unsigned level = start; level < 3; ++level) {
+                 unsigned shift = 39-9*level;
+@@ -84,7 +121,13 @@ static ArmSmmu4KStatus build_region(const ArmSmmu4KConfig *config,
+                 if (!tables[slot]) tables[slot] = (pool + PAGE_BYTES * next++) | 3;
+                 table = (size_t)(((tables[slot] & ADDRESS_MASK) - pool) / PAGE_BYTES);
+             }
+-            tables[table * 512 + ((va >> 12) & 511)] = (r->physical + offset) | attributes;
++            uint64_t *leaf = &tables[table * 512 + ((va >> 12) & 511)];
++            uint64_t pa = r->physical + offset;
++            size_t pages = (size_t)(span >> 12);
++            for (size_t k = 0; k < pages; ++k) {
++                leaf[k] = (pa + (uint64_t)k * PAGE_BYTES) | attributes;
++            }
++            offset += span;
+         }
+     }
+     result->root_physical = pool;
+diff --git a/ArmSmmu4KAudit.c b/ArmSmmu4KAudit.c
+index 9e4e9a5..1d3ffae 100644
+--- a/ArmSmmu4KAudit.c
++++ b/ArmSmmu4KAudit.c
+@@ -10,9 +10,22 @@ typedef struct {
+     ArmSmmu4KTableAuditResult *r;
+     size_t range;
+     uint64_t offset;
++    uint64_t attrs;
++    int attrs_valid;
+ } Walk;
+ static int intersects(uint64_t a,uint64_t an,uint64_t b,uint64_t bn)
+ {return a<b+bn && b<a+an;}
++static inline unsigned audit_class(const ArmSmmu4KRange *r)
++{return (r->writeback&1u)|((r->shareability&3u)<<1)|((r->permissions&ArmSmmu4KPrivileged)?8u:0u);}
++static inline uint64_t audit_attrs(const ArmSmmu4KRange *r)
++{
++    uint64_t expected=3u|(1u<<11)|(1u<<10)|((uint64_t)r->shareability<<8);
++    if(!(r->permissions&ArmSmmu4KExecute))expected|=UINT64_C(3)<<53;
++    if(!(r->permissions&ArmSmmu4KPrivileged))expected|=1u<<6;
++    if(!(r->permissions&ArmSmmu4KWrite))expected|=1u<<7;
++    if(r->writeback)expected|=1u<<2;
++    return expected;
++}
+ static int incompatible(const ArmSmmu4KRange *a,const ArmSmmu4KRange *b)
+ {return a->writeback!=b->writeback || a->shareability!=b->shareability || ((a->permissions^b->permissions)&ArmSmmu4KPrivileged);}
+ static ArmSmmu4KStatus validate(const ArmSmmu4KConfig *c,const ArmSmmu4KResult *b,
+@@ -37,6 +50,9 @@ static ArmSmmu4KStatus validate(const ArmSmmu4KConfig *c,const ArmSmmu4KResult *
+         return ArmSmmu4KStateMismatch;
+     if(b->table_pages>a->read_budget/512)return ArmSmmu4KBudget;
+     size_t leaves=0;uint64_t end=0;
++    uint16_t seen_classes=0;
++    uint64_t cls_min[16],cls_max[16];
++    for(unsigned k=0;k<16;++k){cls_min[k]=UINT64_MAX;cls_max[k]=0;}
+     for(size_t i=0;i<a->range_count;++i) {
+         const ArmSmmu4KRange *r=&a->ranges[i];
+         if(!r->bytes || ((r->iova|r->physical|r->bytes)&4095) ||
+@@ -48,8 +64,21 @@ static ArmSmmu4KStatus validate(const ArmSmmu4KConfig *c,const ArmSmmu4KResult *
+         if(i && r->iova<=end)return ArmSmmu4KOverlap;
+         end=r->iova+r->bytes-1;
+         if(intersects(r->physical,r->bytes,c->table_physical,pool_bytes))return ArmSmmu4KOverlap;
+-        for(size_t j=0;j<i;++j)if(incompatible(r,&a->ranges[j]) &&
+-            intersects(r->physical,r->bytes,a->ranges[j].physical,a->ranges[j].bytes))return ArmSmmu4KOverlap;
++        const unsigned cls=audit_class(r);
++        const uint16_t bit=(uint16_t)(1u<<cls);
++        const uint64_t r_end=r->physical+(r->bytes-1);
++        const uint16_t other_mask=(uint16_t)(seen_classes&~bit);
++        if(other_mask) {
++            int may_overlap=0;
++            for(unsigned k=0;k<16;++k)if((other_mask&(1u<<k)) && r->physical<=cls_max[k] && cls_min[k]<=r_end){may_overlap=1;break;}
++            if(may_overlap) {
++                for(size_t j=0;j<i;++j)if(incompatible(r,&a->ranges[j]) &&
++                    intersects(r->physical,r->bytes,a->ranges[j].physical,a->ranges[j].bytes))return ArmSmmu4KOverlap;
++            }
++        }
++        seen_classes|=bit;
++        if(r->physical<cls_min[cls])cls_min[cls]=r->physical;
++        if(r_end>cls_max[cls])cls_max[cls]=r_end;
+         uint64_t pages=r->bytes/PAGE;
+         if(pages>c->leaf_budget-leaves)return ArmSmmu4KBudget;
+         leaves+=(size_t)pages;
+@@ -84,15 +113,12 @@ static ArmSmmu4KStatus walk(Walk *w,uint64_t table,unsigned level,uint64_t base)
+         } else {
+             if(w->range==w->a->range_count)return ArmSmmu4KStateMismatch;
+             const ArmSmmu4KRange *r=&w->a->ranges[w->range];
+-            uint64_t expected=(r->physical+w->offset)|3|(1u<<11)|(1u<<10)|((uint64_t)r->shareability<<8);
+-            if(!(r->permissions&ArmSmmu4KExecute))expected|=UINT64_C(3)<<53;
+-            if(!(r->permissions&ArmSmmu4KPrivileged))expected|=1u<<6;
+-            if(!(r->permissions&ArmSmmu4KWrite))expected|=1u<<7;
+-            if(r->writeback)expected|=1u<<2;
++            if(!w->attrs_valid){w->attrs=audit_attrs(r);w->attrs_valid=1;}
++            uint64_t expected=(r->physical+w->offset)|w->attrs;
+             w->r->expected_descriptor=expected;
+             if(w->r->iova!=r->iova+w->offset || d!=expected)return ArmSmmu4KStateMismatch;
+             ++w->r->leaf_pages;w->offset+=PAGE;
+-            if(w->offset==r->bytes){++w->range;w->offset=0;}
++            if(w->offset==r->bytes){++w->range;w->offset=0;w->attrs_valid=0;}
+         }
+     }
+     /* Empty intermediate tables are not part of the declared resource graph. */
+@@ -106,7 +132,7 @@ ArmSmmu4KStatus ArmSmmu4KAuditTables(const ArmSmmu4KTableIo *io,
+     if(!io || !io->read_descriptor)return ArmSmmu4KArgument;
+     ArmSmmu4KStatus status=validate(c,b,a,root);if(status)return status;
+     for(size_t i=0;i<a->capacity_pages;++i)a->visited[i]=0;
+-    Walk w={io,c,b,a,r,0,0};
++    Walk w={io,c,b,a,r,0,0,0,0};
+     uint64_t base=b->upper_region?UINT64_MAX-(UINT64_C(1)<<c->input_bits)+1:0;
+     status=walk(&w,root,b->start_level,base);if(status)return status;
+     if(r->table_pages!=b->table_pages || r->leaf_pages!=b->leaf_pages || w.range!=a->range_count)
+@@ -129,13 +155,32 @@ static ArmSmmu4KStatus pair_validate(const ArmSmmu4KContextConfig *c,const ArmSm
+         if(c->lower->output_bits!=c->upper->output_bits)return ArmSmmu4KStateMismatch;
+         if(intersects(c->lower->table_physical,a->lower->capacity_pages*PAGE,
+                       c->upper->table_physical,a->upper->capacity_pages*PAGE))return ArmSmmu4KOverlap;
+-        for(unsigned side=0;side<2;++side)for(size_t i=0;i<as[side]->range_count;++i) {
+-            const ArmSmmu4KRange *r=&as[side]->ranges[i];
+-            if(intersects(r->physical,r->bytes,cs[!side]->table_physical,as[!side]->capacity_pages*PAGE))return ArmSmmu4KOverlap;
++        uint16_t u_mask=0;
++        uint64_t u_min[16],u_max[16];
++        for(unsigned k=0;k<16;++k){u_min[k]=UINT64_MAX;u_max[k]=0;}
++        for(size_t i=0;i<a->upper->range_count;++i) {
++            const ArmSmmu4KRange *r=&a->upper->ranges[i];
++            if(intersects(r->physical,r->bytes,c->lower->table_physical,a->lower->capacity_pages*PAGE))return ArmSmmu4KOverlap;
++            const unsigned cls=audit_class(r);
++            const uint64_t r_end=r->physical+(r->bytes-1);
++            u_mask|=(uint16_t)(1u<<cls);
++            if(r->physical<u_min[cls])u_min[cls]=r->physical;
++            if(r_end>u_max[cls])u_max[cls]=r_end;
+         }
+-        for(size_t i=0;i<a->lower->range_count;++i)for(size_t j=0;j<a->upper->range_count;++j) {
+-            const ArmSmmu4KRange *x=&a->lower->ranges[i],*y=&a->upper->ranges[j];
+-            if(incompatible(x,y) && intersects(x->physical,x->bytes,y->physical,y->bytes))return ArmSmmu4KOverlap;
++        for(size_t i=0;i<a->lower->range_count;++i) {
++            const ArmSmmu4KRange *x=&a->lower->ranges[i];
++            if(intersects(x->physical,x->bytes,c->upper->table_physical,a->upper->capacity_pages*PAGE))return ArmSmmu4KOverlap;
++            const unsigned cls=audit_class(x);
++            const uint64_t x_end=x->physical+(x->bytes-1);
++            const uint16_t other_mask=(uint16_t)(u_mask&~(1u<<cls));
++            if(!other_mask)continue;
++            int may_overlap=0;
++            for(unsigned k=0;k<16;++k)if((other_mask&(1u<<k)) && x->physical<=u_max[k] && u_min[k]<=x_end){may_overlap=1;break;}
++            if(!may_overlap)continue;
++            for(size_t j=0;j<a->upper->range_count;++j) {
++                const ArmSmmu4KRange *y=&a->upper->ranges[j];
++                if(incompatible(x,y) && intersects(x->physical,x->bytes,y->physical,y->bytes))return ArmSmmu4KOverlap;
++            }
+         }
+     }
+     return ArmSmmu4KSuccess;
+diff --git a/ArmSmmu4KLive.c b/ArmSmmu4KLive.c
+index f8df540..61bc9fa 100644
+--- a/ArmSmmu4KLive.c
++++ b/ArmSmmu4KLive.c
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "ArmSmmu4KLive.h"
+ #define PAGE UINT64_C(4096)
++#define LEAF_SPAN (UINT64_C(512)*PAGE)
+ #define PA_MASK UINT64_C(0x0000fffffffff000)
+ 
+ static int output_width(unsigned bits)
+@@ -25,26 +26,23 @@ static ArmSmmu4KStatus layout(const ArmSmmu4KLiveArena *a,ArmSmmu4KResult *out)
+     *out=(ArmSmmu4KResult){a->config.table_physical,0xff44,0,0,start,a->upper_region};
+     return ArmSmmu4KSuccess;
+ }
+-static uint64_t descriptor(const ArmSmmu4KRange *r,uint64_t iova)
++static inline uint64_t range_attrs(const ArmSmmu4KRange *r)
+ {
+     uint64_t attrs=(1u<<11)|(1u<<10)|3u|((uint64_t)r->shareability<<8);
+     if(!(r->permissions&ArmSmmu4KExecute))attrs|=UINT64_C(3)<<53;
+     if(!(r->permissions&ArmSmmu4KPrivileged))attrs|=1u<<6;
+     if(!(r->permissions&ArmSmmu4KWrite))attrs|=1u<<7;
+     if(r->writeback)attrs|=1u<<2;
+-    return (r->physical+(iova-r->iova))|attrs;
++    return attrs;
+ }
+-static const ArmSmmu4KRange *find(const ArmSmmu4KRange *ranges,size_t count,uint64_t iova)
++static inline uint64_t descriptor(const ArmSmmu4KRange *r,uint64_t iova)
+ {
+-    size_t low=0,high=count;
+-    while(low<high) {
+-        size_t mid=low+(high-low)/2;
+-        const ArmSmmu4KRange *r=&ranges[mid];
+-        if(iova<r->iova)high=mid;
+-        else if(iova-r->iova>=r->bytes)low=mid+1;
+-        else return r;
+-    }
+-    return 0;
++    return (r->physical+(iova-r->iova))|range_attrs(r);
++}
++static inline uint64_t leaf_span(uint64_t va,uint64_t remaining)
++{
++    const uint64_t to_boundary=LEAF_SPAN-(va&(LEAF_SPAN-1));
++    return remaining<to_boundary?remaining:to_boundary;
+ }
+ /* The walk visits addresses in ascending order, so one cursor per range list replaces a binary search for every leaf: lower_bound once per
+  * leaf page, then forward. A range is behind the address when the address lies past its end (written as a difference: native addresses
+@@ -65,10 +63,37 @@ static const ArmSmmu4KRange *scan(const ArmSmmu4KRange *ranges,size_t count,size
+     if(*cursor<count && va>=ranges[*cursor].iova && va-ranges[*cursor].iova<ranges[*cursor].bytes)return &ranges[*cursor];
+     return 0;
+ }
+-static uint64_t expected(const ArmSmmu4KRange *ranges,size_t count,uint64_t iova)
++/* Both before and changes are validated sorted and disjoint in IOVA. Verify that every changed page is absent from before (map=1)
++ * or covered by before with matching physical address and attributes (map=0) at range granularity instead of a binary search per 4K page. */
++static int changes_match_before(const ArmSmmu4KRange *before,size_t count,
++    const ArmSmmu4KRange *changes,size_t change_count,unsigned map)
+ {
+-    const ArmSmmu4KRange *r=find(ranges,count,iova);
+-    return r?descriptor(r,iova):0;
++    size_t b=0;
++    for(size_t i=0;i<change_count;++i) {
++        const ArmSmmu4KRange *c=&changes[i];
++        if(b<count && c->iova>=before[b].iova && c->iova-before[b].iova>=before[b].bytes) {
++            ++b;
++            if(b<count && c->iova>=before[b].iova && c->iova-before[b].iova>=before[b].bytes)
++                b+=first_not_behind(before+b,count-b,c->iova);
++        }
++        if(map) {
++            if(b<count && before[b].iova<=c->iova+(c->bytes-1))return 0;
++            continue;
++        }
++        const uint64_t c_attrs=range_attrs(c);
++        uint64_t done=0;
++        while(done<c->bytes) {
++            const uint64_t va=c->iova+done;
++            while(b<count && va>=before[b].iova && va-before[b].iova>=before[b].bytes)++b;
++            if(b>=count || va<before[b].iova)return 0;
++            const ArmSmmu4KRange *r=&before[b];
++            const uint64_t r_off=va-r->iova;
++            if(r->physical+r_off!=c->physical+done || range_attrs(r)!=c_attrs)return 0;
++            const uint64_t r_rem=r->bytes-r_off,c_rem=c->bytes-done;
++            done+=r_rem<c_rem?r_rem:c_rem;
++        }
++    }
++    return 1;
+ }
+ static ArmSmmu4KStatus validate_range(const ArmSmmu4KLiveArena *a,const ArmSmmu4KRange *r)
+ {
+@@ -86,22 +111,19 @@ static int conflicting_alias(const ArmSmmu4KRange *a,const ArmSmmu4KRange *b)
+ {
+     return (a->writeback!=b->writeback || a->shareability!=b->shareability ||
+         ((a->permissions^b->permissions)&ArmSmmu4KPrivileged)) &&
+-        a->physical<b->physical+b->bytes && b->physical<a->physical+a->bytes;
++        a->physical<=b->physical+(b->bytes-1) && b->physical<=a->physical+(a->bytes-1);
+ }
+ /* Only ranges of different cache/shareability/privilege classes can alias in conflict, and of two conflicting ranges at most one
+- * is in the class most ranges of both sets have. So for every other class k, the members of class k in one set are compared with
+- * the members of other classes in the other set, both ways. Each such comparison sorts the smaller side by physical address in
+- * the arena's scratch and looks every range of the larger side up in it: a scattered buffer is one range per physical page, and
+- * with coherent imports (write-back) beside the GPU's own non-cacheable buffers a pairwise loop over both was some 2.4 billion
+- * comparisons per map (int-144: 368 ms per map on average, 8 s at worst). Without scratch, or a side larger than it, the
+- * comparison is the pairwise loop. */
+-static unsigned alias_class(const ArmSmmu4KRange *r)
++ * is in the class most ranges of both sets have. Per-class physical bounding boxes skip disjoint classes without sorting; a small
++ * change batch (<=32 ranges) runs one bounding-box-filtered pass over the existing list with zero scratch writes or sorts. */
++static inline unsigned alias_class(const ArmSmmu4KRange *r)
+ {return (r->writeback&1u)|((r->shareability&3u)<<1)|((r->permissions&ArmSmmu4KPrivileged)?8u:0u);}
+ typedef struct {
+     const ArmSmmu4KRange *ranges;size_t count;
+     unsigned cls;int same;   /* members: class == cls (same) or class != cls */
++    uint64_t min_pa,max_inc;
+ } AliasSide;
+-static int alias_member(const AliasSide *s,size_t i)
++static inline int alias_member(const AliasSide *s,size_t i)
+ {return (alias_class(&s->ranges[i])==s->cls)==(s->same!=0);}
+ static void sift(const ArmSmmu4KRange *r,uint32_t *h,size_t root,size_t n)
+ {
+@@ -113,41 +135,48 @@ static void sift(const ArmSmmu4KRange *r,uint32_t *h,size_t root,size_t n)
+         uint32_t t=h[root];h[root]=h[child];h[child]=t;root=child;
+     }
+ }
+-/* np and nq: the members of each side, from the caller's one count per class (counting them here walked both sides again in every
+- * pass, four extra walks of the whole range list per buffer map). */
+ static int alias_pass(const ArmSmmu4KLiveArena *arena,const AliasSide *p,const AliasSide *q,size_t np,size_t nq)
+ {
+-    if(!np || !nq)return 0;
++    if(!np || !nq || p->min_pa>q->max_inc || q->min_pa>p->max_inc)return 0;
+     const AliasSide *sorted=np<=nq?p:q,*probe=np<=nq?q:p;
+     const size_t n=np<=nq?np:nq;
+     uint32_t *h=arena?arena->alias_scratch:0;
+     if(!h || n>arena->alias_scratch_entries || sorted->count>UINT32_MAX) {
+-        for(size_t i=0;i<p->count;++i)if(alias_member(p,i))
+-            for(size_t j=0;j<q->count;++j)if(alias_member(q,j) && conflicting_alias(&p->ranges[i],&q->ranges[j]))return 1;
++        for(size_t i=0;i<p->count;++i)if(alias_member(p,i)) {
++            const ArmSmmu4KRange *x=&p->ranges[i];
++            if(x->physical>q->max_inc || x->physical+(x->bytes-1)<q->min_pa)continue;
++            for(size_t j=0;j<q->count;++j)if(alias_member(q,j) && conflicting_alias(x,&q->ranges[j]))return 1;
++        }
+         return 0;
+     }
+     const ArmSmmu4KRange *r=sorted->ranges;
++    const uint64_t pmin=probe->min_pa,pmax=probe->max_inc;
+     size_t k=0;
+     for(size_t i=0;i<sorted->count;++i)if(alias_member(sorted,i)) {
+-        h[k++]=(uint32_t)i;
++        const uint64_t pa=r[i].physical;
++        if(pa<=pmax && pa+(r[i].bytes-1)>=pmin)h[k++]=(uint32_t)i;
+     }
+-    for(size_t i=n/2;i-->0;)sift(r,h,i,n);
+-    for(size_t end=n;end>1;) {--end;uint32_t t=h[0];h[0]=h[end];h[end]=t;sift(r,h,0,end);}
++    if(!k)return 0;
++    for(size_t i=k/2;i-->0;)sift(r,h,i,k);
++    for(size_t end=k;end>1;) {--end;uint32_t t=h[0];h[0]=h[end];h[end]=t;sift(r,h,0,end);}
+     /* Drop intervals contained by an earlier interval. Both starts and ends of
+      * the retained indices are now monotonic, even with nested/duplicate runs.
+      * A distant long run cannot force gap queries to scan short runs backward.
+      * Every compared pair belongs to different classes by AliasSide's filter. */
+     size_t kept=0;
+-    for(size_t i=0;i<n;++i) {
++    for(size_t i=0;i<k;++i) {
+         uint32_t index=h[i];
+-        if(!kept || r[index].physical+r[index].bytes>r[h[kept-1]].physical+r[h[kept-1]].bytes)h[kept++]=index;
++        if(!kept || r[index].physical+(r[index].bytes-1)>r[h[kept-1]].physical+(r[h[kept-1]].bytes-1))h[kept++]=index;
+     }
++    const uint64_t kmin=r[h[0]].physical,kmax=r[h[kept-1]].physical+(r[h[kept-1]].bytes-1);
+     for(size_t j=0;j<probe->count;++j) {
+         if(!alias_member(probe,j))continue;
+         const ArmSmmu4KRange *y=&probe->ranges[j];
+-        size_t lo=0,hi=kept;   /* first interval ending after y's start */
+-        while(lo<hi) {size_t mid=lo+(hi-lo)/2;if(r[h[mid]].physical+r[h[mid]].bytes<=y->physical)lo=mid+1;else hi=mid;}
+-        if(lo<kept && r[h[lo]].physical<y->physical+y->bytes)return 1;
++        const uint64_t y_end=y->physical+(y->bytes-1);
++        if(y->physical>kmax || y_end<kmin)continue;
++        size_t lo=0,hi=kept;   /* first interval ending at or after y's start */
++        while(lo<hi) {size_t mid=lo+(hi-lo)/2;if(r[h[mid]].physical+(r[h[mid]].bytes-1)<y->physical)lo=mid+1;else hi=mid;}
++        if(lo<kept && r[h[lo]].physical<=y_end)return 1;
+     }
+     return 0;
+ }
+@@ -155,20 +184,80 @@ static int any_conflicting_alias(const ArmSmmu4KLiveArena *arena,const ArmSmmu4K
+     const ArmSmmu4KRange *b,size_t nb)
+ {
+     if(!na || !nb)return 0;
+-    size_t ma[16]={0},mb[16]={0},members[16];
+-    for(size_t i=0;i<na;++i)++ma[alias_class(&a[i])];
+     const int self=a==b && na==nb;
+-    if(self)for(unsigned k=0;k<16;++k)mb[k]=ma[k];else for(size_t j=0;j<nb;++j)++mb[alias_class(&b[j])];
++    if(!self && (na<=32 || nb<=32)) {
++        const ArmSmmu4KRange *small=na<=nb?a:b,*big=na<=nb?b:a;
++        const size_t ns=na<=nb?na:nb,nl=na<=nb?nb:na;
++        uint64_t s_min=UINT64_MAX,s_max=0;
++        uint16_t s_mask=0;
++        for(size_t i=0;i<ns;++i) {
++            const uint64_t pa=small[i].physical,end=pa+(small[i].bytes-1);
++            if(pa<s_min)s_min=pa;
++            if(end>s_max)s_max=end;
++            s_mask|=(uint16_t)(1u<<alias_class(&small[i]));
++        }
++        for(size_t j=0;j<nl;++j) {
++            const uint64_t bp=big[j].physical,bend=bp+(big[j].bytes-1);
++            if(bp>s_max || bend<s_min)continue;
++            const uint16_t bbit=(uint16_t)(1u<<alias_class(&big[j]));
++            if(!(s_mask&~bbit))continue;
++            for(size_t i=0;i<ns;++i)if(conflicting_alias(&small[i],&big[j]))return 1;
++        }
++        return 0;
++    }
++    size_t ma[16]={0},mb[16]={0},members[16];
++    uint64_t a_min[16],a_max[16],b_min[16],b_max[16];
++    uint16_t a_mask=0,b_mask=0;
++    for(unsigned k=0;k<16;++k) {a_min[k]=b_min[k]=UINT64_MAX;a_max[k]=b_max[k]=0;}
++    for(size_t i=0;i<na;++i) {
++        const unsigned c=alias_class(&a[i]);
++        const uint64_t pa=a[i].physical,end=pa+(a[i].bytes-1);
++        ++ma[c];a_mask|=(uint16_t)(1u<<c);
++        if(pa<a_min[c])a_min[c]=pa;
++        if(end>a_max[c])a_max[c]=end;
++    }
++    if(self) {
++        if(!(a_mask&(a_mask-1u)))return 0;
++        for(unsigned k=0;k<16;++k) {mb[k]=ma[k];b_min[k]=a_min[k];b_max[k]=a_max[k];}
++        b_mask=a_mask;
++    } else {
++        for(size_t j=0;j<nb;++j) {
++            const unsigned c=alias_class(&b[j]);
++            const uint64_t pa=b[j].physical,end=pa+(b[j].bytes-1);
++            ++mb[c];b_mask|=(uint16_t)(1u<<c);
++            if(pa<b_min[c])b_min[c]=pa;
++            if(end>b_max[c])b_max[c]=end;
++        }
++        if(!((a_mask|b_mask)&((a_mask|b_mask)-1u)))return 0;
++    }
+     for(unsigned k=0;k<16;++k)members[k]=self?ma[k]:ma[k]+mb[k];
+     unsigned reference=0;
+     for(unsigned k=1;k<16;++k)if(members[k]>members[reference])reference=k;
+     for(unsigned k=0;k<16;++k) {
+         if(k==reference || !members[k])continue;
+-        const AliasSide ak={a,na,k,1},bo={b,nb,k,0};
+-        if(alias_pass(arena,&ak,&bo,ma[k],nb-mb[k]))return 1;
++        if(ma[k] && nb>mb[k]) {
++            uint64_t omin=UINT64_MAX,omax=0;
++            for(unsigned c=0;c<16;++c)if(c!=k && mb[c]) {
++                if(b_min[c]<omin)omin=b_min[c];
++                if(b_max[c]>omax)omax=b_max[c];
++            }
++            if(a_min[k]<=omax && omin<=a_max[k]) {
++                const AliasSide ak={a,na,k,1,a_min[k],a_max[k]},bo={b,nb,k,0,omin,omax};
++                if(alias_pass(arena,&ak,&bo,ma[k],nb-mb[k]))return 1;
++            }
++        }
+         if(self)continue;
+-        const AliasSide bk={b,nb,k,1},ao={a,na,k,0};
+-        if(alias_pass(arena,&bk,&ao,mb[k],na-ma[k]))return 1;
++        if(mb[k] && na>ma[k]) {
++            uint64_t omin=UINT64_MAX,omax=0;
++            for(unsigned c=0;c<16;++c)if(c!=k && ma[c]) {
++                if(a_min[c]<omin)omin=a_min[c];
++                if(a_max[c]>omax)omax=a_max[c];
++            }
++            if(b_min[k]<=omax && omin<=b_max[k]) {
++                const AliasSide bk={b,nb,k,1,b_min[k],b_max[k]},ao={a,na,k,0,omin,omax};
++                if(alias_pass(arena,&bk,&ao,mb[k],na-ma[k]))return 1;
++            }
++        }
+     }
+     return 0;
+ }
+@@ -303,17 +392,41 @@ static ArmSmmu4KStatus leaf_entry_cached(const ArmSmmu4KLiveArena *a,ArmSmmu4KLi
+ }
+ /* The changed leaves alone, through the table path each one's address takes: before the store (after=0) each holds what the
+  * operation replaces (nothing for a map, its range's descriptor for an unmap; an absent table holds nothing), after it what the
+- * operation wrote. */
++ * operation wrote. Batched per 2 MiB leaf table with hoisted attributes. */
+ static ArmSmmu4KStatus verify_changed(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *state,const ArmSmmu4KLiveVisibility *visibility,
+     const ArmSmmu4KRange *changes,size_t changed,unsigned map,unsigned after,ArmSmmu4KLiveResult *r)
+ {
+     struct leaf_cache cache={0,0};
+-    for(size_t i=0;i<changed;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
+-        const uint64_t va=changes[i].iova+offset;volatile uint64_t *entry,*leaf;
+-        ArmSmmu4KStatus status=leaf_entry_cached(a,state,visibility,va,&cache,&entry,&leaf,r);if(status!=ArmSmmu4KSuccess)return status;
+-        const uint64_t want=(map==after)?descriptor(&changes[i],va):0;
+-        ++r->descriptor_reads;
+-        if((entry?*entry:0)!=want)return ArmSmmu4KStateMismatch;
++    const int expect_present=(map==after);
++    for(size_t i=0;i<changed;++i) {
++        const ArmSmmu4KRange *c=&changes[i];
++        const uint64_t attrs=expect_present?range_attrs(c):0;
++        for(uint64_t offset=0;offset<c->bytes;) {
++            const uint64_t va=c->iova+offset;
++            const uint64_t span=leaf_span(va,c->bytes-offset);
++            const size_t pages=(size_t)(span>>12);
++            volatile uint64_t *entry,*leaf;
++            ArmSmmu4KStatus status=leaf_entry_cached(a,state,visibility,va,&cache,&entry,&leaf,r);
++            if(status!=ArmSmmu4KSuccess)return status;
++            if(!entry) {
++                if(expect_present) {++r->descriptor_reads;return ArmSmmu4KStateMismatch;}
++                r->descriptor_reads+=pages;
++            } else if(expect_present) {
++                const uint64_t pa=c->physical+offset;
++                for(size_t k=0;k<pages;++k) {
++                    if(entry[k]!=((pa+(uint64_t)k*PAGE)|attrs)) {
++                        r->descriptor_reads+=k+1;return ArmSmmu4KStateMismatch;
++                    }
++                }
++                r->descriptor_reads+=pages;
++            } else {
++                for(size_t k=0;k<pages;++k) {
++                    if(entry[k]!=0) {r->descriptor_reads+=k+1;return ArmSmmu4KStateMismatch;}
++                }
++                r->descriptor_reads+=pages;
++            }
++            offset+=span;
++        }
+     }
+     return ArmSmmu4KSuccess;
+ }
+@@ -453,7 +566,7 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
+     const int whole=state->generation==0;
+     r->whole_verification=whole?1u:0u;
+     /* The others take the leaf count the proved updates kept and the existing ranges as region_metadata() trusts them: a changed page
+-     * that an existing range covers still refuses below, through the binary search of the sorted list. */
++     * that an existing range covers still refuses below, through the sorted range-cursor check. */
+     size_t leaves=state->tables.leaf_pages;
+     if(whole) {
+         status=validate_ranges_checked(a,before,count,&leaves,1);if(status!=ArmSmmu4KSuccess)return status;
+@@ -480,10 +593,7 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
+     if(map && changed>a->config.leaf_budget-leaves)return ArmSmmu4KBudget;
+     if(map && (any_conflicting_alias(a,changes,change_count,changes,change_count) ||
+         (!exclusive && any_conflicting_alias(a,changes,change_count,before,count))))return ArmSmmu4KOverlap;
+-    for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
+-        uint64_t va=changes[i].iova+offset,old=expected(before,count,va);
+-        if(map?old!=0:old!=descriptor(&changes[i],va))return ArmSmmu4KStateMismatch;
+-    }
++    if(!changes_match_before(before,count,changes,change_count,map))return ArmSmmu4KStateMismatch;
+     /* The context image and faults are observed around the stores of the whole-verification update only, and remembered there; the
+      * caller observes its routes on its own schedule. After it the bank stays the caller's exclusively owned one; each of these
+      * reads is a device register access, and an update observed it five times (int-159: 1.1 ms of a 1.7 ms buffer map). */
+@@ -513,35 +623,50 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
+      * cannot be had ends the update here, with no leaf written and the tables made so far kept (they are the state's, counted). The
+      * whole-verification update proves them with the rest below. */
+     if(map) {
+-        for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
++        for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;) {
++            const uint64_t va=changes[i].iova+offset;
+             volatile uint64_t *entry,*leaf;
+-            status=leaf_entry(a,state,visibility,changes[i].iova+offset,1,&entry,&leaf,r);
++            status=leaf_entry(a,state,visibility,va,1,&entry,&leaf,r);
+             if(status==ArmSmmu4KCapacity)return status;
+             if(status!=ArmSmmu4KSuccess)goto poisoned;
+-            /* Each leaf table holds 512 pages: skip to the next one. */
+-            const uint64_t next=((changes[i].iova+offset)|(UINT64_C(512)*PAGE-1))+1-changes[i].iova;
+-            if(next>offset+PAGE)offset=next-PAGE;
++            offset+=leaf_span(va,changes[i].bytes-offset);
+         }
+     }
+     /* All validation precedes the first leaf store. Caller keeps every master
+      * quiesced and retains both old/new object references through this call. */
+     struct leaf_cache stores={0,0},publishes={0,0};
+-    for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
+-        uint64_t va=changes[i].iova+offset;volatile uint64_t *entry,*leaf;
+-        status=leaf_entry_cached(a,state,visibility,va,&stores,&entry,&leaf,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+-        if(!entry) {status=ArmSmmu4KStateMismatch;goto poisoned;}
+-        *entry=map?descriptor(&changes[i],va):0;++r->descriptor_writes;
++    for(size_t i=0;i<change_count;++i) {
++        const ArmSmmu4KRange *c=&changes[i];
++        const uint64_t attrs=map?range_attrs(c):0;
++        for(uint64_t offset=0;offset<c->bytes;) {
++            const uint64_t va=c->iova+offset;
++            const uint64_t span=leaf_span(va,c->bytes-offset);
++            const size_t pages=(size_t)(span>>12);
++            volatile uint64_t *entry,*leaf;
++            status=leaf_entry_cached(a,state,visibility,va,&stores,&entry,&leaf,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
++            if(!entry) {status=ArmSmmu4KStateMismatch;goto poisoned;}
++            if(map) {
++                const uint64_t pa=c->physical+offset;
++                for(size_t k=0;k<pages;++k)entry[k]=(pa+(uint64_t)k*PAGE)|attrs;
++            } else {
++                for(size_t k=0;k<pages;++k)entry[k]=0;
++            }
++            r->descriptor_writes+=pages;
++            offset+=span;
++        }
+     }
+-    /* Sorted changes reach leaf tables in order, so each changed table is published once. */
++    /* Sorted changes reach leaf tables in order, so each changed table is published once (stepping 2 MiB leaf blocks). */
+     const volatile uint64_t *last_leaf=0;
+-    for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
++    for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;) {
++        const uint64_t va=changes[i].iova+offset;
+         volatile uint64_t *entry,*leaf;
+-        status=leaf_entry_cached(a,state,visibility,changes[i].iova+offset,&publishes,&entry,&leaf,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
++        status=leaf_entry_cached(a,state,visibility,va,&publishes,&entry,&leaf,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+         if(!leaf) {status=ArmSmmu4KStateMismatch;goto poisoned;}
+         if(leaf!=last_leaf) {
+             if(visibility->publish_table_page(visibility->cookie,leaf,4096)) {status=ArmSmmu4KIoError;goto poisoned;}
+             ++r->published_pages;last_leaf=leaf;
+         }
++        offset+=leaf_span(va,changes[i].bytes-offset);
+     }
+     /* A map of leaves that were invalid needs no TLB invalidation: the TLBs hold no translation of an invalid descriptor (as Linux's
+      * io-pgtable maps without one). The unmap invalidates the ASID before it reports the translation removed. */

@@ -83,13 +83,29 @@ jobs:
           git -C UniXNU/drivers/RamBlock apply --check --whitespace=error "$dp/power-io/03-ramblock-apfs-trim-v2.patch"
           git -C UniXNU/drivers/RamBlock apply --whitespace=error "$dp/power-io/03-ramblock-apfs-trim-v2.patch"
 
-          # 3. ShengUfs @ 02a67a79: UNMAP descriptor cap probe (04) -> 1 MiB contiguous bounce (05) -> skip vroot block SHA-256 (10)
+          # 2b. Verified upstream fastpaths @ pinned submodules (each patch targets its own component root)
+          git -C UniXNU/drivers/ArmCpu apply --check --whitespace=error "$dp/upstream-fastpaths/01-armcpu-irq-ipi-fastpath-7620b65.patch"
+          git -C UniXNU/drivers/ArmCpu apply --whitespace=error "$dp/upstream-fastpaths/01-armcpu-irq-ipi-fastpath-7620b65.patch"
+          git -C UniXNU/kits/ArmSmmu4K apply --check --whitespace=error "$dp/upstream-fastpaths/02-arm-smmu-4k-fastpath-83969cd.patch"
+          git -C UniXNU/kits/ArmSmmu4K apply --whitespace=error "$dp/upstream-fastpaths/02-arm-smmu-4k-fastpath-83969cd.patch"
+          git -C UniXNU/drivers/SoftwareAES apply --check --whitespace=error "$dp/upstream-fastpaths/03-software-aes-fastpath-e060206.patch"
+          git -C UniXNU/drivers/SoftwareAES apply --whitespace=error "$dp/upstream-fastpaths/03-software-aes-fastpath-e060206.patch"
+          git -C UniXNU/kits/XnuPrelink apply --check --whitespace=error "$dp/upstream-fastpaths/04-xnuprelink-fast-rebind-34c8064.patch"
+          git -C UniXNU/kits/XnuPrelink apply --whitespace=error "$dp/upstream-fastpaths/04-xnuprelink-fast-rebind-34c8064.patch"
+          git -C UniXNU/kits/AdrenoPM4 apply --check --whitespace=error "$dp/upstream-fastpaths/05-adrenopm4-branchless-parity-plan.patch"
+          git -C UniXNU/kits/AdrenoPM4 apply --whitespace=error "$dp/upstream-fastpaths/05-adrenopm4-branchless-parity-plan.patch"
+          git -C UniXNU/drivers/RamBlock apply --check --whitespace=error "$dp/upstream-fastpaths/06-ramblock-fast-overlay-and-seed.patch"
+          git -C UniXNU/drivers/RamBlock apply --whitespace=error "$dp/upstream-fastpaths/06-ramblock-fast-overlay-and-seed.patch"
+
+          # 3. ShengUfs @ 02a67a79: UNMAP descriptor cap probe (04) -> 1 MiB contiguous bounce (05) -> skip vroot block SHA-256 (10) -> direct PRDT read (11)
           git -C device/drivers/ShengUfs apply --check --whitespace=error "$dp/power-io/04-shengufs-trim-v2-cap-probe.patch"
           git -C device/drivers/ShengUfs apply --whitespace=error "$dp/power-io/04-shengufs-trim-v2-cap-probe.patch"
           git -C device/drivers/ShengUfs apply --check --whitespace=error "$dp/power-io/05-shengufs-1mib-bounce-window.patch"
           git -C device/drivers/ShengUfs apply --whitespace=error "$dp/power-io/05-shengufs-1mib-bounce-window.patch"
           git -C device/drivers/ShengUfs apply --check --whitespace=error "$dp/power-io/10-shengufs-skip-vroot-verify.patch"
           git -C device/drivers/ShengUfs apply --whitespace=error "$dp/power-io/10-shengufs-skip-vroot-verify.patch"
+          git -C device/drivers/ShengUfs apply --check --whitespace=error "$dp/power-io/11-shengufs-direct-prdt-read.patch"
+          git -C device/drivers/ShengUfs apply --whitespace=error "$dp/power-io/11-shengufs-direct-prdt-read.patch"
 
           # 4. Core: 16 GiB ADT ceiling guard in devicetree.py (already upstreamed in 46e7331)
           if grep -q '0x400000000' UniXNU/scripts/unixnu/devicetree.py; then
@@ -220,6 +236,9 @@ jobs:
           clang++ -std=c++17 -Wall -Wextra -Werror -Wno-unused-function -O1 -g -fsanitize=address,undefined \
             device/drivers/ShengUfs/tests/RootWindowRead.cpp -o "$tmpdir/ufs_winread"
           "$tmpdir/ufs_winread"
+          clang++ -std=c++17 -Wall -Wextra -Werror -Wno-unused-function -O1 -g -fsanitize=address,undefined \
+            device/drivers/ShengUfs/tests/RootDirectRead.cpp -o "$tmpdir/ufs_directread"
+          "$tmpdir/ufs_directread"
           clang -std=c11 -fsyntax-only -Wall -Wextra -Werror \
             -I device/drivers/Ath12kWifi/include -x c device/drivers/Ath12kWifi/include/nw_abi.h
           clang++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror \
@@ -361,6 +380,16 @@ jobs:
           if xcrun --sdk iphoneos clang -arch arm64e -mno-outline-atomics -x c -c /dev/null -o /dev/null 2>/dev/null; then
             MNO_OUTLINE_ATOMICS="-mno-outline-atomics"
           fi
+          # Probe +lse for integer-only driver commands (SM8550 supports LSE; zero FP/SIMD impact)
+          TRIPLE="arm64e-apple-ios27.0"
+          LSE_PROBE_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          SHENG_LSE_FLAG=""
+          if xcrun --sdk iphoneos clang -target "$TRIPLE" -isysroot "$LSE_PROBE_SDK" \
+               -Xclang -target-feature -Xclang +lse \
+               -x c -c /dev/null -o /dev/null 2>/dev/null; then
+            SHENG_LSE_FLAG="-Xclang -target-feature -Xclang +lse"
+          fi
+          export SHENG_LSE_FLAG
           # Remap workspace paths in __FILE__ to reclaim __TEXT,__cstring budget (11 disjoint 1-char roots only)
           WORKSPACE_ROOT="$(cd .. && pwd -P)"
           XNU_TREE="${WORKSPACE_ROOT}/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree"
@@ -371,9 +400,9 @@ jobs:
             PREFIX_MAP_FLAGS="-ffile-prefix-map=${XNU_TREE}/.cache/xnu-work/osfmk/=o/ -ffile-prefix-map=${XNU_TREE}/.cache/xnu-work/bsd/=b/ -ffile-prefix-map=${XNU_TREE}/.cache/xnu-work/iokit/=i/ -ffile-prefix-map=${XNU_TREE}/.cache/xnu-work/libkern/=l/ -ffile-prefix-map=${XNU_TREE}/.cache/xnu-work/security/=s/ -ffile-prefix-map=${XNU_TREE}/.cache/xnu-work/pexpert/=p/ -ffile-prefix-map=${XNU_TREE}/.cache/xnu-work/EXTERNAL_HEADERS/=e/ -ffile-prefix-map=${XNU_TREE}/build/xnu/ios-obj/EXPORT_HDRS/=h/ -ffile-prefix-map=${WORKSPACE_ROOT}/device/kits/=k/ -ffile-prefix-map=${WORKSPACE_ROOT}/device/drivers/=r/ -ffile-prefix-map=${WORKSPACE_ROOT}/device/package/=d/"
           fi
           export XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding ${SHENG_MTUNE_FLAG} ${MNO_OUTLINE_ATOMICS} ${PREFIX_MAP_FLAGS}"
-          echo "Compiler tuning: SHENG_MTUNE_FLAG=${SHENG_MTUNE_FLAG:-<none>} MNO_OUTLINE_ATOMICS=${MNO_OUTLINE_ATOMICS:-<unsupported>}"
+          echo "Compiler tuning: SHENG_MTUNE_FLAG=${SHENG_MTUNE_FLAG:-<none>} MNO_OUTLINE_ATOMICS=${MNO_OUTLINE_ATOMICS:-<unsupported>} SHENG_LSE_FLAG=${SHENG_LSE_FLAG:-<unsupported>}"
           echo "PREFIX_MAP_FLAGS=${PREFIX_MAP_FLAGS:-<none>}"
-          echo "Stage-3b flags: SHENG_XNU_HOT_O3=${SHENG_XNU_HOT_O3:-1} SHENG_COLD_OZ_MOUTLINE=${SHENG_COLD_OZ_MOUTLINE:-1} SHENG_ENABLE_ORDER_FILE=${SHENG_ENABLE_ORDER_FILE:-1} SHENG_CORECRYPTO_THINLTO=${SHENG_CORECRYPTO_THINLTO:-1} SHENG_LIBPTHREAD_THINLTO=${SHENG_LIBPTHREAD_THINLTO:-1} SHENG_DRIVER_O3=${SHENG_DRIVER_O3:-1} SHENG_VROOT_SHRINK_OZ=${SHENG_VROOT_SHRINK_OZ:-1} SHENG_COLD_STORAGE_OZ=${SHENG_COLD_STORAGE_OZ:-1} SHENG_MNO_OUTLINE_ATOMICS=${SHENG_MNO_OUTLINE_ATOMICS:-1} SHENG_ATH12K_STRIP_DEBUG=${SHENG_ATH12K_STRIP_DEBUG:-0} SHENG_PGO_MODE=${SHENG_PGO_MODE:-off} SHENG_IRIS_O2=${SHENG_IRIS_O2:-1}"
+          echo "Stage-3b flags: SHENG_XNU_HOT_O3=${SHENG_XNU_HOT_O3:-1} SHENG_COLD_OZ_MOUTLINE=${SHENG_COLD_OZ_MOUTLINE:-1} SHENG_ENABLE_ORDER_FILE=${SHENG_ENABLE_ORDER_FILE:-1} SHENG_CORECRYPTO_THINLTO=${SHENG_CORECRYPTO_THINLTO:-1} SHENG_LIBPTHREAD_THINLTO=${SHENG_LIBPTHREAD_THINLTO:-1} SHENG_DRIVER_O3=${SHENG_DRIVER_O3:-1} SHENG_VROOT_SHRINK_OZ=${SHENG_VROOT_SHRINK_OZ:-1} SHENG_COLD_STORAGE_OZ=${SHENG_COLD_STORAGE_OZ:-1} SHENG_MNO_OUTLINE_ATOMICS=${SHENG_MNO_OUTLINE_ATOMICS:-1} SHENG_LSE_FLAG=${SHENG_LSE_FLAG:-<unsupported>} SHENG_ATH12K_STRIP_DEBUG=${SHENG_ATH12K_STRIP_DEBUG:-0} SHENG_PGO_MODE=${SHENG_PGO_MODE:-off} SHENG_IRIS_O2=${SHENG_IRIS_O2:-1}"
           ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
           ./unixnu fetch --os macos-27
           python3 ../device/scripts/extract-files.py --device ../device

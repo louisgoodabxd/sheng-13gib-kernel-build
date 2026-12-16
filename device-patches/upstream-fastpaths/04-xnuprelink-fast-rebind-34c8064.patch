@@ -1,0 +1,521 @@
+diff --git a/fileset_emit.py b/fileset_emit.py
+index c70e851..9a63ca7 100755
+--- a/fileset_emit.py
++++ b/fileset_emit.py
+@@ -40,20 +40,33 @@ FILESET_DATA_POOLS = (
+ )
+ 
+ 
++_RETAB_BYTES = bytes.fromhex('ff0f5fd6')
++_PACIBSP_BYTES = bytes.fromhex('7f2303d5')
++_COMPILED_MATH_POOLS = tuple((bytes.fromhex(p), size, digest) for p, size, digest in FILESET_MATH_POOLS)
++_COMPILED_DATA_POOLS = tuple((bytes.fromhex(p), size, digest) for p, size, digest in FILESET_DATA_POOLS)
++_STRUCT_I = struct.Struct('<I')
++_STRUCT_Q = struct.Struct('<Q')
++_STRUCT_H = struct.Struct('<H')
++_STRUCT_IHHQIH = struct.Struct('<IHHQIH')
++
++
+ def inline_data_ranges(blob, pools=FILESET_MATH_POOLS):
+     result = []
+-    for prefix, size, digest in pools:
++    compiled_math = _COMPILED_MATH_POOLS if pools is FILESET_MATH_POOLS else \
++        tuple((bytes.fromhex(p), size, digest) for p, size, digest in pools)
++    blob_len = len(blob)
++    for needle, size, digest in compiled_math:
+         search = 0
+-        while (search := blob.find(bytes.fromhex(prefix), search)) >= 0:
+-            if search >= 4 and search % 4 == 0 and blob[search - 4:search] == bytes.fromhex('ff0f5fd6') \
+-                    and blob[search + size:search + size + 4] == bytes.fromhex('7f2303d5') \
++        while (search := blob.find(needle, search)) >= 0:
++            if search >= 4 and (search & 3) == 0 and blob[search - 4:search] == _RETAB_BYTES \
++                    and blob[search + size:search + size + 4] == _PACIBSP_BYTES \
+                     and hashlib.sha256(blob[search:search + size]).hexdigest() == digest:
+                 result.append((search, search + size))
+             search += 4
+-    for prefix, size, digest in FILESET_DATA_POOLS:
++    for needle, size, digest in _COMPILED_DATA_POOLS:
+         search = 0
+-        while (search := blob.find(bytes.fromhex(prefix), search)) >= 0:
+-            if search % 4 == 0 and search + size <= len(blob) and \
++        while (search := blob.find(needle, search)) >= 0:
++            if (search & 3) == 0 and search + size <= blob_len and \
+                     hashlib.sha256(blob[search:search + size]).hexdigest() == digest:
+                 result.append((search, search + size))
+             search += 4
+@@ -214,25 +227,26 @@ class ChainReader:
+             segment = next((s for s in image.segments if s['va'] - image.base == segment_offset), None)
+             if segment is None:
+                 raise ValueError(f'Chain table outside known segments: {segment_offset:#x}')
+-            self.tables[segment['name']] = (at, pages)
++            self.tables[segment['name']] = (at, pages, segment['fileoff'])
+ 
+     def pages(self, name):
+         """page -> ordered [(offset in page, value)]."""
+         found = self.tables.get(name)
+         if not found:
+             return {}
+-        at, count = found
++        at, count, seg_fileoff = found
++        data = self.data
++        unpack_q = _STRUCT_Q.unpack_from
+         result = {}
+-        for page, start in enumerate(struct.unpack_from(f'<{count}H', self.data, at + 22)):
++        for page, start in enumerate(struct.unpack_from(f'<{count}H', data, at + 22)):
+             if start == 0xffff:
+                 continue
+             if start & 0x8000:
+                 raise ValueError('Multi-start pages are not supported')
+             offset, sites = start, []
++            page_base = seg_fileoff + page * PAGE
+             while True:
+-                value, = struct.unpack_from('<Q', self.data,
+-                                            next(s for s in self.image.segments if s['name'] == name)['fileoff']
+-                                            + page * PAGE + offset)
++                value, = unpack_q(data, page_base + offset)
+                 sites.append((offset, value))
+                 step = (value >> 51) & 0xfff
+                 if not step:
+@@ -249,11 +263,13 @@ class Emit:
+         self.data = bytearray(cache.data)
+         self.cache, self.native, self.pairs = cache, native, pairs
+         _, at = cache.entries['com.apple.kernel']
+-        self.old = Image(bytes(cache.data), at)
+-        self.old_ranges = ranges(self.old.segments)
++        cache_bytes = cache.data if isinstance(cache.data, bytes) else bytes(cache.data)
++        self.old = Image(cache_bytes, at)
++        self.old_ranges = sorted(ranges(self.old.segments))
++        self._old_starts = [begin for begin, _ in self.old_ranges]
+         self.entry_ranges = {}
+         for name, (va, entry_at) in cache.entries.items():
+-            self.entry_ranges[name] = ranges(Image(bytes(cache.data), entry_at).segments)
++            self.entry_ranges[name] = ranges(Image(cache_bytes, entry_at).segments)
+         self.owner_ranges = sorted((begin, end, name) for name, items in self.entry_ranges.items()
+                                    for begin, end in items)
+         self.owner_starts = [begin for begin, _, _ in self.owner_ranges]
+@@ -276,7 +292,8 @@ class Emit:
+         return 'com.apple.kernel'
+ 
+     def mapped(self, address):
+-        return inside(self.old_ranges, address)
++        index = bisect_right(self._old_starts, address) - 1
++        return index >= 0 and address < self.old_ranges[index][1]
+ 
+     def rebind(self, target, site):
+         if not self.mapped(target):
+@@ -343,23 +360,28 @@ class Emit:
+ 
+     def rebuild_linkedit(self):
+         """One starts table for the collection: patched kext chains plus converted native chains."""
+-        reader = ChainReader(bytes(self.data), self.cache)
++        reader = ChainReader(self.cache.data, self.cache)
+         order = [s for s in self.cache.segments] + [s for s in self.native.segments if s['size']]
+         blob = bytearray(4 + 4 * len(order))
+         offsets = []
+ 
++        pack_q = _STRUCT_Q.pack_into
++        pack_h = _STRUCT_H.pack_into
++        data = self.data
++
+         def append_piece(segment_fileoff, segment_offset, pages_of_sites):
+-            piece = bytearray(22 + 2 * (max(pages_of_sites) + 1))
+-            piece[22:] = b'\xff' * (len(piece) - 22)
++            page_count = max(pages_of_sites) + 1
++            piece = bytearray(22 + 2 * page_count)
++            piece[22:] = b'\xff' * (2 * page_count)
+             for page, chain in pages_of_sites.items():
++                page_base = segment_fileoff + page * PAGE
++                last_idx = len(chain) - 1
+                 for index, (offset, target_offset, auth, key, diversity, address_diversity) in enumerate(chain):
+-                    step = (chain[index + 1][0] - offset) // 4 if index + 1 < len(chain) else 0
+-                    at = segment_fileoff + page * PAGE + offset
+-                    struct.pack_into('<Q', self.data, at,
+-                                     chain_word(auth, key, diversity, address_diversity, target_offset, step))
+-                struct.pack_into('<H', piece, 22 + 2 * page, chain[0][0])
+-            struct.pack_into('<IHHQIH', piece, 0, len(piece), PAGE, 8, segment_offset, 0,
+-                             max(pages_of_sites) + 1)
++                    step = (chain[index + 1][0] - offset) >> 2 if index < last_idx else 0
++                    pack_q(data, page_base + offset,
++                           chain_word(auth, key, diversity, address_diversity, target_offset, step))
++                pack_h(piece, 22 + 2 * page, chain[0][0])
++            _STRUCT_IHHQIH.pack_into(piece, 0, len(piece), PAGE, 8, segment_offset, 0, page_count)
+             offsets.append(len(blob))
+             blob.extend(piece)
+ 
+diff --git a/fileset_layout.py b/fileset_layout.py
+index 384818e..153f823 100644
+--- a/fileset_layout.py
++++ b/fileset_layout.py
+@@ -3,11 +3,16 @@
+ The v2 record grammar is documented by Apple's dyld mach_o/SplitSeg.cpp.
+ Section zero denotes the Mach-O header; other ordinals follow load-command order.
+ """
++from bisect import bisect_right
+ from collections import Counter
+ import struct
+ 
+ PAGE = 0x4000
+ MASK64 = (1 << 64) - 1
++_STRUCT_I = struct.Struct('<I')
++_STRUCT_Q = struct.Struct('<Q')
++_STRUCT_7I = struct.Struct('<7I')
++_STRUCT_IHHQIH = struct.Struct('<IHHQIH')
+ 
+ 
+ def align(value, alignment=PAGE):
+@@ -24,16 +29,24 @@ def split_references(image):
+         raise ValueError('Expected complete split-segment v2 information')
+     at = 1
+ 
++    blob_len = len(blob)
++
+     def uleb():
+         nonlocal at
+-        result = 0
+-        for shift in range(0, 70, 7):
+-            if at >= len(blob):
++        if at >= blob_len:
++            raise ValueError('Truncated split-segment ULEB')
++        byte = blob[at]
++        at += 1
++        if byte < 128:
++            return byte
++        result = byte & 127
++        for shift in range(7, 70, 7):
++            if at >= blob_len:
+                 raise ValueError('Truncated split-segment ULEB')
+             byte = blob[at]
+             at += 1
+             result |= (byte & 127) << shift
+-            if not byte & 128:
++            if byte < 128:
+                 if result > MASK64:
+                     raise ValueError('Overflowing split-segment ULEB')
+                 return result
+@@ -69,11 +82,64 @@ def encode_uleb(value):
+     return result
+ 
+ 
++def _count_fixups(image):
++    """Count chained fixup sites without allocating a full address dictionary."""
++    found = image.command(0x80000034)
++    if not found:
++        return 0
++    data = image.data
++    dataoff, _ = struct.unpack_from('<II', data, found[0] + 8)
++    _, starts_offset, _, _, imports, _, _ = _STRUCT_7I.unpack_from(data, dataoff)
++    if imports:
++        raise ValueError('Chained fixup imports are not supported')
++    table = dataoff + starts_offset
++    count, = _STRUCT_I.unpack_from(data, table)
++    segs = [(s['va'], s['va'] + s['filesize'], s['fileoff']) for s in image.segments if s['filesize']]
++    unpack_q = _STRUCT_Q.unpack_from
++    total = 0
++    for index in range(count):
++        relative, = _STRUCT_I.unpack_from(data, table + 4 + 4 * index)
++        if not relative:
++            continue
++        at = table + relative
++        _, page_size, fmt, segment_offset, _, pages = _STRUCT_IHHQIH.unpack_from(data, at)
++        if fmt not in (7, 8):
++            raise ValueError(f'Unsupported chained pointer format {fmt}')
++        seg_va = image.base + segment_offset
++        seg_match = next((s for s in segs if s[0] <= seg_va < s[1]), None)
++        for page, start in enumerate(struct.unpack_from(f'<{pages}H', data, at + 22)):
++            if start == 0xffff:
++                continue
++            if start & 0x8000:
++                raise ValueError('Multi-start pages are not supported')
++            site = seg_va + page * page_size + start
++            while True:
++                if seg_match is not None and seg_match[0] <= site and site + 8 <= seg_match[1]:
++                    file_at = seg_match[2] + site - seg_match[0]
++                else:
++                    file_at = image.offset(site, 8)
++                value, = unpack_q(data, file_at)
++                if fmt == 8:
++                    if (value >> 30) & 3:
++                        raise ValueError('Only cache level 0 is supported')
++                    step = (value >> 51) & 0xfff
++                else:
++                    if (value >> 62) & 1:
++                        raise ValueError('Chained binds are not supported')
++                    step = (value >> 51) & 0x7ff
++                total += 1
++                if not step:
++                    break
++                site += step * 4
++    return total
++
++
+ class Layout:
+     """Fit native segments around retained kexts, preserving their relative addresses."""
+     def __init__(self, cache, native, closure):
+         from kc_image import Image
+         self.cache, self.native = cache, native
++        self._native_segments = {s['name']: s for s in native.segments}
+         self.roots = {s['name']: dict(s) for s in cache.segments}
+         self.occupied = []
+         self.retained_code = []
+@@ -122,7 +188,8 @@ class Layout:
+         link['size'] = link['filesize'] = self.cursor - link['fileoff']
+         # Reserve enough root-linkedit space for new starts/fixups tables. This
+         # is derived from site counts, not a bound tied to one release.
+-        fixup_count = len(cache.fixups()) + len(native.fixups())
++        self._native_fixups = native.fixups()
++        fixup_count = _count_fixups(cache) + len(self._native_fixups)
+         self.table_begin = self.cursor
+         self.allocate(align(fixup_count * 2 + len(native.function_starts()) * 10 + 0x10000))
+         self.table_end = self.cursor
+@@ -147,8 +214,34 @@ class Layout:
+             self.reserve(segment['name'], address)
+         self.size = self.cursor
+         self.validate()
++        self._build_lookup_tables()
++
++    def _build_lookup_tables(self):
++        # Precompute O(log S) translation and O(1) section-ordinal tables used across all relocations.
++        va_spans = sorted((s['va'], s['va'] + s['size'], self.placements[s['name']] - s['va'])
++                          for s in self.native.segments if s['size'])
++        self._va_unique = all(a[1] <= b[0] for a, b in zip(va_spans, va_spans[1:]))
++        self._va_spans = va_spans
++        self._va_starts = [b for b, _, _ in va_spans]
++        file_spans = sorted((s['fileoff'], s['fileoff'] + s['filesize'],
++                             self.placements[s['name']] - self.cache.base - s['fileoff'])
++                            for s in self.native.segments if s['filesize'])
++        self._file_unique = all(a[1] <= b[0] for a, b in zip(file_spans, file_spans[1:]))
++        self._file_spans = file_spans
++        self._file_starts = [b for b, _, _ in file_spans]
++        text_seg = self.segment('__TEXT')
++        sec_info = [(self.native.base, text_seg['size'], self.placements['__TEXT'] - self.native.base,
++                     text_seg['fileoff'], text_seg['va'] + text_seg['filesize'])]
++        for section in self.native.sections:
++            seg = self._native_segments[section['segment']]
++            sec_info.append((section['va'], section['size'], self.placements[seg['name']] - seg['va'],
++                             seg['fileoff'] - seg['va'], seg['va'] + seg['filesize']))
++        self._sec_info = sec_info
+ 
+     def segment(self, name):
++        segs = getattr(self, '_native_segments', None)
++        if segs is not None:
++            return segs[name]
+         return next(s for s in self.native.segments if s['name'] == name)
+ 
+     def allocate(self, size):
+@@ -196,6 +289,13 @@ class Layout:
+         raise ValueError(f'No room for {size:#x} bytes in {root_name}: the largest free run is {largest:#x} bytes')
+ 
+     def translate(self, address):
++        if getattr(self, '_va_unique', False):
++            idx = bisect_right(self._va_starts, address) - 1
++            if idx >= 0:
++                begin, end, delta = self._va_spans[idx]
++                if address < end:
++                    return address + delta
++            raise ValueError(f'Native address has no unique segment: {address:#x}')
+         matches = [s for s in self.native.segments if s['va'] <= address < s['va'] + s['size']]
+         if len(matches) != 1:
+             raise ValueError(f'Native address has no unique segment: {address:#x}')
+@@ -203,6 +303,14 @@ class Layout:
+         return self.placements[segment['name']] + address - segment['va']
+ 
+     def section_address(self, ordinal, offset, new=False):
++        sec_info = getattr(self, '_sec_info', None)
++        if sec_info is not None:
++            va, size, delta, _, _ = sec_info[ordinal]
++            if offset > size:
++                if ordinal == 0:
++                    raise ValueError('Header-relative split-segment offset is out of range')
++                raise ValueError(f'Split-segment offset exceeds section {ordinal}')
++            return va + offset + (delta if new else 0)
+         if ordinal == 0:
+             if offset > self.segment('__TEXT')['size']:
+                 raise ValueError('Header-relative split-segment offset is out of range')
+@@ -214,6 +322,13 @@ class Layout:
+         return section['va'] + offset + delta
+ 
+     def file(self, old_offset, length=1):
++        if getattr(self, '_file_unique', False):
++            idx = bisect_right(self._file_starts, old_offset) - 1
++            if idx >= 0:
++                begin, end, delta = self._file_spans[idx]
++                if old_offset + length <= end:
++                    return old_offset + delta
++            raise ValueError(f'Native file offset has no unique segment: {old_offset:#x}')
+         matches = [s for s in self.native.segments
+                    if s['filesize'] and s['fileoff'] <= old_offset
+                    and old_offset + length <= s['fileoff'] + s['filesize']]
+@@ -292,16 +407,43 @@ def relocate_native(data, layout):
+     """Apply exact linker records, retaining PAC metadata for the root chain writer."""
+     from kc_image import signed
+     native, base = layout.native, layout.cache.base
+-    fixups = native.fixups()
++    native_data = native.data
++    sec_info = getattr(layout, '_sec_info', None)
++    unpack_i, unpack_q = _STRUCT_I.unpack_from, _STRUCT_Q.unpack_from
++    pack_i, pack_q = _STRUCT_I.pack_into, _STRUCT_Q.pack_into
++    fixups = getattr(layout, '_native_fixups', None)
++    if fixups is None:
++        fixups = native.fixups()
+     pointers, counts, written = {}, Counter(), set()
+     for kind, si, so, ti, to in split_references(native):
+-        source = layout.section_address(si, so)
+-        target = layout.section_address(ti, to)
+-        new_source = layout.section_address(si, so, True)
+-        new_target = layout.section_address(ti, to, True)
+         width = 8 if kind in (2, 4, 13) else 4
++        if sec_info is not None:
++            s_va, s_size, s_delta, s_file_delta, s_file_end = sec_info[si]
++            if so > s_size:
++                if si == 0:
++                    raise ValueError('Header-relative split-segment offset is out of range')
++                raise ValueError(f'Split-segment offset exceeds section {si}')
++            t_va, t_size, t_delta, _, _ = sec_info[ti]
++            if to > t_size:
++                if ti == 0:
++                    raise ValueError('Header-relative split-segment offset is out of range')
++                raise ValueError(f'Split-segment offset exceeds section {ti}')
++            source = s_va + so
++            target = t_va + to
++            new_source = source + s_delta
++            new_target = target + t_delta
++            if si != 0 and source + width <= s_file_end:
++                file_at = source + s_file_delta
++            else:
++                file_at = native.offset(source, width)
++            original = (unpack_q if width == 8 else unpack_i)(native_data, file_at)[0]
++        else:
++            source = layout.section_address(si, so)
++            target = layout.section_address(ti, to)
++            new_source = layout.section_address(si, so, True)
++            new_target = layout.section_address(ti, to, True)
++            original = int.from_bytes(native.read(source, width), 'little')
+         at = new_source - base
+-        original = int.from_bytes(native.read(source, width), 'little')
+         if source in written:
+             raise ValueError(f'Duplicate split-segment site {source:#x}')
+         written.add(source)
+@@ -351,7 +493,7 @@ def relocate_native(data, layout):
+             value = (original & 0xfc000000) | ((displacement >> 2) & 0x3ffffff)
+         else:
+             raise ValueError(f'Unsupported native split-segment kind {kind}')
+-        data[at:at + width] = value.to_bytes(width, 'little')
++        (pack_q if width == 8 else pack_i)(data, at, value)
+         counts[f'kind_{kind}'] += 1
+     for site, pointer in fixups.items():
+         new_site = layout.translate(site)
+diff --git a/fileset_segmented.py b/fileset_segmented.py
+index 00ae54b..39c8c72 100644
+--- a/fileset_segmented.py
++++ b/fileset_segmented.py
+@@ -1,9 +1,14 @@
+ """Emit a coalesced kernel collection using per-segment native relocation."""
++from bisect import bisect_right
+ from collections import defaultdict
+ import hashlib
+ import hmac
+ import struct
+ 
++_STRUCT_I = struct.Struct('<I')
++_STRUCT_Q = struct.Struct('<Q')
++_STRUCT_H = struct.Struct('<H')
++
+ from fileset_emit import (Emit, ChainReader, decode, chain_word, PAGE, MASK64,
+                           LC_SEGMENT_64, LC_SYMTAB, LC_DYLD_CHAINED_FIXUPS,
+                           LC_FILESET_ENTRY, LC_UNIXTHREAD, MH_DYLIB_IN_CACHE)
+@@ -95,30 +100,50 @@ class SegmentedEmit(Emit):
+                     self.report['kext_chain_sites_kept'] += 1
+         order = list(self.layout.roots.values())
+         blob = bytearray(4 + 4 * len(order))
+-        struct.pack_into('<I', blob, 0, len(order))
++        _STRUCT_I.pack_into(blob, 0, len(order))
+         grouped = defaultdict(lambda: defaultdict(list))
++        root_spans = sorted((s['va'], s['va'] + s['filesize'], i) for i, s in enumerate(order) if s['filesize'])
++        root_starts = [b for b, _, _ in root_spans]
++        roots_disjoint = all(a[1] <= b[0] for a, b in zip(root_spans, root_spans[1:]))
++        cur_va = cur_end = 0
++        cur_idx = -1
+         for site, pointer in sorted(pointers.items()):
+-            matches = [i for i, s in enumerate(order) if s['va'] <= site and site + 8 <= s['va'] + s['filesize']]
+-            if len(matches) != 1 or site % 4:
++            if site & 3:
+                 raise ValueError(f'Fixup is not within one root mapping: {site:#x}')
+-            index = matches[0]
+-            relative = site - order[index]['va']
++            if roots_disjoint:
++                if not (cur_va <= site and site + 8 <= cur_end):
++                    pos = bisect_right(root_starts, site) - 1
++                    if pos < 0 or site + 8 > root_spans[pos][1]:
++                        raise ValueError(f'Fixup is not within one root mapping: {site:#x}')
++                    cur_va, cur_end, cur_idx = root_spans[pos]
++                index = cur_idx
++                relative = site - cur_va
++            else:
++                matches = [i for i, s in enumerate(order) if s['va'] <= site and site + 8 <= s['va'] + s['filesize']]
++                if len(matches) != 1:
++                    raise ValueError(f'Fixup is not within one root mapping: {site:#x}')
++                index = matches[0]
++                relative = site - order[index]['va']
+             grouped[index][relative // PAGE].append((relative % PAGE, pointer))
++        pack_h, pack_q, data, base = _STRUCT_H.pack_into, _STRUCT_Q.pack_into, self.data, self.cache.base
+         for index, pages in grouped.items():
+             count = max(pages) + 1
+             if count > 65535:
+                 raise ValueError('Too many chained-fixup pages')
+             piece = bytearray(struct.pack('<IHHQIH', 22 + count*2, PAGE, 8,
+-                                         order[index]['va'] - self.cache.base, 0, count))
++                                         order[index]['va'] - base, 0, count))
+             piece.extend(b'\xff\xff' * count)
++            seg_fileoff = order[index]['fileoff']
+             for page, sites in pages.items():
+-                struct.pack_into('<H', piece, 22 + page*2, sites[0][0])
++                pack_h(piece, 22 + page*2, sites[0][0])
++                page_base = seg_fileoff + page * PAGE
++                last_n = len(sites) - 1
+                 for n, (offset, pointer) in enumerate(sites):
+                     target, auth, key, diversity, addrdiv = pointer
+-                    step = (sites[n+1][0]-offset)//4 if n+1 < len(sites) else 0
+-                    word = chain_word(auth, key, diversity, addrdiv, target-self.cache.base, step)
+-                    struct.pack_into('<Q', self.data, order[index]['fileoff']+page*PAGE+offset, word)
+-            struct.pack_into('<I', blob, 4 + index*4, len(blob))
++                    step = (sites[n+1][0]-offset)>>2 if n < last_n else 0
++                    word = chain_word(auth, key, diversity, addrdiv, target-base, step)
++                    pack_q(data, page_base+offset, word)
++            _STRUCT_I.pack_into(blob, 4 + index*4, len(blob))
+             blob.extend(piece)
+         blob = struct.pack('<7I', 0, 28, 28, 28, 0, 1, 0) + blob
+         self.fixups_at, self.fixups_size = self.append_table(blob), len(blob)
+@@ -205,18 +230,21 @@ class SegmentedEmit(Emit):
+                         self.patch_adrp_pair(segment,producer-segment['va'],pc-segment['va'],target,scale)
+                 # An ADRP into the old kernel without a proven consumer cannot
+                 # be silently left pointing at discarded code or data.
+-                for offset in range(0,len(blob)-3,4):
+-                    if inside(pools,offset):
+-                        continue
+-                    word, = struct.unpack_from('<I',blob,offset)
+-                    pc = segment['va']+offset
+-                    if word & 0x9f000000 != 0x90000000 or pc in producers:
+-                        continue
+-                    immediate = signed(((word>>5)&0x7ffff)<<2 | ((word>>29)&3),21)
+-                    page = (pc & ~4095)+(immediate<<12)
+-                    if self.mapped(page):
+-                        self.missing[name][page] += 1
+-                        self.report['unproven_kernel_page_references'] += 1
++                seg_va = segment['va']
++                iter_words = _STRUCT_I.iter_unpack
++                begin = 0
++                for end, next_begin in pools + [(len(blob), len(blob))]:
++                    span_end = begin + ((end - begin) & ~3)
++                    pc = seg_va + begin
++                    for (word,) in iter_words(memoryview(blob)[begin:span_end]):
++                        if (word & 0x9f000000) == 0x90000000 and pc not in producers:
++                            immediate = signed(((word>>5)&0x7ffff)<<2 | ((word>>29)&3),21)
++                            page = (pc & ~4095)+(immediate<<12)
++                            if self.mapped(page):
++                                self.missing[name][page] += 1
++                                self.report['unproven_kernel_page_references'] += 1
++                        pc += 4
++                    begin = next_begin
+ 
+     def patch_entry_header(self):
+         rebuilt = []
