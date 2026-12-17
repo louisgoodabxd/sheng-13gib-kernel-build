@@ -1,8 +1,8 @@
 diff --git a/NativeUfs.cpp b/NativeUfs.cpp
-index 410af98..f35e855 100644
+index 410af98..89a1859 100644
 --- a/NativeUfs.cpp
 +++ b/NativeUfs.cpp
-@@ -1945,6 +1945,142 @@ static volatile uint64_t gWindowRequests = 0, gWindowBytes = 0, gWindowTicks = 0
+@@ -1945,6 +1945,163 @@ static volatile uint64_t gWindowRequests = 0, gWindowBytes = 0, gWindowTicks = 0
  // [0] requested bounce KiB (default 128), [1] active bounce KiB, [2] contiguous buffers allocated, [3] fallback steps taken.
  extern "C" volatile uint32_t native_ufs_bounce_stats[4] = { 128u, 128u, 0u, 0u };
  
@@ -21,22 +21,77 @@ index 410af98..f35e855 100644
 +  return __atomic_load_n (&gDirectSetting, __ATOMIC_ACQUIRE) != 0;
 +}
 +
-+static void directDmaClean (void *ctx, uint64_t offset, uint64_t bytes)
++extern "C" void dcache_incoherent_io_flush64 (addr64_t pa, unsigned int size, unsigned int remaining, unsigned int *res);
++
++struct DirectSyncContext {
++  const UfsPrd *prds;
++  unsigned prdCount;
++};
++
++static void directDmaFlushPrds (void *ctx, uint64_t, uint64_t)
 +{
-+  cacheCivac (static_cast<uint8_t *> (ctx) + static_cast<size_t> (offset), static_cast<size_t> (bytes));
++  const DirectSyncContext *syncCtx = static_cast<const DirectSyncContext *> (ctx);
++  for (unsigned i = 0; i < syncCtx->prdCount; ++i) {
++    unsigned int res = 0;
++    dcache_incoherent_io_flush64 (syncCtx->prds[i].addr, syncCtx->prds[i].bytes, 0, &res);
++  }
 +}
 +
-+static void directDmaInvalidate (void *ctx, uint64_t offset, uint64_t bytes)
-+{
-+  cacheInvalidate (static_cast<uint8_t *> (ctx) + static_cast<size_t> (offset), static_cast<size_t> (bytes));
-+}
++// Off-stack scratch workspace pool for direct-read planning (avoids ~3.5 KiB stack arrays and any VM map).
++// 64 entries matches a lock-free 64-bit bitmap and exceeds kSlots (32) active commands.
++static constexpr unsigned kDirectPoolSlots = 64;
++struct DirectScratch {
++  UfsPrd prds[kDirectMaxPrds];
++  UfsDirectChunk chunks[kDirectMaxChunks];
++};
++static DirectScratch gDirectPool[kDirectPoolSlots];
++static uint64_t gDirectPoolFree = ~0ULL;
 +
-+// Transport adapter for ufsDirectRead (RootDirectRead.h): owns the descriptor prepare/complete pair,
-+// the physical segment walk, the CPU mapping, and the slot/command retry loop.
++// Transport adapter for ufsDirectRead (RootDirectRead.h): acquires off-stack planner storage, owns the
++// descriptor prepare/complete pair, streams physical segments directly into PRDs without kernel_task
++// mapping, syncs DMA cache by physical address, and drives the slot/command retry loop.
 +struct DirectReadOps {
 +  IOMemoryDescriptor *buffer = nullptr;
-+  IOMemoryMap *dmaMap = nullptr;
++  int scratchIndex = -1;
 +  bool prepared = false;
++
++  DirectReadOps () = default;
++  DirectReadOps (const DirectReadOps &) = delete;
++  DirectReadOps &operator= (const DirectReadOps &) = delete;
++  ~DirectReadOps ()
++  {
++    releaseWorkspace ();
++  }
++
++  bool acquireWorkspace (UfsPrd **prdsOut, unsigned *prdCapOut,
++                         UfsDirectChunk **chunksOut, unsigned *chunkCapOut)
++  {
++    if (scratchIndex >= 0 || !prdsOut || !prdCapOut || !chunksOut || !chunkCapOut) return false;
++    uint64_t mask = __atomic_load_n (&gDirectPoolFree, __ATOMIC_ACQUIRE);
++    while (mask) {
++      const unsigned idx = static_cast<unsigned> (__builtin_ctzll (mask));
++      const uint64_t next = mask & (mask - 1);
++      if (__atomic_compare_exchange_n (&gDirectPoolFree, &mask, next, true,
++                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++        scratchIndex = static_cast<int> (idx);
++        *prdsOut = gDirectPool[idx].prds;
++        *prdCapOut = kDirectMaxPrds;
++        *chunksOut = gDirectPool[idx].chunks;
++        *chunkCapOut = kDirectMaxChunks;
++        return true;
++      }
++    }
++    return false;
++  }
++
++  void releaseWorkspace ()
++  {
++    if (scratchIndex >= 0) {
++      const uint64_t bit = 1ULL << static_cast<unsigned> (scratchIndex);
++      scratchIndex = -1;
++      __atomic_or_fetch (&gDirectPoolFree, bit, __ATOMIC_RELEASE);
++    }
++  }
 +
 +  bool prepare ()
 +  {
@@ -51,60 +106,26 @@ index 410af98..f35e855 100644
 +    prepared = false;
 +    buffer->complete (kIODirectionIn);
 +  }
-+  bool physicalRanges (uint64_t bytes, UfsPhysicalRange *ranges, unsigned capacity, unsigned *countOut)
++  bool planPhysicalSegments (uint64_t bytes, UfsDirectPlanner &planner)
 +  {
-+    if (!ranges || !countOut || !bytes) return false;
++    if (!buffer || !bytes) return false;
 +    uint64_t offset = 0;
-+    unsigned count = 0;
 +    while (offset < bytes) {
 +      IOByteCount segment = 0;
 +      const IOPhysicalAddress address = buffer->getPhysicalSegment (offset, &segment, kIOMemoryMapperNone);
 +      uint64_t length = static_cast<uint64_t> (segment);
 +      if (!address || !length) return false;
 +      if (length > bytes - offset) length = bytes - offset;
-+      if (count == capacity) return false;
-+      ranges[count].pa = static_cast<uint64_t> (address);
-+      ranges[count].bytes = length;
-+      ++count;
++      if (!planner.feed (static_cast<uint64_t> (address), length)) return false;
 +      offset += length;
 +    }
-+    if (!count || offset != bytes) return false;
-+    *countOut = count;
-+    return true;
-+  }
-+  void *mapCpuVa (uint64_t bytes, bool *owned)
-+  {
-+    if (owned) *owned = false;
-+    dmaMap = nullptr;
-+    if (!buffer || !bytes) return nullptr;
-+    if (IOBufferMemoryDescriptor *bufMem = OSDynamicCast (IOBufferMemoryDescriptor, buffer)) {
-+      void *const noCopy = bufMem->getBytesNoCopy ();
-+      if (noCopy && static_cast<uint64_t> (bufMem->getLength ()) >= bytes &&
-+          ((reinterpret_cast<uintptr_t> (noCopy) & 63) == 0)) return noCopy;
-+    }
-+    IOMemoryMap *map = buffer->createMappingInTask (kernel_task, 0, kIOMapAnywhere);
-+    if (!map) return nullptr;
-+    const uint64_t length = static_cast<uint64_t> (map->getLength ());
-+    const uintptr_t address = static_cast<uintptr_t> (map->getVirtualAddress ());
-+    if (length < bytes || !address || (address & 63)) {
-+      map->release ();
-+      return nullptr;
-+    }
-+    dmaMap = map;
-+    if (owned) *owned = true;
-+    return reinterpret_cast<void *> (address);
-+  }
-+  void unmapCpuVa (void *, bool owned)
-+  {
-+    if (owned && dmaMap) {
-+      dmaMap->release ();
-+      dmaMap = nullptr;
-+    }
++    return offset == bytes;
 +  }
 +  UfsDirectIssueResult issue (uint64_t lba, uint32_t blocks, const UfsPrd *prds, unsigned prdCount,
-+                              uint32_t dataBytes, uint64_t offset, uint8_t *cpuVa)
++                              uint32_t dataBytes, uint64_t offset)
 +  {
-+    UfsDmaSync sync = { cpuVa, directDmaClean, directDmaInvalidate };
++    DirectSyncContext syncCtx = { prds, prdCount };
++    UfsDmaSync sync = { &syncCtx, directDmaFlushPrds, directDmaFlushPrds };
 +    bool pooled = false;
 +    const UfsSlot slot = hostSlotTake (&pooled);
 +    gRootDiagnostic.lba = lba;
@@ -145,7 +166,7 @@ index 410af98..f35e855 100644
  // One read-only window of the root image as a block device: 512-byte sectors on top of 4096-byte
  // UFS blocks, so the unchanged dmg disk images (GPT with 512-byte sectors) parse as they do on
  // the virtio path.
-@@ -2596,6 +2732,31 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
+@@ -2596,6 +2753,31 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
    if (!online) {
      return kIOReturnNotReady;
    }
@@ -177,7 +198,7 @@ index 410af98..f35e855 100644
    struct Operations {
      IOMemoryDescriptor *buffer;
  #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !SHENG_SKIP_VROOT_VERIFY
-@@ -2652,7 +2813,6 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
+@@ -2652,7 +2834,6 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
      , &verified, &table
  #endif
    };
@@ -447,11 +468,11 @@ index c856dbf..7638cda 100644
    if (!gHost.ready || !cdb || !cdbLen || cdbLen > 16 || direction > 2 || bytes > kDataMax || (bytes & 3) ||
        (bytes ? (!direction || !buf) : direction)) return kIOReturnBadArgument;
 diff --git a/RootDirectRead.h b/RootDirectRead.h
-new file mode 100644
-index 0000000..0468c91
+new file mode 100755
+index 0000000..eee68e9
 --- /dev/null
 +++ b/RootDirectRead.h
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,273 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Zero-copy root window reads: eligibility, physical-segment planning and a transport-agnostic
 +// descriptor/bounce fallback engine. No IOKit headers; the caller supplies IOReturn and the ops.
@@ -471,7 +492,8 @@ index 0000000..0468c91
 +static constexpr unsigned kMaxPrds = 64;
 +static constexpr uint32_t kXferMax = 1U << 20, kPrdMax = 256U << 10;
 +
-+// Stack budgets of the direct path. Kept modest so the kernel stack stays bounded.
++// Descriptor/chunk planner budgets. The transport adapter supplies off-stack scratch storage so the
++// kernel direct-read stack frame stays minimal.
 +static constexpr unsigned kDirectMaxRanges = 128;
 +static constexpr unsigned kDirectMaxPrds = 80;
 +static constexpr unsigned kDirectMaxChunks = 8;
@@ -509,6 +531,111 @@ index 0000000..0468c91
 +  return true;
 +}
 +
++// Streaming physical-segment coalescer and chunk packer. Keeps stack footprint small (~72 B) by
++// feeding ranges one segment at a time directly into adapter-supplied off-stack PRD/chunk storage.
++struct UfsDirectPlanner {
++  UfsPrd *prds = nullptr;
++  unsigned prdCapacity = 0;
++  UfsDirectChunk *chunks = nullptr;
++  unsigned chunkCapacity = 0;
++  uint64_t dmaLimit = 0;
++  uint64_t expectedBytes = 0;
++  uint64_t total = 0;
++  uint64_t pendingPa = 0;
++  uint64_t pendingBytes = 0;
++  unsigned prdCount = 0;
++  unsigned chunkCount = 0;
++  bool havePending = false;
++  bool failed = false;
++
++  bool begin (UfsPrd *prdsOut, unsigned prdCap, UfsDirectChunk *chunksOut, unsigned chunkCap,
++              uint64_t limit, uint64_t expected)
++  {
++    if (!prdsOut || !prdCap || !chunksOut || !chunkCap || !limit || !expected || (expected & 4095)) {
++      failed = true;
++      return false;
++    }
++    prds = prdsOut;
++    prdCapacity = prdCap;
++    chunks = chunksOut;
++    chunkCapacity = chunkCap;
++    dmaLimit = limit;
++    expectedBytes = expected;
++    total = pendingPa = pendingBytes = 0;
++    prdCount = chunkCount = 0;
++    havePending = failed = false;
++    return true;
++  }
++
++  bool emitPending ()
++  {
++    uint64_t at = pendingPa, left = pendingBytes;
++    while (left) {
++      if (prdCount == prdCapacity) {
++        failed = true;
++        return false;
++      }
++      const uint32_t part = left > kPrdMax ? kPrdMax : static_cast<uint32_t> (left);
++      prds[prdCount].addr = at;
++      prds[prdCount].bytes = part;
++      ++prdCount;
++      at += part;
++      left -= part;
++    }
++    return true;
++  }
++
++  bool feed (uint64_t pa, uint64_t bytes)
++  {
++    if (failed) return false;
++    if (!pa || (pa & 4095) || !bytes || (bytes & 4095) ||
++        pa > dmaLimit || bytes > dmaLimit - pa || bytes > expectedBytes - total) {
++      failed = true;
++      return false;
++    }
++    total += bytes;
++    if (havePending && pa == pendingPa + pendingBytes) {
++      pendingBytes += bytes;
++      return true;
++    }
++    if (havePending && !emitPending ()) return false;
++    pendingPa = pa;
++    pendingBytes = bytes;
++    havePending = true;
++    return true;
++  }
++
++  bool finish (unsigned *prdCountOut, unsigned *chunkCountOut)
++  {
++    if (prdCountOut) *prdCountOut = 0;
++    if (chunkCountOut) *chunkCountOut = 0;
++    if (failed) return false;
++    if (havePending && !emitPending ()) return false;
++    if (total != expectedBytes || prdCount == 0) return false;
++
++    unsigned cc = 0, at = 0;
++    uint64_t offset = 0;
++    while (at < prdCount) {
++      if (cc == chunkCapacity) return false;
++      UfsDirectChunk chunk = { at, 0, offset, 0 };
++      while (at < prdCount && chunk.prdCount < kMaxPrds &&
++             chunk.bytes + prds[at].bytes <= kXferMax) {
++        chunk.bytes += prds[at].bytes;
++        ++chunk.prdCount;
++        ++at;
++      }
++      if (!chunk.prdCount || !chunk.bytes) return false;
++      chunks[cc++] = chunk;
++      offset += chunk.bytes;
++    }
++    if (offset != expectedBytes) return false;
++    chunkCount = cc;
++    if (prdCountOut) *prdCountOut = prdCount;
++    if (chunkCountOut) *chunkCountOut = cc;
++    return true;
++  }
++};
++
 +// Planners validate every range before producing output; any failure rejects the whole request before DMA.
 +// Ranges are in logical order. Contiguous ranges are merged, runs split at kPrdMax, then PRDs are greedily
 +// packed into commands with at most kMaxPrds entries and at most kXferMax bytes.
@@ -520,77 +647,13 @@ index 0000000..0468c91
 +{
 +  if (prdCountOut) *prdCountOut = 0;
 +  if (chunkCountOut) *chunkCountOut = 0;
-+  if (!ranges || !rangeCount || !prds || !prdCapacity || !chunks || !chunkCapacity) return false;
-+  if (!dmaLimit || !expectedBytes || (expectedBytes & 4095)) return false;
-+
-+  unsigned prdCount = 0;
-+  uint64_t total = 0;
-+  bool havePending = false;
-+  uint64_t pendingPa = 0, pendingBytes = 0;
-+
-+  // Validate and coalesce into PRDs. The pending range is merged before splitting so a contiguous
-+  // 1 MiB run becomes four PRDs rather than the segment count of its caller.
++  if (!ranges || !rangeCount) return false;
++  UfsDirectPlanner planner;
++  if (!planner.begin (prds, prdCapacity, chunks, chunkCapacity, dmaLimit, expectedBytes)) return false;
 +  for (unsigned i = 0; i < rangeCount; ++i) {
-+    const uint64_t pa = ranges[i].pa;
-+    const uint64_t bytes = ranges[i].bytes;
-+    if (!pa || (pa & 4095) || !bytes || (bytes & 4095)) return false;
-+    if (pa > dmaLimit || bytes > dmaLimit - pa) return false;
-+    if (bytes > expectedBytes - total) return false;
-+    total += bytes;
-+    if (havePending && pa == pendingPa + pendingBytes) {
-+      pendingBytes += bytes;
-+      continue;
-+    }
-+    if (havePending) {
-+      uint64_t at = pendingPa, left = pendingBytes;
-+      while (left) {
-+        if (prdCount == prdCapacity) return false;
-+        const uint32_t part = left > kPrdMax ? kPrdMax : static_cast<uint32_t> (left);
-+        prds[prdCount].addr = at;
-+        prds[prdCount].bytes = part;
-+        ++prdCount;
-+        at += part;
-+        left -= part;
-+      }
-+    }
-+    pendingPa = pa;
-+    pendingBytes = bytes;
-+    havePending = true;
++    if (!planner.feed (ranges[i].pa, ranges[i].bytes)) return false;
 +  }
-+  if (havePending) {
-+    uint64_t at = pendingPa, left = pendingBytes;
-+    while (left) {
-+      if (prdCount == prdCapacity) return false;
-+      const uint32_t part = left > kPrdMax ? kPrdMax : static_cast<uint32_t> (left);
-+      prds[prdCount].addr = at;
-+      prds[prdCount].bytes = part;
-+      ++prdCount;
-+      at += part;
-+      left -= part;
-+    }
-+  }
-+  if (total != expectedBytes || prdCount == 0) return false;
-+
-+  unsigned chunkCount = 0;
-+  unsigned at = 0;
-+  uint64_t offset = 0;
-+  while (at < prdCount) {
-+    if (chunkCount == chunkCapacity) return false;
-+    UfsDirectChunk chunk = { at, 0, offset, 0 };
-+    while (at < prdCount && chunk.prdCount < kMaxPrds &&
-+           chunk.bytes + prds[at].bytes <= kXferMax) {
-+      chunk.bytes += prds[at].bytes;
-+      ++chunk.prdCount;
-+      ++at;
-+    }
-+    if (!chunk.prdCount || !chunk.bytes) return false;
-+    chunks[chunkCount++] = chunk;
-+    offset += chunk.bytes;
-+  }
-+  if (offset != expectedBytes) return false;
-+  if (prdCountOut) *prdCountOut = prdCount;
-+  if (chunkCountOut) *chunkCountOut = chunkCount;
-+  return true;
++  return planner.finish (prdCountOut, chunkCountOut);
 +}
 +
 +// What the transport reports after a chunk issue/await. Poisoned means the controller is quarantined and
@@ -608,12 +671,14 @@ index 0000000..0468c91
 +};
 +
 +// Transport adapter contract for ufsDirectRead:
-+//   bool prepare(); bool complete();
-+//   bool physicalRanges(uint64_t bytes, UfsPhysicalRange *ranges, unsigned cap, unsigned *count);
-+//   void *mapCpuVa(uint64_t bytes, bool *owned); void unmapCpuVa(void *va, bool owned);
-+//   UfsDirectIssueResult issue(lba, blocks, prds, prdCount, dataBytes, offset, cpuVa);
-+// mapCpuVa returns null after releasing any partial map on failure. On quarantine ufsDirectRead calls
-+// neither unmapCpuVa nor complete: the descriptor's pages remain pinned and never get DMA-after-free.
++//   bool acquireWorkspace(UfsPrd **prdsOut, unsigned *prdCapOut, UfsDirectChunk **chunksOut, unsigned *chunkCapOut);
++//   void releaseWorkspace();
++//   bool prepare(); void complete();
++//   bool planPhysicalSegments(uint64_t bytes, UfsDirectPlanner &planner);
++//   UfsDirectIssueResult issue(lba, blocks, prds, prdCount, dataBytes, offset);
++// No kernel virtual mapping is requested: DMA reads target caller physical pages directly and cache maintenance
++// operates by physical address on each chunk's PRDs. On quarantine ufsDirectRead does not call complete() so the
++// descriptor's pages remain pinned against DMA-after-free, while returning host-side planner workspace.
 +template <class Ops>
 +static UfsDirectResult ufsDirectRead (Ops &ops, uint64_t absolute, uint64_t windowBytes,
 +                                      uint64_t block, uint64_t count, uint64_t bufferBytes,
@@ -623,29 +688,32 @@ index 0000000..0468c91
 +  uint64_t lba = 0, blocks = 0, reqBytes = 0;
 +  if (!ufsDirectEligible (absolute, windowBytes, block, count, bufferBytes, &lba, &blocks, &reqBytes))
 +    return fallback;
-+  if (!dmaLimit || !ops.prepare ()) return fallback;
++  if (!dmaLimit) return fallback;
 +
-+  UfsPhysicalRange ranges[kDirectMaxRanges];
-+  unsigned rangeCount = 0;
-+  const bool rangesOk = ops.physicalRanges (reqBytes, ranges, kDirectMaxRanges, &rangeCount);
-+  UfsPrd prds[kDirectMaxPrds];
-+  UfsDirectChunk chunks[kDirectMaxChunks];
++  UfsPrd *prds = nullptr;
++  UfsDirectChunk *chunks = nullptr;
++  unsigned prdCap = 0, chunkCap = 0;
++  if (!ops.acquireWorkspace (&prds, &prdCap, &chunks, &chunkCap) ||
++      !prds || !prdCap || !chunks || !chunkCap) {
++    ops.releaseWorkspace ();
++    return fallback;
++  }
++
++  if (!ops.prepare ()) {
++    ops.releaseWorkspace ();
++    return fallback;
++  }
++
++  UfsDirectPlanner planner;
 +  unsigned prdCount = 0, chunkCount = 0;
-+  if (!rangesOk || !rangeCount ||
-+      !ufsDirectPlan (ranges, rangeCount, dmaLimit, reqBytes, prds, kDirectMaxPrds,
-+                      chunks, kDirectMaxChunks, &prdCount, &chunkCount)) {
++  if (!planner.begin (prds, prdCap, chunks, chunkCap, dmaLimit, reqBytes) ||
++      !ops.planPhysicalSegments (reqBytes, planner) ||
++      !planner.finish (&prdCount, &chunkCount)) {
 +    ops.complete ();
++    ops.releaseWorkspace ();
 +    return fallback;
 +  }
 +
-+  bool owned = false;
-+  void *const vaRaw = ops.mapCpuVa (reqBytes, &owned);
-+  if (!vaRaw || (reinterpret_cast<uintptr_t> (vaRaw) & 63) != 0) {
-+    if (vaRaw) ops.unmapCpuVa (vaRaw, owned);
-+    ops.complete ();
-+    return fallback;
-+  }
-+  uint8_t *const cpuVa = static_cast<uint8_t *> (vaRaw);
 +  uint64_t done = 0;
 +  IOReturn status = kIOReturnSuccess;
 +  for (unsigned ci = 0; ci < chunkCount; ++ci) {
@@ -663,27 +731,27 @@ index 0000000..0468c91
 +    }
 +    const UfsDirectIssueResult issued = ops.issue (
 +      chunkLba, chunkBlocks, prds + chunk.firstPrd, chunk.prdCount,
-+      static_cast<uint32_t> (chunk.bytes), chunk.offset, cpuVa);
++      static_cast<uint32_t> (chunk.bytes), chunk.offset);
 +    status = issued.status;
 +    if (issued.end == UfsDirectWaitEnd::Poisoned) {
-+      // Quarantine: pages are still owned by a dead DMA. Never unmap or complete here.
++      // Quarantine: caller pages remain wired against late DMA; host-side workspace is not used by hardware.
++      ops.releaseWorkspace ();
 +      return { UfsDirectOutcome::Quarantined, status, done };
 +    }
 +    if (issued.end != UfsDirectWaitEnd::Completed || status != kIOReturnSuccess)
 +      break;
 +    done += chunk.bytes;
 +  }
-+  // Normal completion: release the temporary mapping before completing the descriptor.
-+  ops.unmapCpuVa (vaRaw, owned);
 +  ops.complete ();
++  ops.releaseWorkspace ();
 +  return { UfsDirectOutcome::Completed, status, done };
 +}
 diff --git a/tests/RootDirectRead.cpp b/tests/RootDirectRead.cpp
-new file mode 100644
-index 0000000..dd63f78
+new file mode 100755
+index 0000000..17f531f
 --- /dev/null
 +++ b/tests/RootDirectRead.cpp
-@@ -0,0 +1,775 @@
+@@ -0,0 +1,799 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Zero-copy root direct read: eligibility, physical planner, descriptor state, cache sync ordering,
 +// multi-chunk retry/partial completion and reentrant concurrency over the production command path.
@@ -829,16 +897,16 @@ index 0000000..dd63f78
 +  uint8_t *va = nullptr;
 +  uint64_t length = 0;
 +  std::vector<UfsPhysicalRange> ranges;
++  bool workspaceOk = true;
 +  bool prepareOk = true;
 +  bool rangesOk = true;
-+  bool mapOk = true;
-+  bool mapOwned = false;
-+  void *mappedVa = reinterpret_cast<void *> (static_cast <uintptr_t> (0x12345000));
++  unsigned acquireCalls = 0;
++  unsigned releaseCalls = 0;
 +  unsigned prepareCalls = 0;
 +  unsigned completeCalls = 0;
-+  unsigned unmapCalls = 0;
-+  unsigned releaseCalls = 0;
 +  unsigned issueCalls = 0;
++  UfsPrd prds[kDirectMaxPrds]{};
++  UfsDirectChunk chunks[kDirectMaxChunks]{};
 +};
 +
 +struct TestSync {
@@ -870,7 +938,26 @@ index 0000000..dd63f78
 +struct BridgeOps {
 +  TestBuffer *buffer = nullptr;
 +  TestSync *sync = nullptr;
++  bool workspaceHeld = false;
 +
++  bool acquireWorkspace (UfsPrd **prdsOut, unsigned *prdCapOut,
++                         UfsDirectChunk **chunksOut, unsigned *chunkCapOut)
++  {
++    ++buffer->acquireCalls;
++    if (!buffer->workspaceOk) return false;
++    workspaceHeld = true;
++    *prdsOut = buffer->prds;
++    *prdCapOut = kDirectMaxPrds;
++    *chunksOut = buffer->chunks;
++    *chunkCapOut = kDirectMaxChunks;
++    return true;
++  }
++  void releaseWorkspace ()
++  {
++    ++buffer->releaseCalls;
++    workspaceHeld = false;
++    logEvent ("releaseWorkspace");
++  }
 +  bool prepare ()
 +  {
 +    ++buffer->prepareCalls;
@@ -881,32 +968,20 @@ index 0000000..dd63f78
 +    ++buffer->completeCalls;
 +    logEvent ("complete");
 +  }
-+  bool physicalRanges (uint64_t, UfsPhysicalRange *ranges, unsigned capacity, unsigned *countOut)
++  bool planPhysicalSegments (uint64_t bytes, UfsDirectPlanner &planner)
 +  {
-+    if (!buffer->rangesOk || !countOut || buffer->ranges.empty() || buffer->ranges.size() > capacity) return false;
-+    for (size_t i = 0; i < buffer->ranges.size(); ++i) ranges[i] = buffer->ranges[i];
-+    *countOut = static_cast<unsigned> (buffer->ranges.size());
-+    return true;
-+  }
-+  void *mapCpuVa (uint64_t bytes, bool *owned)
-+  {
-+    *owned = false;
-+    if (!buffer->mapOk) return nullptr;
-+    if (buffer->mapOwned) {
-+      if (bytes > buffer->length) return nullptr;
-+      *owned = true;
-+      return buffer->mappedVa;
++    if (!buffer->rangesOk || buffer->ranges.empty()) return false;
++    uint64_t offset = 0;
++    for (size_t i = 0; i < buffer->ranges.size() && offset < bytes; ++i) {
++      uint64_t segLen = buffer->ranges[i].bytes;
++      if (segLen > bytes - offset) segLen = bytes - offset;
++      if (!planner.feed (buffer->ranges[i].pa, segLen)) return false;
++      offset += segLen;
 +    }
-+    return buffer->va;
-+  }
-+  void unmapCpuVa (void *, bool owned)
-+  {
-+    ++buffer->unmapCalls;
-+    if (owned) ++buffer->releaseCalls;
-+    logEvent ("unmap");
++    return offset == bytes;
 +  }
 +  UfsDirectIssueResult issue (uint64_t lba, uint32_t blocks, const UfsPrd *prds, unsigned prdCount,
-+                              uint32_t dataBytes, uint64_t offset, uint8_t *cpuVa)
++                              uint32_t dataBytes, uint64_t offset)
 +  {
 +    ++buffer->issueCalls;
 +    UfsDmaSync dmaSync = { sync, testClean, testInvalidate };
@@ -929,7 +1004,6 @@ index 0000000..dd63f78
 +      if (wait == UfsDmaWait::Poisoned) break;
 +      if (!hostRetryable (status, scsi, attempt)) break;
 +    }
-+    (void) cpuVa;
 +    hostSlotGive (slot, pooled);
 +    UfsDirectWaitEnd end = UfsDirectWaitEnd::NotIssued;
 +    if (wait == UfsDmaWait::Poisoned) end = UfsDirectWaitEnd::Poisoned;
@@ -1082,7 +1156,14 @@ index 0000000..dd63f78
 +  for (unsigned i = 0; i < 129; ++i) tooMany[i] = { 0x60000000ULL + uint64_t (i) * 0x2000, 4096 };
 +  assert (!ufsDirectPlan (tooMany.data(), 129, kBigDmaLimit, 129 * 4096ULL, prds, kDirectMaxPrds,
 +                          chunks, kDirectMaxChunks, &prdCount, &chunkCount));
-+  puts ("PASS: direct planner: coalescing, 256 KiB split, 64-PRD/1 MiB packing, gDmaLimit and overflow rejection");
++
++  // Streaming >128 contiguous small segments coalesces cleanly into 4 PRDs without a range array.
++  UfsDirectPlanner streamPlanner;
++  assert (streamPlanner.begin (prds, kDirectMaxPrds, chunks, kDirectMaxChunks, kBigDmaLimit, oneMiB));
++  for (unsigned i = 0; i < 256; ++i) assert (streamPlanner.feed (0x10000000ULL + uint64_t (i) * 4096, 4096));
++  assert (streamPlanner.finish (&prdCount, &chunkCount));
++  assert (prdCount == 4 && chunkCount == 1 && chunks[0].bytes == oneMiB);
++  puts ("PASS: direct planner: coalescing, >128-seg stream, 256 KiB split, 64-PRD/1 MiB packing, gDmaLimit and overflow rejection");
 +}
 +
 +static void testDescriptorStateAndGates ()
@@ -1093,14 +1174,13 @@ index 0000000..dd63f78
 +    alignas (4096) static uint8_t storage[2 << 20];
 +    buffer.va = storage;
 +    buffer.ranges = { { pa, bytes } };
++    buffer.workspaceOk = true;
 +    buffer.prepareOk = true;
 +    buffer.rangesOk = true;
-+    buffer.mapOk = true;
-+    buffer.mapOwned = false;
-+    buffer.prepareCalls = buffer.completeCalls = buffer.unmapCalls = buffer.releaseCalls = 0;
++    buffer.acquireCalls = buffer.releaseCalls = buffer.prepareCalls = buffer.completeCalls = buffer.issueCalls = 0;
 +  };
 +
-+  // Success: prepare and complete exactly once.
++  // Success: acquire/release workspace and prepare/complete exactly once.
 +  reset();
 +  TestBuffer buffer;
 +  setup (buffer, req, 0x20000000ULL);
@@ -1109,10 +1189,10 @@ index 0000000..dd63f78
 +  bool usedDirect = false;
 +  UfsDirectResult r = runRequest (buffer, state, 0, 8, kBigDmaLimit, true, true, false, true, &sync, &usedDirect);
 +  assert (usedDirect && r.outcome == UfsDirectOutcome::Completed && r.status == kIOReturnSuccess && r.done == req);
-+  assert (buffer.prepareCalls == 1 && buffer.completeCalls == 1 && buffer.unmapCalls == 1 &&
-+          buffer.releaseCalls == 0 && state.bounceRuns == 0);
++  assert (buffer.acquireCalls == 1 && buffer.releaseCalls == 1 &&
++          buffer.prepareCalls == 1 && buffer.completeCalls == 1 && state.bounceRuns == 0);
 +
-+  // Preflight rejection (ranges failure) -> prepare+complete once, then bounce path runs.
++  // Preflight rejection (ranges failure) -> prepare+complete once, release workspace once, bounce path runs.
 +  reset();
 +  buffer = TestBuffer();
 +  setup (buffer, req, 0x20000000ULL);
@@ -1122,39 +1202,37 @@ index 0000000..dd63f78
 +  TestSync preSync;
 +  r = runRequest (buffer, state, 0, 8, kBigDmaLimit, true, true, false, true, &preSync, &usedDirect);
 +  assert (!usedDirect && state.bounceRuns == 1 && state.directQuarantined == false);
-+  assert (buffer.prepareCalls == 1 && buffer.completeCalls == 1 && buffer.releaseCalls == 0);
++  assert (buffer.acquireCalls == 1 && buffer.releaseCalls == 1 && buffer.prepareCalls == 1 && buffer.completeCalls == 1);
 +  assert (preSync.cleanCalls == 0 && preSync.invalidateCalls == 0 && doorbellCount == 0);
 +  assert (cacheReleaseCount == 0 && cacheAcquireCount == 0);
 +
-+  // Mapping failure -> complete once, bounce fallback.
++  // Late invalid segment (segment 0 valid, segment 1 beyond dmaLimit) -> zero DMA, complete+release once, bounce.
++  reset();
++  buffer = TestBuffer();
++  setup (buffer, 8192, 0x1ffff000ULL);
++  buffer.ranges = { { 0x1ffff000ULL, 4096 }, { 0x20000000ULL, 4096 } };
++  state = RunState();
++  usedDirect = false;
++  TestSync lateSync;
++  r = runRequest (buffer, state, 0, 16, 0x20000000ULL, true, true, false, true, &lateSync, &usedDirect);
++  assert (!usedDirect && state.bounceRuns == 1);
++  assert (buffer.acquireCalls == 1 && buffer.releaseCalls == 1 &&
++          buffer.prepareCalls == 1 && buffer.completeCalls == 1 && buffer.issueCalls == 0 && doorbellCount == 0);
++  assert (lateSync.cleanCalls == 0 && lateSync.invalidateCalls == 0);
++
++  // Workspace pool saturated -> release idempotently, zero prepare/complete, bounce fallback.
 +  reset();
 +  buffer = TestBuffer();
 +  setup (buffer, req, 0x20000000ULL);
-+  buffer.mapOk = false;
++  buffer.workspaceOk = false;
 +  state = RunState();
 +  usedDirect = false;
-+  TestSync mapFailSync;
-+  r = runRequest (buffer, state, 0, 8, kBigDmaLimit, true, true, false, true, &mapFailSync, &usedDirect);
++  r = runRequest (buffer, state, 0, 8, kBigDmaLimit, true, true, false, true, nullptr, &usedDirect);
 +  assert (!usedDirect && state.bounceRuns == 1);
-+  assert (buffer.prepareCalls == 1 && buffer.completeCalls == 1 && buffer.unmapCalls == 0 && doorbellCount == 0);
-+  assert (mapFailSync.cleanCalls == 0 && mapFailSync.invalidateCalls == 0);
++  assert (buffer.acquireCalls == 1 && buffer.releaseCalls == 1 &&
++          buffer.prepareCalls == 0 && buffer.completeCalls == 0 && doorbellCount == 0);
 +
-+  // Unaligned CPU mapping -> unmap/release + complete once, no issue, bounce fallback.
-+  reset();
-+  buffer = TestBuffer();
-+  setup (buffer, req, 0x20000000ULL);
-+  buffer.mapOwned = true;
-+  buffer.mappedVa = reinterpret_cast<void *> (static_cast<uintptr_t> (0x12345001));
-+  state = RunState();
-+  usedDirect = false;
-+  TestSync unalignedSync;
-+  r = runRequest (buffer, state, 0, 8, kBigDmaLimit, true, true, false, true, &unalignedSync, &usedDirect);
-+  assert (!usedDirect && state.bounceRuns == 1);
-+  assert (buffer.prepareCalls == 1 && buffer.completeCalls == 1 && buffer.unmapCalls == 1 &&
-+          buffer.releaseCalls == 1 && buffer.issueCalls == 0);
-+  assert (unalignedSync.cleanCalls == 0 && unalignedSync.invalidateCalls == 0 && doorbellCount == 0);
-+
-+  // prepare failure -> no complete(), bounce fallback.
++  // prepare failure -> release workspace, no complete(), bounce fallback.
 +  reset();
 +  buffer = TestBuffer();
 +  setup (buffer, req, 0x20000000ULL);
@@ -1163,7 +1241,8 @@ index 0000000..dd63f78
 +  usedDirect = false;
 +  r = runRequest (buffer, state, 0, 8, kBigDmaLimit, true, true, false, true, nullptr, &usedDirect);
 +  assert (!usedDirect && state.bounceRuns == 1);
-+  assert (buffer.prepareCalls == 1 && buffer.completeCalls == 0 && buffer.unmapCalls == 0 && doorbellCount == 0);
++  assert (buffer.acquireCalls == 1 && buffer.releaseCalls == 1 &&
++          buffer.prepareCalls == 1 && buffer.completeCalls == 0 && doorbellCount == 0);
 +
 +  // Runtime gate closed cleanly: zero-copy off, no DMA limit, host not ready/poisoned, boot-arg disabled.
 +  for (int gate = 0; gate < 4; ++gate) {
@@ -1176,36 +1255,33 @@ index 0000000..dd63f78
 +    if (gate == 1) r = runRequest (buffer, state, 0, 8, 0, true, true, false, true, nullptr, &usedDirect);
 +    if (gate == 2) r = runRequest (buffer, state, 0, 8, kBigDmaLimit, true, false, false, true, nullptr, &usedDirect);
 +    if (gate == 3) r = runRequest (buffer, state, 0, 8, kBigDmaLimit, true, true, false, false, nullptr, &usedDirect);
-+    assert (!usedDirect && state.bounceRuns == 1 && buffer.prepareCalls == 0 && buffer.completeCalls == 0);
++    assert (!usedDirect && state.bounceRuns == 1 && buffer.acquireCalls == 0 && buffer.prepareCalls == 0 && buffer.completeCalls == 0);
 +  }
 +
-+  // Completed SCSI error: unmap/release before complete, normal completion path.
++  // Completed SCSI error: normal complete and workspace release.
 +  reset (Fault::CheckCondition);
 +  buffer = TestBuffer();
 +  setup (buffer, req, 0x20000000ULL);
-+  buffer.mapOwned = true;
 +  state = RunState();
 +  TestSync errorSync;
 +  usedDirect = false;
 +  r = runRequest (buffer, state, 0, 8, kBigDmaLimit, true, true, false, true, &errorSync, &usedDirect);
 +  assert (usedDirect && r.outcome == UfsDirectOutcome::Completed && r.status != kIOReturnSuccess && r.done == 0);
-+  assert (buffer.prepareCalls == 1 && buffer.completeCalls == 1 && buffer.unmapCalls == 1 &&
-+          buffer.releaseCalls == 1 && !state.directQuarantined && !gHost.poisoned);
++  assert (buffer.acquireCalls == 1 && buffer.releaseCalls == 1 &&
++          buffer.prepareCalls == 1 && buffer.completeCalls == 1 && !state.directQuarantined && !gHost.poisoned);
 +  assert (errorSync.cleanCalls == 1 && errorSync.invalidateCalls == 1);
 +
-+  // Timeout and Fatal: quarantine keeps the descriptor prepared and mapping pinned; direct is disabled.
++  // Timeout and Fatal: quarantine keeps the descriptor prepared/pinned while releasing host scratch; direct is disabled.
 +  for (Fault injected : { Fault::Timeout, Fault::Fatal }) {
 +    reset (injected);
 +    buffer = TestBuffer();
 +    setup (buffer, req, 0x20000000ULL);
-+    buffer.mapOwned = true;
 +    state = RunState();
 +    TestSync poisonSync;
 +    usedDirect = false;
 +    r = runRequest (buffer, state, 0, 8, kBigDmaLimit, true, true, false, true, &poisonSync, &usedDirect);
 +    assert (usedDirect && r.outcome == UfsDirectOutcome::Quarantined && r.status != kIOReturnSuccess);
-+    assert (buffer.prepareCalls == 1 && buffer.completeCalls == 0 && buffer.unmapCalls == 0 &&
-+            buffer.releaseCalls == 0);
++    assert (buffer.acquireCalls == 1 && buffer.releaseCalls == 1 && buffer.prepareCalls == 1 && buffer.completeCalls == 0);
 +    assert (state.directQuarantined && gHost.poisoned && !gHost.ready);
 +    // The gate must now skip the direct path and run the bounce path without touching the descriptor.
 +    buffer.completeCalls = 1;  // mark already pinned; gate must not call even this
@@ -1213,9 +1289,9 @@ index 0000000..dd63f78
 +    usedDirect = false;
 +    r = runRequest (buffer, state, 0, 8, kBigDmaLimit, true, false, true, true, nullptr, &usedDirect);
 +    assert (!usedDirect && state.bounceRuns == 1 && buffer.prepareCalls == oldPrepare &&
-+            buffer.completeCalls == 1 && buffer.unmapCalls == 0 && buffer.releaseCalls == 0);
++            buffer.completeCalls == 1);
 +  }
-+  puts ("PASS: descriptor lifecycle/gates: prepare+complete pairing, fallback, mapping failure, SCSI error, quarantine");
++  puts ("PASS: descriptor lifecycle/gates: workspace pool, prepare+complete pairing, fallback, SCSI error, quarantine");
 +}
 +
 +static void testCacheOrdering ()
@@ -1225,26 +1301,24 @@ index 0000000..dd63f78
 +  std::vector<std::string> events;
 +  eventLog = &events;
 +
-+  // Success ordering with a temporary mapping: clean before doorbell, invalidate after completion,
-+  // release mapping before complete, callback after complete.
++  // Success ordering: clean before doorbell, invalidate after completion, complete descriptor, release workspace, callback.
 +  reset();
 +  TestBuffer buffer;
 +  buffer.length = req;
 +  buffer.va = storage;
 +  buffer.ranges = { { 0x20000000ULL, req } };
-+  buffer.mapOwned = true;
 +  TestSync sync;
 +  RunState state;
 +  bool usedDirect = false;
 +  UfsDirectResult r = runRequest (buffer, state, 0, 8, kBigDmaLimit, true, true, false, true, &sync, &usedDirect);
 +  assert (usedDirect && r.outcome == UfsDirectOutcome::Completed && r.status == kIOReturnSuccess);
 +  events.push_back ("callback");
-+  const std::vector<std::string> expected = { "clean", "doorbell", "invalidate", "unmap", "complete", "callback" };
++  const std::vector<std::string> expected = { "clean", "doorbell", "invalidate", "complete", "releaseWorkspace", "callback" };
 +  assert (events == expected);
 +  assert (sync.cleanCalls == 1 && sync.invalidateCalls == 1);
 +  assert (sync.cleanOffset == 0 && sync.cleanBytes == req);
 +  assert (sync.invalidateOffset == 0 && sync.invalidateBytes == req);
-+  assert (buffer.releaseCalls == 1 && buffer.completeCalls == 1);
++  assert (buffer.completeCalls == 1 && buffer.releaseCalls == 1);
 +  assert (writes >= 2);
 +
 +  // Preflight-rejected buffer: zero data cache maintenance and zero hardware cache/command ops.
@@ -1262,8 +1336,9 @@ index 0000000..dd63f78
 +  assert (!usedDirect && state.bounceRuns == 1);
 +  assert (sync.cleanCalls == 0 && sync.invalidateCalls == 0);
 +  assert (cacheReleaseCount == 0 && cacheAcquireCount == 0 && doorbellCount == 0);
-+  assert (buffer.prepareCalls == 1 && buffer.completeCalls == 1 && buffer.releaseCalls == 0);
-+  assert (events.size() == 1 && events[0] == "complete");
++  assert (buffer.prepareCalls == 1 && buffer.completeCalls == 1 && buffer.releaseCalls == 1);
++  const std::vector<std::string> expectedFallback = { "complete", "releaseWorkspace" };
++  assert (events == expectedFallback);
 +
 +  // Planning failure (ranges sum mismatch) also does zero cache ops and completes once.
 +  reset();
@@ -1278,9 +1353,9 @@ index 0000000..dd63f78
 +  r = runRequest (buffer, state, 0, 16, kBigDmaLimit, true, true, false, true, &sync, &usedDirect);
 +  assert (!usedDirect && state.bounceRuns == 1);
 +  assert (sync.cleanCalls == 0 && sync.invalidateCalls == 0 && cacheReleaseCount == 0 &&
-+          cacheAcquireCount == 0 && doorbellCount == 0 && buffer.completeCalls == 1);
++          cacheAcquireCount == 0 && doorbellCount == 0 && buffer.completeCalls == 1 && buffer.releaseCalls == 1);
 +  eventLog = nullptr;
-+  puts ("PASS: cache sync ordering: clean before doorbell, invalidate after completion before release/complete/callback; zero ops on preflight fallback");
++  puts ("PASS: cache sync ordering: clean before doorbell, invalidate after completion before complete/release/callback; zero ops on preflight fallback");
 +}
 +
 +static void testMultiChunkAndRetry ()
@@ -1305,7 +1380,7 @@ index 0000000..dd63f78
 +  assert (commandLog[1].bytes == 4096 && commandLog[1].entries == 1 && commandLog[1].lba == 1001 + 256);
 +  assert (lastPrdEntries == 1 && lastPrdBytes == 4096);
 +  assert (sync.cleanCalls == 2 && sync.invalidateCalls == 2);
-+  assert (buffer.prepareCalls == 1 && buffer.completeCalls == 1 && buffer.releaseCalls == 0);
++  assert (buffer.prepareCalls == 1 && buffer.completeCalls == 1 && buffer.releaseCalls == 1);
 +  assert (gDirectCommands == 2);
 +
 +  // BUSY retry on the first chunk then success on both chunks.
@@ -1324,9 +1399,9 @@ index 0000000..dd63f78
 +  assert (commandLog[0].bytes == (1U << 20) && commandLog[0].entries == 4);
 +  assert (commandLog[3].bytes == 4096 && commandLog[3].entries == 1);
 +  assert (sync.cleanCalls == 4 && sync.invalidateCalls == 4);
-+  assert (buffer.completeCalls == 1);
++  assert (buffer.completeCalls == 1 && buffer.releaseCalls == 1);
 +
-+  // Second-chunk SCSI error: partial done for the first chunk, complete once.
++  // Second-chunk SCSI error: partial done for the first chunk, complete and release once.
 +  reset (Fault::None, 0, 2);
 +  buffer = TestBuffer();
 +  buffer.length = req;
@@ -1340,12 +1415,18 @@ index 0000000..dd63f78
 +  assert (r.done == (1U << 20));
 +  assert (doorbellCount == 2 && commandLog.size() == 2);
 +  assert (sync.cleanCalls == 2 && sync.invalidateCalls == 2);
-+  assert (buffer.prepareCalls == 1 && buffer.completeCalls == 1 && buffer.unmapCalls == 1);
++  assert (buffer.prepareCalls == 1 && buffer.completeCalls == 1 && buffer.releaseCalls == 1);
 +  assert (!state.directQuarantined && !gHost.poisoned);
 +  puts ("PASS: multi-chunk: >1 MiB split into two commands, BUSY retry, partial done on second-chunk error");
 +}
 +
 +struct ConcShared {
++  struct SlotBuf {
++    UfsPrd prds[kDirectMaxPrds]{};
++    UfsDirectChunk chunks[kDirectMaxChunks]{};
++    bool inUse = false;
++  };
++  SlotBuf pool[4]{};
 +  int nextSlot = 0;
 +  unsigned bounceCalls = 0;
 +  const UfsPrd *outerPrds = nullptr;
@@ -1363,10 +1444,33 @@ index 0000000..dd63f78
 +struct ConcOps {
 +  ConcShared *shared = nullptr;
 +  bool inner = false;
-+  uint8_t *va = nullptr;
++  int scratchIdx = -1;
 +  bool prepared = false;
 +  bool completed = false;
 +
++  bool acquireWorkspace (UfsPrd **prdsOut, unsigned *prdCapOut,
++                         UfsDirectChunk **chunksOut, unsigned *chunkCapOut)
++  {
++    for (int i = 0; i < 4; ++i) {
++      if (!shared->pool[i].inUse) {
++        shared->pool[i].inUse = true;
++        scratchIdx = i;
++        *prdsOut = shared->pool[i].prds;
++        *prdCapOut = kDirectMaxPrds;
++        *chunksOut = shared->pool[i].chunks;
++        *chunkCapOut = kDirectMaxChunks;
++        return true;
++      }
++    }
++    return false;
++  }
++  void releaseWorkspace ()
++  {
++    if (scratchIdx >= 0) {
++      shared->pool[scratchIdx].inUse = false;
++      scratchIdx = -1;
++    }
++  }
 +  bool prepare ()
 +  {
 +    prepared = true;
@@ -1376,21 +1480,12 @@ index 0000000..dd63f78
 +  {
 +    completed = true;
 +  }
-+  bool physicalRanges (uint64_t bytes, UfsPhysicalRange *ranges, unsigned capacity, unsigned *countOut)
++  bool planPhysicalSegments (uint64_t bytes, UfsDirectPlanner &planner)
 +  {
-+    if (!ranges || !countOut || capacity < 1 || bytes != 4096) return false;
-+    ranges[0] = { inner ? 0x30000000ULL : 0x20000000ULL, bytes };
-+    *countOut = 1;
-+    return true;
++    return bytes == 4096 && planner.feed (inner ? 0x30000000ULL : 0x20000000ULL, bytes);
 +  }
-+  void *mapCpuVa (uint64_t, bool *owned)
-+  {
-+    *owned = false;
-+    return va;
-+  }
-+  void unmapCpuVa (void *, bool) {}
 +  UfsDirectIssueResult issue (uint64_t, uint32_t, const UfsPrd *prds, unsigned prdCount,
-+                              uint32_t, uint64_t, uint8_t *)
++                              uint32_t, uint64_t)
 +  {
 +    const int slot = shared->nextSlot++;
 +    if (inner) {
@@ -1404,7 +1499,7 @@ index 0000000..dd63f78
 +      shared->outerPrds = prds;
 +      shared->outerCount = prdCount;
 +      shared->outerSlot = slot;
-+      // Re-enter the engine for a second request while the outer request's stack PRDs and slot are live.
++      // Re-enter the engine for a second request while the outer request's pooled PRDs and slot are live.
 +      ConcShared *sharedCopy = shared;
 +      extern UfsDirectResult runConcInner (ConcShared *);
 +      shared->innerResult = runConcInner (sharedCopy);
@@ -1420,8 +1515,6 @@ index 0000000..dd63f78
 +  ConcOps inner;
 +  inner.shared = shared;
 +  inner.inner = true;
-+  alignas (4096) static uint8_t storage[4096];
-+  inner.va = storage;
 +  return ufsDirectRead (inner, kWindowAbsolute, kWindowBytes, 8, 8, 4096, kBigDmaLimit);
 +}
 +
@@ -1433,10 +1526,8 @@ index 0000000..dd63f78
 +  ConcOps outer;
 +  outer.shared = &shared;
 +  outer.inner = false;
-+  alignas (4096) static uint8_t storage[4096];
-+  outer.va = storage;
 +  UfsDirectResult r = ufsDirectRead (outer, kWindowAbsolute, kWindowBytes, 8, 8, 4096, kBigDmaLimit);
-+  assert (outer.prepared && outer.completed && r.outcome == UfsDirectOutcome::Completed);
++  assert (outer.prepared && outer.completed && outer.scratchIdx == -1 && r.outcome == UfsDirectOutcome::Completed);
 +  assert (r.status == kIOReturnSuccess && r.done == 4096);
 +  assert (shared.innerRan && shared.innerResult.outcome == UfsDirectOutcome::Completed &&
 +          shared.innerResult.status == kIOReturnSuccess && shared.innerResult.done == 4096);
@@ -1445,8 +1536,9 @@ index 0000000..dd63f78
 +  assert (shared.outerSlot != -1 && shared.innerSlot != -1 && shared.outerSlot != shared.innerSlot);
 +  assert (shared.outerPrdAddr == 0x20000000ULL && shared.innerPrdAddr == 0x30000000ULL);
 +  assert (shared.outerPrdBytes == 4096 && shared.innerPrdBytes == 4096);
++  assert (!shared.pool[0].inUse && !shared.pool[1].inUse);
 +  assert (shared.bounceCalls == 0);
-+  puts ("PASS: concurrency: overlapping requests use independent stack PRDs and slots, zero bounce calls");
++  puts ("PASS: concurrency: overlapping requests use independent pooled PRDs and slots, zero bounce calls");
 +}
 +
 +int main ()
