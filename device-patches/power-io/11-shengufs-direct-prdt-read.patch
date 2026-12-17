@@ -1,8 +1,8 @@
 diff --git a/NativeUfs.cpp b/NativeUfs.cpp
-index 410af98..89a1859 100644
+index 410af98..067d9d4 100644
 --- a/NativeUfs.cpp
 +++ b/NativeUfs.cpp
-@@ -1945,6 +1945,163 @@ static volatile uint64_t gWindowRequests = 0, gWindowBytes = 0, gWindowTicks = 0
+@@ -1945,6 +1945,180 @@ static volatile uint64_t gWindowRequests = 0, gWindowBytes = 0, gWindowTicks = 0
  // [0] requested bounce KiB (default 128), [1] active bounce KiB, [2] contiguous buffers allocated, [3] fallback steps taken.
  extern "C" volatile uint32_t native_ufs_bounce_stats[4] = { 128u, 128u, 0u, 0u };
  
@@ -44,8 +44,24 @@ index 410af98..89a1859 100644
 +  UfsPrd prds[kDirectMaxPrds];
 +  UfsDirectChunk chunks[kDirectMaxChunks];
 +};
-+static DirectScratch gDirectPool[kDirectPoolSlots];
++static DirectScratch *gDirectPool = nullptr;
 +static uint64_t gDirectPoolFree = ~0ULL;
++
++static bool ensureDirectPool (void)
++{
++  if (__atomic_load_n (&gDirectPool, __ATOMIC_ACQUIRE)) return true;
++  if (!directReadEnabled ()) return false;
++  constexpr size_t poolBytes = sizeof (DirectScratch) * kDirectPoolSlots;
++  DirectScratch *allocated = static_cast<DirectScratch *> (IOMallocData (poolBytes));
++  if (!allocated) return false;
++  bzero (allocated, poolBytes);
++  DirectScratch *expected = nullptr;
++  if (!__atomic_compare_exchange_n (&gDirectPool, &expected, allocated, false,
++                                    __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
++    IOFreeData (allocated, poolBytes);
++  }
++  return __atomic_load_n (&gDirectPool, __ATOMIC_ACQUIRE) != nullptr;
++}
 +
 +// Transport adapter for ufsDirectRead (RootDirectRead.h): acquires off-stack planner storage, owns the
 +// descriptor prepare/complete pair, streams physical segments directly into PRDs without kernel_task
@@ -66,7 +82,8 @@ index 410af98..89a1859 100644
 +  bool acquireWorkspace (UfsPrd **prdsOut, unsigned *prdCapOut,
 +                         UfsDirectChunk **chunksOut, unsigned *chunkCapOut)
 +  {
-+    if (scratchIndex >= 0 || !prdsOut || !prdCapOut || !chunksOut || !chunkCapOut) return false;
++    DirectScratch *const pool = __atomic_load_n (&gDirectPool, __ATOMIC_ACQUIRE);
++    if (!pool || scratchIndex >= 0 || !prdsOut || !prdCapOut || !chunksOut || !chunkCapOut) return false;
 +    uint64_t mask = __atomic_load_n (&gDirectPoolFree, __ATOMIC_ACQUIRE);
 +    while (mask) {
 +      const unsigned idx = static_cast<unsigned> (__builtin_ctzll (mask));
@@ -74,9 +91,9 @@ index 410af98..89a1859 100644
 +      if (__atomic_compare_exchange_n (&gDirectPoolFree, &mask, next, true,
 +                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 +        scratchIndex = static_cast<int> (idx);
-+        *prdsOut = gDirectPool[idx].prds;
++        *prdsOut = pool[idx].prds;
 +        *prdCapOut = kDirectMaxPrds;
-+        *chunksOut = gDirectPool[idx].chunks;
++        *chunksOut = pool[idx].chunks;
 +        *chunkCapOut = kDirectMaxChunks;
 +        return true;
 +      }
@@ -166,7 +183,17 @@ index 410af98..89a1859 100644
  // One read-only window of the root image as a block device: 512-byte sectors on top of 4096-byte
  // UFS blocks, so the unchanged dmg disk images (GPT with 512-byte sectors) parse as they do on
  // the virtio path.
-@@ -2596,6 +2753,31 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
+@@ -2578,6 +2752,9 @@ bool NativeUfsBlock::start (IOService *provider)
+   }
+   OSSafeReleaseNULL (medium);
+   OSSafeReleaseNULL (characteristics);
++#if defined(SHENG_SKIP_VROOT_VERIFY) && SHENG_SKIP_VROOT_VERIFY
++  (void) ensureDirectPool ();
++#endif
+   online = true;
+   registerService ();
+   return true;
+@@ -2596,6 +2773,31 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
    if (!online) {
      return kIOReturnNotReady;
    }
@@ -198,7 +225,7 @@ index 410af98..89a1859 100644
    struct Operations {
      IOMemoryDescriptor *buffer;
  #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK && !SHENG_SKIP_VROOT_VERIFY
-@@ -2652,7 +2834,6 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
+@@ -2652,7 +2854,6 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
      , &verified, &table
  #endif
    };
