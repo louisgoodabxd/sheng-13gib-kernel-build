@@ -69,7 +69,7 @@ jobs:
         env:
           UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
         run: |
-          ./unixnu defconfig sheng_macos -D ../device --os macos-27
+          ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
           ./unixnu fetch --os macos-27
           python3 ../device/scripts/prepare-macos-install.py --reuse-policies
           ./unixnu build kernel --os macos-27
