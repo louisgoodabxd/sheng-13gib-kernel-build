@@ -109,6 +109,10 @@ jobs:
           for d in $(find . -type d -name fakeroot); do mkdir -p "$d/usr/include"; cp -R "$SDK/usr/include/c++" "$d/usr/include/" || true; done
           UNIXNU_LAB_PASSWORD=cmp-local-only python3 ../device/scripts/prepare-macos-install.py --reuse-policies
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/../NativeMetal" >> "$GITHUB_ENV"
+      - name: Stage libc++ headers into fakeroot (late)
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          for d in $(find . -type d -name fakeroot); do mkdir -p "$d/usr/include"; cp -R "$SDK/usr/include/c++" "$d/usr/include/" || true; echo "staged c++ into $d"; ls "$d/usr/include/c++/v1/cstddef"; done
       - name: Build images (upstream package flow)
         working-directory: device
         env:
