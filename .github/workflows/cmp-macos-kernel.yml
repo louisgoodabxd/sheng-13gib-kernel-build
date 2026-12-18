@@ -64,6 +64,19 @@ jobs:
         run: |
           brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw
           rustup toolchain install 1.98.0 --profile minimal --component rust-src || true
+      - name: Check out NativeMetal sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: main
+          path: NativeMetal
+      - name: Check out firmware sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: 4e782bdcb040f3e5b1754b7f11f28a75e1a98871
+          path: uefi-sheng
+          submodules: false
       - name: Check out this repository (for cmp-patches)
         uses: actions/checkout@v4
         with:
@@ -84,7 +97,11 @@ jobs:
           UNIXNU_LAB_PASSWORD=cmp-local-only python3 ../device/scripts/prepare-macos-install.py --reuse-policies
           python3 ../device/scripts/extract-files.py --device ../device
           python3 ../device/drivers/Ath12kWifi/tools/fetch-sources.py
-          ok=0; for i in 1 2 3; do if ./unixnu build kernel --os macos-27; then ok=1; break; fi; echo "build attempt $i failed; retrying (records may now exist)"; done; [ "$ok" = 1 ]
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/../NativeMetal" >> "$GITHUB_ENV"
+      - name: Build images (upstream package flow)
+        working-directory: device
+        run: |
+          scripts/package.sh --os macos-27 --page-size 16k --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng
       - name: Measure sections
         if: always()
         run: |
