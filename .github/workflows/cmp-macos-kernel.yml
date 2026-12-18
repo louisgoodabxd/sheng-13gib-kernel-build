@@ -1,0 +1,96 @@
+name: CMP macOS kernel (upstream new baseline)
+
+# One-shot comparison build: upstream device ad4d376 + core e4092bb on macos-26
+# (Apple clang + Xcode SDK), kernel only, artifact uploaded for section-size
+# comparison against the NAS Linux CLT build of the same pins + local patches.
+
+on:
+  workflow_dispatch:
+    inputs:
+      device_ref:
+        type: string
+        default: ad4d376082d9eb7237431e14a345ae436729ea3d
+      core_ref:
+        type: string
+        default: e4092bbb646f4e45859112a062261f4e18fdecae
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      UNIXNU_IPSW_JOBS: 16
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out device sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: ${{ inputs.device_ref }}
+          path: device
+          submodules: recursive
+      - name: Check out core sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.core_ref }}
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+      - name: Install build tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src || true
+      - name: Prepare and build kernel
+        working-directory: UniXNU
+        env:
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+        run: |
+          ./unixnu defconfig sheng_macos -D ../device --os macos-27
+          ./unixnu fetch --os macos-27
+          python3 ../device/scripts/prepare-macos-install.py --reuse-policies
+          ./unixnu build kernel --os macos-27
+      - name: Measure sections
+        if: always()
+        run: |
+          K=$(find UniXNU/out -name kernel.macho | head -n 1)
+          echo "kernel=$K"
+          if [ -n "$K" ]; then
+            ls -l "$K"; shasum -a 256 "$K"
+            xcrun otool -l "$K" | grep -A4 -E "segname (__PRELINK_TEXT|__PRELINK_INFO|__TEXT|__DATA|__LINKEDIT)" || true
+            xcrun nm -gU "$K" > kernel-symbols.txt || true
+            wc -l kernel-symbols.txt || true
+          fi
+      - name: Upload kernel artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-macos-cmp-${{ github.run_id }}
+          path: |
+            UniXNU/out/**/kernel.macho
+            kernel-symbols.txt
+          if-no-files-found: warn
+          retention-days: 14
