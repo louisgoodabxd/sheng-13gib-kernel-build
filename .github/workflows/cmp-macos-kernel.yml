@@ -62,7 +62,7 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
       - name: Install build tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd glslang shaderc spirv-tools blacktop/tap/ipsw
           rustup toolchain install 1.98.0 --profile minimal --component rust-src || true
       - name: Check out NativeMetal sources
         uses: actions/checkout@v4
