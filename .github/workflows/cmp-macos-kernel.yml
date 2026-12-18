@@ -73,6 +73,7 @@ jobs:
           cp cmp-repo/cmp-patches/zzyf-sheng-amp-merged.patch device/patches/xnu-12377/zzyf-sheng-amp.patch
           cp cmp-repo/cmp-patches/zzzz-sheng-ipados27-bringup-merged.patch device/patches/xnu-12377/zzzz-sheng-ipados27-bringup.patch
           cp cmp-repo/cmp-patches/sheng-startup-failure-log-merged.patch device/patches/xnu-12377/sheng-startup-failure-log.patch
+          cp cmp-repo/cmp-patches/native-non-cprotect-compat-fixed.patch UniXNU/patches/xnu-12377/native-non-cprotect-compat.patch
       - name: Prepare and build kernel
         working-directory: UniXNU
         env:
