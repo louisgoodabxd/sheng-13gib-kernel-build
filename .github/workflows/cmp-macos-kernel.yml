@@ -60,7 +60,7 @@ jobs:
           echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
-          echo "CCC_OVERRIDE_OPTIONS=-I$(DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-path)/usr/include/c++/v1" >> "$GITHUB_ENV"
+          echo "CCC_OVERRIDE_OPTIONS=+-I$(DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-path)/usr/include/c++/v1" >> "$GITHUB_ENV"
       - name: Install build tools
         run: |
           brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd glslang shaderc spirv-tools blacktop/tap/ipsw
