@@ -60,7 +60,6 @@ jobs:
           echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
-          echo "CCC_OVERRIDE_OPTIONS=+-I$(DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-path)/usr/include/c++/v1" >> "$GITHUB_ENV"
       - name: Install build tools
         run: |
           brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd glslang shaderc spirv-tools blacktop/tap/ipsw
@@ -106,6 +105,8 @@ jobs:
         run: |
           ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
           ./unixnu fetch --os macos-27
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          for d in $(find . -type d -name fakeroot); do mkdir -p "$d/usr/include"; cp -R "$SDK/usr/include/c++" "$d/usr/include/" || true; done
           UNIXNU_LAB_PASSWORD=cmp-local-only python3 ../device/scripts/prepare-macos-install.py --reuse-policies
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/../NativeMetal" >> "$GITHUB_ENV"
       - name: Build images (upstream package flow)
