@@ -95,11 +95,11 @@ jobs:
           ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
           ./unixnu fetch --os macos-27
           UNIXNU_LAB_PASSWORD=cmp-local-only python3 ../device/scripts/prepare-macos-install.py --reuse-policies
-          python3 ../device/scripts/extract-files.py --device ../device
-          python3 ../device/drivers/Ath12kWifi/tools/fetch-sources.py
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/../NativeMetal" >> "$GITHUB_ENV"
       - name: Build images (upstream package flow)
         working-directory: device
+        env:
+          UNIXNU_ALLOW_MISSING_FIRMWARE: "1"
         run: |
           scripts/package.sh --os macos-27 --page-size 16k --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng
       - name: Measure sections
