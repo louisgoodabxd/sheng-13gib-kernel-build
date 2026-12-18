@@ -71,7 +71,8 @@ jobs:
         run: |
           ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
           ./unixnu fetch --os macos-27
-          python3 ../device/scripts/prepare-macos-install.py --reuse-policies
+          python3 ../device/scripts/extract-files.py --device ../device
+          python3 ../device/drivers/Ath12kWifi/tools/fetch-sources.py
           ./unixnu build kernel --os macos-27
       - name: Measure sections
         if: always()
