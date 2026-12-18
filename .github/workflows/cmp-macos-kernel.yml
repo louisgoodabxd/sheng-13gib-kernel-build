@@ -102,5 +102,6 @@ jobs:
           path: |
             UniXNU/out/**/kernel.macho
             kernel-symbols.txt
+            UniXNU/out/**/logs/*.log
           if-no-files-found: warn
           retention-days: 14
