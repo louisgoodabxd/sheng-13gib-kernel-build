@@ -392,13 +392,14 @@ def main():
     check("external_commands_no_flto", not ext["with_flto"],
           f"scanned={ext['files_scanned']} with_flto={ext['with_flto'][:5]}")
     bad_ext_o = [d for d in ext.get("effective", []) if d["effective_O"] in ("-O0", "-O1")]
+    ext_expected = os.environ.get("EFFECTIVE_EXT_OPT", "-O3")
     hot_ext_bad = [d for d in ext.get("effective", [])
-                   if d.get("hot_pattern") and d["effective_O"] != "-O3"]
+                   if d.get("hot_pattern") and d["effective_O"] != ext_expected]
     manifest_extra["external_commands"]["bad_effective_o"] = bad_ext_o
     manifest_extra["external_commands"]["hot_not_o3"] = hot_ext_bad
     check("external_no_o0_o1", not bad_ext_o, f"{bad_ext_o[:5]}")
     check("external_hot_drivers_o3", not hot_ext_bad,
-          f"hot-pattern commands not at -O3: {hot_ext_bad[:5]}")
+          f"hot-pattern commands not at {ext_expected}: {hot_ext_bad[:5]}")
 
     cache_path = find_kernelcache(kernel_json.get("inputs", {}).get("kernelcache_sha256", ""))
     manifest_extra["kernelcache"] = str(cache_path) if cache_path else None

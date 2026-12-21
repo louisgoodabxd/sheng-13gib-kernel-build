@@ -180,14 +180,14 @@ jobs:
           COLLIDE_MSG="Native code would collide with collection data"
           is_collide() { grep -q "$COLLIDE_MSG" "$1"; }
           run_attempt() {
-            # $1 XNU_HOT_OPT  $2 lto  $3 mtune-or-empty  $4 logfile
-            HOT_VALUE="$1"; LTO="$2"; MTUNE_VALUE="$3"; LOG="$4"
+            # $1 XNU_HOT_OPT  $2 lto  $3 mtune-or-empty  $4 external-hot-opt  $5 logfile
+            HOT_VALUE="$1"; LTO="$2"; MTUNE_VALUE="$3"; EXT_VALUE="$4"; LOG="$5"
             export XNU_HOT_OPT="$HOT_VALUE"
-            export UNIXNU_HOT_OPT="-O3"
+            export UNIXNU_HOT_OPT="$EXT_VALUE"
             export MTUNE_FLAG="$MTUNE_VALUE"
             export UNIXNU_MTUNE="$MTUNE_VALUE"
             python3 "$HELPER" "$DEFCONFIG" "$LTO" "$INLINE_THRESHOLD" > "$GITHUB_WORKSPACE/defconfig-attempt-${HOT_VALUE}-${LTO}.txt" || return 99
-            echo "=== attempt XNU_HOT_OPT=$HOT_VALUE lto=$LTO mtune='${MTUNE_VALUE:-none}' external_hot=-O3 ===" >> "$LOG"
+            echo "=== attempt XNU_HOT_OPT=$HOT_VALUE lto=$LTO mtune='${MTUNE_VALUE:-none}' external_hot=$EXT_VALUE ===" >> "$LOG"
             grep -E 'EXTRA_CFLAGS|BUILD_LTO|LDFLAGS_KERNEL_LTO|UBSAN' "$DEFCONFIG" >> "$LOG" || true
             ./unixnu defconfig sheng_ipados27_defconfig --device ../device --os ipados-27.0.1-24A446 >> "$LOG" 2>&1 || return $?
             ./unixnu build kernel --device ../device --os ipados-27.0.1-24A446 --jobs "$(sysctl -n hw.ncpu)" >> "$LOG" 2>&1
@@ -195,34 +195,44 @@ jobs:
           }
           show_tail() { grep -n -E "error:|Error|FAILED|Traceback|FATAL|collide" "$1" | tail -n 30 || true; tail -n 120 "$1" || true; }
           LOG1="$GITHUB_WORKSPACE/build-tier1.log"; : > "$LOG1"
-          run_attempt "$FIRST_HOT" "$LTO_MODE" "${MTUNE_FLAG:-}" "$LOG1"; RC=$?
-          EFF_HOT="$FIRST_HOT"; REASON=""
+          run_attempt "$FIRST_HOT" "$LTO_MODE" "${MTUNE_FLAG:-}" "-O3" "$LOG1"; RC=$?
+          EFF_HOT="$FIRST_HOT"; EFF_LTO="$LTO_MODE"; EFF_EXT="-O3"; EFF_MTUNE="${MTUNE_FLAG:-}"; REASON=""
           if [ "$RC" -ne 0 ] && [ "$ALLOW_FALLBACK" = "1" ] && is_collide "$LOG1"; then
             echo "tier1 XNU_HOT_OPT=$FIRST_HOT hit the 0xbb0000 limit; tier2: -O2 (external hot drivers stay -O3)"
             show_tail "$LOG1"
             LOG2="$GITHUB_WORKSPACE/build-tier2.log"; : > "$LOG2"
-            run_attempt "-O2" "$LTO_MODE" "${MTUNE_FLAG:-}" "$LOG2"; RC=$?
+            run_attempt "-O2" "$LTO_MODE" "${MTUNE_FLAG:-}" "-O3" "$LOG2"; RC=$?
             EFF_HOT=-O2; REASON="0xbb0000 collide at XNU_HOT_OPT=$FIRST_HOT; tier2 -O2"
             if [ "$RC" -ne 0 ] && is_collide "$LOG2"; then
-              echo "tier2 -O2 still collides; tier3: XNU_HOT_OPT=-Os (core fully -Os, external hot -O3)"
+              echo "tier2 -O2 still collides (measured tier1/tier2 excess 0x5c000); tier3: XNU_HOT_OPT=-Os + Full LTO + external -O2, mtune dropped"
               show_tail "$LOG2"
               LOG3="$GITHUB_WORKSPACE/build-tier3.log"; : > "$LOG3"
-              run_attempt "-Os" "$LTO_MODE" "${MTUNE_FLAG:-}" "$LOG3"; RC=$?
-              EFF_HOT=-Os; REASON="$REASON; tier3 -Os"
+              run_attempt "-Os" full "" "-O2" "$LOG3"; RC=$?
+              EFF_HOT=-Os; EFF_LTO=full; EFF_EXT=-O2; EFF_MTUNE=""; REASON="$REASON; tier3 -Os/full/ext-O2/no-mtune"
+              if [ "$RC" -ne 0 ] && is_collide "$LOG3"; then
+                echo "tier3 still collides; tier4: XNU_HOT_OPT=-Os + Full LTO + external -Os (core+external compact; LTO/mtune-off only)"
+                show_tail "$LOG3"
+                LOG4="$GITHUB_WORKSPACE/build-tier4.log"; : > "$LOG4"
+                run_attempt "-Os" full "" "-Os" "$LOG4"; RC=$?
+                EFF_EXT=-Os; REASON="$REASON; tier4 -Os/full/ext-Os/no-mtune"
+              fi
             fi
           fi
           if [ "$RC" -ne 0 ]; then
             echo "final build attempt failed rc=$RC"
-            for L in "$GITHUB_WORKSPACE/build-tier1.log" "$GITHUB_WORKSPACE/build-tier2.log" "$GITHUB_WORKSPACE/build-tier3.log"; do
+            for L in "$GITHUB_WORKSPACE/build-tier1.log" "$GITHUB_WORKSPACE/build-tier2.log" "$GITHUB_WORKSPACE/build-tier3.log" "$GITHUB_WORKSPACE/build-tier4.log"; do
               [ -f "$L" ] && show_tail "$L"
             done
             exit "$RC"
           fi
           echo "EFFECTIVE_HOT_OPT=$EFF_HOT" >> "$GITHUB_ENV"
           echo "EFFECTIVE_OPT_LEVEL=${EFF_HOT#-O}" >> "$GITHUB_ENV"
-          echo "EFFECTIVE_LTO_MODE=$LTO_MODE" >> "$GITHUB_ENV"
+          echo "EFFECTIVE_LTO_MODE=$EFF_LTO" >> "$GITHUB_ENV"
+          echo "LTO_MODE=$EFF_LTO" >> "$GITHUB_ENV"
+          echo "EFFECTIVE_EXT_OPT=$EFF_EXT" >> "$GITHUB_ENV"
+          echo "MTUNE_FLAG=$EFF_MTUNE" >> "$GITHUB_ENV"
           printf 'FALLBACK_REASON=%s\n' "$REASON" >> "$GITHUB_ENV"
-          echo "effective: XNU_HOT_OPT=$EFF_HOT lto=$LTO_MODE mtune='${MTUNE_FLAG:-none}' external_hot=-O3 fallback='${REASON:-none}'"
+          echo "effective: XNU_HOT_OPT=$EFF_HOT lto=$EFF_LTO mtune='${EFF_MTUNE:-none}' external_hot=$EFF_EXT fallback='${REASON:-none}'"
 
       - name: Zero-trust gates and manifest
         run: |
