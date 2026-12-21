@@ -210,17 +210,31 @@ jobs:
               run_attempt "-Os" full "" "-O2" "$LOG3"; RC=$?
               EFF_HOT=-Os; EFF_LTO=full; EFF_EXT=-O2; EFF_MTUNE=""; REASON="$REASON; tier3 -Os/full/ext-O2/no-mtune"
               if [ "$RC" -ne 0 ] && is_collide "$LOG3"; then
-                echo "tier3 still collides; tier4: XNU_HOT_OPT=-Os + Full LTO + external -Os (core+external compact; LTO/mtune-off only)"
+                echo "tier3 still collides; tier4: XNU_HOT_OPT=-Os + Full LTO + external -Os (core+external compact; mtune off)"
                 show_tail "$LOG3"
                 LOG4="$GITHUB_WORKSPACE/build-tier4.log"; : > "$LOG4"
                 run_attempt "-Os" full "" "-Os" "$LOG4"; RC=$?
                 EFF_EXT=-Os; REASON="$REASON; tier4 -Os/full/ext-Os/no-mtune"
+                if [ "$RC" -ne 0 ] && is_collide "$LOG4"; then
+                  echo "tier4 misses by only a few pages (measured 0x4000); tier5: ThinLTO compact (-Os core/ext, no mtune)"
+                  show_tail "$LOG4"
+                  LOG5="$GITHUB_WORKSPACE/build-tier5.log"; : > "$LOG5"
+                  run_attempt "-Os" thin "" "-Os" "$LOG5"; RC=$?
+                  EFF_LTO=thin; REASON="$REASON; tier5 -Os/thin/ext-Os/no-mtune"
+                  if [ "$RC" -ne 0 ] && is_collide "$LOG5"; then
+                    echo "tier5 still collides; tier6: no-LTO compact (upstream-stock link shape: -Os core/ext, DEV-strip + UBSAN-off retained)"
+                    show_tail "$LOG5"
+                    LOG6="$GITHUB_WORKSPACE/build-tier6.log"; : > "$LOG6"
+                    run_attempt "-Os" off "" "-Os" "$LOG6"; RC=$?
+                    EFF_LTO=off; REASON="$REASON; tier6 -Os/noLTO/ext-Os/no-mtune"
+                  fi
+                fi
               fi
             fi
           fi
           if [ "$RC" -ne 0 ]; then
             echo "final build attempt failed rc=$RC"
-            for L in "$GITHUB_WORKSPACE/build-tier1.log" "$GITHUB_WORKSPACE/build-tier2.log" "$GITHUB_WORKSPACE/build-tier3.log" "$GITHUB_WORKSPACE/build-tier4.log"; do
+            for L in "$GITHUB_WORKSPACE/build-tier1.log" "$GITHUB_WORKSPACE/build-tier2.log" "$GITHUB_WORKSPACE/build-tier3.log" "$GITHUB_WORKSPACE/build-tier4.log" "$GITHUB_WORKSPACE/build-tier5.log" "$GITHUB_WORKSPACE/build-tier6.log"; do
               [ -f "$L" ] && show_tail "$L"
             done
             exit "$RC"
