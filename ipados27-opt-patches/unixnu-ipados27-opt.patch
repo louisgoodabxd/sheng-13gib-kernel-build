@@ -11,99 +11,6 @@ index 896eafe..156f632 100644
  ../xnu-12377/vm-apple-protect-decrypt-err.patch
  ../../../macos-27.3-26C5035r/patches/xnu-12377/owner-compat-inject.patch
  ../xnu-12377/ios-auth-compat-addon-mount.patch
-diff --git a/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-perf-strip-dev-overhead-extreme.patch b/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-perf-strip-dev-overhead-extreme.patch
-new file mode 100644
-index 0000000..3656ad9
---- /dev/null
-+++ b/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-perf-strip-dev-overhead-extreme.patch
-@@ -0,0 +1,87 @@
-+Strip the remaining ABI-safe DEVELOPMENT overhead (extreme pass, on top of
-+macos-perf-strip-dev-overhead.patch) so hot paths run at RELEASE parity while
-+KERNEL_CONFIGS stays DEVELOPMENT (OS_REFCNT_DEBUG and the DEVELOPMENT boot-arg
-+ABI are kept):
-+- PERF_DBG_DEV: drop sched_hygiene_debug, config_debug_syscall_rejection and
-+  alternate_debugger (and the now-unreferenced ALTERNATE_DEBUGGER option in
-+  MASTER.arm64.bcm2837). Keep config_dtrace, zleaks and the KDP interactive
-+  debugging extras untouched.
-+- KERNEL_DEV: drop proc_ref_debug and mach_assert. Both are pure tracking /
-+  assertion side effects with no ABI-visible state; every use site is an
-+  #if/#ifdef that already has a compiling RELEASE (feature-off) path.
-+- MACH_DEV: drop config_io_accounting and config_task_suspend_stats
-+  (internal counters only; feature-off paths are the RELEASE ones).
-+- iokit DEVELOPMENT: -DIOASSERT=0, matching RELEASE.
-+
-+Deliberately not touched: config_dtrace, zleaks,
-+config_kdp_interactive_debugging, DEVELOPMENT itself, stack protector.
-+
-+Shared by the macOS 27.3 and iPadOS 27 (24A446) profiles: the KERNEL_BASE and
-+MACH_BASE context lines differ between their machine configs, so those lines
-+are trimmed from the hunk context (the changed lines are identical).
-+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
-+--- a/config/MASTER.arm64.bcm2837
-++++ b/config/MASTER.arm64.bcm2837
-+@@ -22,5 +22,5 @@
-+ #  KERNEL_RELEASE = [ KERNEL_BASE release ]
-+-#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits config_ext_paniclog ]
-++#  KERNEL_DEV =     [ KERNEL_BASE development config_xnupost config_proc_resource_limits config_ext_paniclog ]
-+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
-+ #  BSD_EXTRAS_BASE = [ ]
-+ #  BSD_EXTRAS_DEV = [ config_coredump config_ucoredump ]
-+@@ -61,8 +61,8 @@
-+ 
-+ #  PERF_DBG_BASE =  [ mach_kdp config_serial_kdp CPU_COUNTERS_BASE kperf PERF_EXTRAS_BASE ]
-+ #  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
-+-#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection PERF_EXTRAS_DEV ]
-++#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks PERF_EXTRAS_DEV ]
-+ #  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEBUG config_memory_microstackshot ]
-+ #  PERF_DBG_KASAN = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV config_memory_microstackshot ]
-+ #if SOC_IS_VIRTUALIZED
-+ #  PARAVIRT_BASE =  [ config_pv_ticket ]
-+@@ -73,5 +73,5 @@
-+ #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
-+-#  MACH_DEV =       [ MACH_BASE config_skip_precise_user_kernel_time config_io_accounting config_task_suspend_stats ]
-++#  MACH_DEV =       [ MACH_BASE config_skip_precise_user_kernel_time ]
-+ #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]
-+ #  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi config_taskwatch config_preadopt_tg ]
-+ #  SCHED_RELEASE =  [ SCHED_BASE ]
-+@@ -110,7 +110,6 @@
-+ makeoptions	OSFMK_MACHINE = "arm64"				# <mach>
-+ 
-+ options		COUNT_SYSCALLS		# count bsd system calls 	# <countcalls>
-+ options     TRASH_VFP_ON_SAVE   # <debug,trash_vfp>
-+-options		ALTERNATE_DEBUGGER	# <alternate_debugger>
-+ 
-+ options   CONFIG_VNODES=1024		# <xsmall>
-+diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
-+--- a/iokit/conf/Makefile.template
-++++ b/iokit/conf/Makefile.template
-+@@ -22,7 +22,7 @@
-+ #-DIOKITDEBUG=-1
-+ 
-+ CFLAGS_RELEASE += -DIOASSERT=0
-+-CFLAGS_DEVELOPMENT += -DIOASSERT=1
-++CFLAGS_DEVELOPMENT += -DIOASSERT=0
-+ CFLAGS_DEBUG += -DIOASSERT=1
-+ 
-+ #
-+diff --git a/osfmk/ipc/ipc_port.h b/osfmk/ipc/ipc_port.h
-+index b4293ab..6aef0aa 100644
-+--- a/osfmk/ipc/ipc_port.h
-++++ b/osfmk/ipc/ipc_port.h
-+@@ -200,11 +200,11 @@ struct ipc_port {
-+ 	uint32_t                        ip_made_pid;    /* for debugging */
-+ #endif  /* MACH_ASSERT */
-+ };
-+-#if DEVELOPMENT || DEBUG
-++#if MACH_ASSERT
-+ xnu_static_assert_struct_size(struct ipc_port, 160);
-+-#else /* DEVELOPMENT || DEBUG */
-++#else /* MACH_ASSERT */
-+ xnu_static_assert_struct_size(struct ipc_port, 144);
-+-#endif /* DEVELOPMENT || DEBUG */
-++#endif /* MACH_ASSERT */
-+ 
-+ 
-+ static inline bool
 diff --git a/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-perf-strip-dev-overhead.patch b/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-perf-strip-dev-overhead.patch
 index 32f13e7..d5b0311 100644
 --- a/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-perf-strip-dev-overhead.patch
@@ -197,7 +104,7 @@ index b027a9b..6cff1cd 100644
  index = 0
  while index < len(arguments):
 diff --git a/scripts/build-corecrypto-14.py b/scripts/build-corecrypto-14.py
-index 54c5791..76ab625 100755
+index 54c5791..f13b7fe 100755
 --- a/scripts/build-corecrypto-14.py
 +++ b/scripts/build-corecrypto-14.py
 @@ -8,6 +8,7 @@ import concurrent.futures
@@ -218,7 +125,7 @@ index 54c5791..76ab625 100755
  framework = ROOT / '.cache/fakeroot/System/Library/Frameworks/Kernel.framework/Versions/A'
  command = ['xcrun', '--sdk', 'iphoneos', 'clang', '-target', TRIPLE, '-isysroot', sdk,
 -           '-mkernel', '-ffreestanding', '-fno-builtin', '-fno-stack-check', '-std=gnu99', '-fblocks', '-O2',
-+           '-mkernel', '-ffreestanding', '-fno-builtin', '-fno-stack-check', '-std=gnu99', '-fblocks', '-O3', *MTUNE_FLAGS,
++           '-mkernel', '-ffreestanding', '-fno-builtin', '-fno-stack-check', '-std=gnu99', '-fblocks', os.environ.get('UNIXNU_HOT_OPT', '-O3'), *MTUNE_FLAGS,
             '-fno-vectorize', '-fno-slp-vectorize', '-mno-implicit-float',
             '-DKERNEL=1', '-DKERNEL_PRIVATE=1', '-DBUILDKERNEL=1', '-DCC_USE_ASM=0', '-DNDEBUG=1',
             '-DCC_DISABLE_RSAKEYGEN=1', '-Wno-deprecated-declarations', '-Wno-incompatible-library-redeclaration',
@@ -232,7 +139,7 @@ index 54c5791..76ab625 100755
  failed = [result for result in results if result['exit_code']]
  report = {'source_url': 'https://github.com/ONLYA/corecrypto-2023', 'source_revision': REVISION,
 diff --git a/scripts/build-libpthread-kernel.py b/scripts/build-libpthread-kernel.py
-index 08d9f68..882f3fd 100644
+index 08d9f68..c9035cf 100644
 --- a/scripts/build-libpthread-kernel.py
 +++ b/scripts/build-libpthread-kernel.py
 @@ -9,7 +9,7 @@ import sys
@@ -267,7 +174,7 @@ index 08d9f68..882f3fd 100644
          command = ['xcrun', '--sdk', 'iphoneos', 'clang', '-target', TRIPLE,
                     '-isysroot', sdk, '-mkernel', '-ffreestanding', '-fno-builtin', '-fno-stack-check',
 -                   '-std=gnu11', '-fblocks', '-O2', '-mno-implicit-float',
-+                   '-std=gnu11', '-fblocks', '-O3', *MTUNE_FLAGS, '-mno-implicit-float',
++                   '-std=gnu11', '-fblocks', os.environ.get('UNIXNU_HOT_OPT', '-O3'), *MTUNE_FLAGS, '-mno-implicit-float',
                     '-DKERNEL=1', '-DKERNEL_PRIVATE=1', '-DXNU_KERNEL_PRIVATE=1',
                     '-DMACH_KERNEL_PRIVATE=1', '-DMACH_ASSERT=1', '-DDEBUG=1',
                     '-D__PTHREAD_EXPOSE_INTERNALS__=1', '-DABSOLUTETIME_SCALAR_TYPE=1', '-DNEEDS_SCHED_CALL_T=1',

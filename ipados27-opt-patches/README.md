@@ -20,7 +20,7 @@ keeps its native macOS behaviour untouched):
   stack-protector stripping).
 - `sheng-ipados27-opt.patch` — applied to `UniXNU/UniXNU-sheng@main`:
   `-flto*`/`BUILT_LTO` filtering in the device replay scripts, non-OSX
-  guards in `LegacyDisplayProbe.cpp`/`ShengDp.cpp`, hot paths at `-O3` in
+  guards in `LegacyDisplayProbe.cpp`/`ShengDp.cpp`, hot paths at `$UNIXNU_HOT_OPT` (default `-O3`, `-O2` on the honest fallback) in
   `build-gop-legacy-display-27.py` (cold probes stay `-Os`/`-Oz`).
   Regenerated against current upstream `main`: the `build-qcom-camera.py`
   hunk was dropped (file no longer exists upstream) and the defconfig hunks

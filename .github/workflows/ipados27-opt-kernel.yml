@@ -173,42 +173,53 @@ jobs:
           [ "$INLINE_THRESHOLD" != "0" ] || { echo "inline_threshold=0 is forbidden" >&2; exit 1; }
           DEFCONFIG="$GITHUB_WORKSPACE/device/configs/sheng_ipados27_defconfig"
           HELPER="$GITHUB_WORKSPACE/ipados27-opt-patches/write-defconfig.py"
+          COLLIDE_MSG="Native code would collide with collection data"
+          is_collide() { grep -q "$COLLIDE_MSG" "$1"; }
           run_attempt() {
-            LEVEL="$1"; LOG="$2"
-            python3 "$HELPER" "$DEFCONFIG" "$LEVEL" "$LTO_MODE" "$INLINE_THRESHOLD" > "$GITHUB_WORKSPACE/defconfig-O${LEVEL}.txt" || return 99
-            echo "=== defconfig (level $LEVEL) ===" >> "$LOG"
-            cat "$DEFCONFIG" >> "$LOG"
+            # $1 level  $2 lto  $3 mtune-or-empty  $4 hot-opt  $5 logfile
+            LEVEL="$1"; LTO="$2"; MTUNE_VALUE="$3"; HOT_VALUE="$4"; LOG="$5"
+            export MTUNE_FLAG="$MTUNE_VALUE"
+            export UNIXNU_MTUNE="$MTUNE_VALUE"
+            export UNIXNU_HOT_OPT="$HOT_VALUE"
+            python3 "$HELPER" "$DEFCONFIG" "$LEVEL" "$LTO" "$INLINE_THRESHOLD" > "$GITHUB_WORKSPACE/defconfig-attempt-${LEVEL}-${LTO}.txt" || return 99
+            echo "=== attempt level=$LEVEL lto=$LTO mtune='${MTUNE_VALUE:-none}' hot=$HOT_VALUE ===" >> "$LOG"
+            grep -E 'EXTRA_CFLAGS|BUILD_LTO|LDFLAGS_KERNEL_LTO|UBSAN' "$DEFCONFIG" >> "$LOG" || true
             ./unixnu defconfig sheng_ipados27_defconfig --device ../device --os ipados-27.0.1-24A446 >> "$LOG" 2>&1 || return $?
             ./unixnu build kernel --device ../device --os ipados-27.0.1-24A446 --jobs "$(sysctl -n hw.ncpu)" >> "$LOG" 2>&1
             return $?
           }
-          LOG1="$GITHUB_WORKSPACE/build-attempt-O${FIRST_LEVEL}.log"
-          : > "$LOG1"
-          run_attempt "$FIRST_LEVEL" "$LOG1"; RC=$?
-          if [ "$RC" -ne 0 ]; then
-            if [ "$ALLOW_FALLBACK" = "1" ] && [ "$FIRST_LEVEL" = "3" ] && grep -q "Native code would collide with collection data" "$LOG1"; then
-              echo "attempt -O3 failed only on the 0xbb0000 __TEXT_EXEC hard limit; honest -O2 retry (no handicapping flags)"
-              tail -n 60 "$LOG1" || true
-              LOG2="$GITHUB_WORKSPACE/build-attempt-O2.log"
-              : > "$LOG2"
-              run_attempt 2 "$LOG2"; RC2=$?
-              tail -n 80 "$LOG2" || true
-              [ "$RC2" -eq 0 ] || { echo "O2 fallback build failed rc=$RC2" >&2; exit "$RC2"; }
-              echo "EFFECTIVE_OPT_LEVEL=2" >> "$GITHUB_ENV"
-              echo "FALLBACK_REASON=Native code would collide with collection data (0xbb0000 __TEXT_EXEC hard limit) at -O3; honest -O2 rebuild" >> "$GITHUB_ENV"
-              echo "effective opt level: -O2 (honest fallback)"
-            else
-              echo "build attempt -O${FIRST_LEVEL} failed rc=$RC (no fallback: reason is not the 0xbb0000 limit, or fallback disabled)"
-              grep -n -E "error:|Error|FAILED|Traceback|FATAL" "$LOG1" | tail -n 40 || true
-              tail -n 200 "$LOG1" || true
-              exit "$RC"
+          show_tail() { grep -n -E "error:|Error|FAILED|Traceback|FATAL|collide" "$1" | tail -n 30 || true; tail -n 120 "$1" || true; }
+          LOG1="$GITHUB_WORKSPACE/build-attempt1.log"; : > "$LOG1"
+          run_attempt "$FIRST_LEVEL" "$LTO_MODE" "${MTUNE_FLAG:-}" "-O${FIRST_LEVEL}" "$LOG1"; RC=$?
+          EFF_LEVEL="$FIRST_LEVEL"; EFF_LTO="$LTO_MODE"; EFF_MTUNE="${MTUNE_FLAG:-}"; REASON=""
+          if [ "$RC" -ne 0 ] && [ "$ALLOW_FALLBACK" = "1" ] && is_collide "$LOG1"; then
+            echo "attempt1 -O${FIRST_LEVEL}/${LTO_MODE} hit the 0xbb0000 hard limit; honest fallback attempt2: -O2, hot paths -O2, mtune dropped"
+            show_tail "$LOG1"
+            LOG2="$GITHUB_WORKSPACE/build-attempt2.log"; : > "$LOG2"
+            run_attempt 2 "$LTO_MODE" "" "-O2" "$LOG2"; RC=$?
+            EFF_LEVEL=2; EFF_MTUNE=""; REASON="0xbb0000 collide at -O${FIRST_LEVEL}; honest -O2 fallback (hot paths -O2, mtune dropped)"
+            if [ "$RC" -ne 0 ] && is_collide "$LOG2"; then
+              if [ "$LTO_MODE" != "full" ] && [ "$LTO_MODE" != "off" ]; then
+                echo "attempt2 -O2/${LTO_MODE} still collides; attempt3: -O2/full (Full LTO link)"
+                show_tail "$LOG2"
+                LOG3="$GITHUB_WORKSPACE/build-attempt3.log"; : > "$LOG3"
+                run_attempt 2 full "" "-O2" "$LOG3"; RC=$?
+                EFF_LTO=full; REASON="$REASON; then -O2/full Full-LTO attempt"
+              fi
             fi
-          else
-            echo "EFFECTIVE_OPT_LEVEL=$FIRST_LEVEL" >> "$GITHUB_ENV"
-            echo "FALLBACK_REASON=" >> "$GITHUB_ENV"
-            echo "effective opt level: -O${FIRST_LEVEL}"
-            tail -n 40 "$LOG1" || true
           fi
+          if [ "$RC" -ne 0 ]; then
+            echo "final build attempt failed rc=$RC"
+            show_tail "$LOG1"; [ -f "$GITHUB_WORKSPACE/build-attempt2.log" ] && show_tail "$GITHUB_WORKSPACE/build-attempt2.log"
+            [ -f "$GITHUB_WORKSPACE/build-attempt3.log" ] && show_tail "$GITHUB_WORKSPACE/build-attempt3.log"
+            exit "$RC"
+          fi
+          echo "EFFECTIVE_OPT_LEVEL=$EFF_LEVEL" >> "$GITHUB_ENV"
+          echo "EFFECTIVE_LTO_MODE=$EFF_LTO" >> "$GITHUB_ENV"
+          echo "LTO_MODE=$EFF_LTO" >> "$GITHUB_ENV"
+          echo "MTUNE_FLAG=$EFF_MTUNE" >> "$GITHUB_ENV"
+          printf 'FALLBACK_REASON=%s\n' "$REASON" >> "$GITHUB_ENV"
+          echo "effective: -O${EFF_LEVEL} lto=${EFF_LTO} mtune='${EFF_MTUNE:-none}' fallback='${REASON:-none}'"
 
       - name: Zero-trust gates and manifest
         run: |
