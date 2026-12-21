@@ -178,7 +178,7 @@ jobs:
           DEFCONFIG="$GITHUB_WORKSPACE/device/configs/sheng_ipados27_defconfig"
           HELPER="$GITHUB_WORKSPACE/ipados27-opt-patches/write-defconfig.py"
           COLLIDE_MSG="Native code would collide with collection data"
-          is_collide() { grep -q "$COLLIDE_MSG" "$1"; }
+          is_collide() { grep -q "$COLLIDE_MSG" "$1" || grep -q "prelink regression" "$1"; }
           run_attempt() {
             # $1 XNU_HOT_OPT  $2 lto  $3 mtune-or-empty  $4 external-hot-opt  $5 logfile
             HOT_VALUE="$1"; LTO="$2"; MTUNE_VALUE="$3"; EXT_VALUE="$4"; LOG="$5"
@@ -222,11 +222,18 @@ jobs:
                   run_attempt "-Os" thin "" "-Os" "$LOG5"; RC=$?
                   EFF_LTO=thin; REASON="$REASON; tier5 -Os/thin/ext-Os/no-mtune"
                   if [ "$RC" -ne 0 ] && is_collide "$LOG5"; then
-                    echo "tier5 still collides; tier6: no-LTO compact (upstream-stock link shape: -Os core/ext, DEV-strip + UBSAN-off retained)"
+                    echo "tier5 still collides/policy-fails; tier6: no-LTO compact (upstream-stock link shape: -Os core/ext, DEV-strip + UBSAN-off retained)"
                     show_tail "$LOG5"
                     LOG6="$GITHUB_WORKSPACE/build-tier6.log"; : > "$LOG6"
                     run_attempt "-Os" off "" "-Os" "$LOG6"; RC=$?
                     EFF_LTO=off; REASON="$REASON; tier6 -Os/noLTO/ext-Os/no-mtune"
+                    if [ "$RC" -ne 0 ] && is_collide "$LOG6"; then
+                      echo "tier6 still collides/policy-fails; tier7: osfmk -O2 (upstream DEVELOPMENT default) + no-LTO + ext -Os"
+                      show_tail "$LOG6"
+                      LOG7="$GITHUB_WORKSPACE/build-tier7.log"; : > "$LOG7"
+                      run_attempt "-O2" off "" "-Os" "$LOG7"; RC=$?
+                      EFF_HOT=-O2; REASON="$REASON; tier7 osfmk-O2/noLTO/ext-Os/no-mtune"
+                    fi
                   fi
                 fi
               fi
@@ -234,7 +241,7 @@ jobs:
           fi
           if [ "$RC" -ne 0 ]; then
             echo "final build attempt failed rc=$RC"
-            for L in "$GITHUB_WORKSPACE/build-tier1.log" "$GITHUB_WORKSPACE/build-tier2.log" "$GITHUB_WORKSPACE/build-tier3.log" "$GITHUB_WORKSPACE/build-tier4.log" "$GITHUB_WORKSPACE/build-tier5.log" "$GITHUB_WORKSPACE/build-tier6.log"; do
+            for L in "$GITHUB_WORKSPACE/build-tier1.log" "$GITHUB_WORKSPACE/build-tier2.log" "$GITHUB_WORKSPACE/build-tier3.log" "$GITHUB_WORKSPACE/build-tier4.log" "$GITHUB_WORKSPACE/build-tier5.log" "$GITHUB_WORKSPACE/build-tier6.log" "$GITHUB_WORKSPACE/build-tier7.log"; do
               [ -f "$L" ] && show_tail "$L"
             done
             exit "$RC"
