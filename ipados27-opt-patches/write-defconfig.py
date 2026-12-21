@@ -57,8 +57,14 @@ def main() -> int:
         "CONFIG_XNU_BUILD_LTO": "CONFIG_XNU_BUILD_LTO=y" if lto != "off" else "CONFIG_XNU_BUILD_LTO=n",
     }
     if lto != "off":
+        # The -miphoneos-version-min prefix is required on macOS: the PRE_LTO
+        # partition link (MakeInc.kernel) carries only LDFLAGS_KERNEL_LTO, and
+        # Apple ld otherwise defaults to the macOS platform and rejects the
+        # iOS objects (upstream build-fileset-release-reference.py uses the
+        # same form). 27.0 matches this profile's ios_version/deployment flags.
         managed["CONFIG_XNU_LDFLAGS_KERNEL_LTO"] = (
-            f'CONFIG_XNU_LDFLAGS_KERNEL_LTO="-Wl,-mllvm,-inline-threshold={inline}"'
+            f'CONFIG_XNU_LDFLAGS_KERNEL_LTO="-miphoneos-version-min=27.0 '
+            f'-Wl,-mllvm,-inline-threshold={inline}"'
         )
 
     out_lines = []

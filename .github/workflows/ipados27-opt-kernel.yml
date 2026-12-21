@@ -58,6 +58,7 @@ jobs:
       OPT_LEVEL_INPUT: ${{ inputs.opt_level || 'auto-o3-fallback-o2' }}
       LTO_MODE: ${{ inputs.lto_mode || 'thin' }}
       INLINE_THRESHOLD: ${{ inputs.inline_threshold || '100' }}
+      UNIXNU_DEVICE: ${{ github.workspace }}/device
     steps:
       - name: Check out this repository (opt patches)
         uses: actions/checkout@v4
@@ -82,7 +83,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.14'
+          python-version: '3.13'
 
       - name: Select Xcode 26
         run: |
@@ -104,7 +105,10 @@ jobs:
 
       - name: Install build tools (Homebrew llvm never enters PATH)
         run: |
-          brew install dtc llvm lld cmake ninja unifdef zstd openssl@3 blacktop/tap/ipsw
+          brew install llvm lld mtools dtc cmake ninja pkgconf bison rustup zstd openssl@3 blacktop/tap/ipsw
+          brew install unifdef
+          echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
           echo "llvm-objdump (explicit path only): $(brew --prefix llvm)/bin/llvm-objdump"
           xcrun clang --version | head -n 1
           echo "UniXNU: $(git -C UniXNU rev-parse HEAD)"
@@ -144,6 +148,9 @@ jobs:
 
       - name: Build kernel (honest -O3 first, honest -O2 only on 0xbb0000 limit)
         working-directory: UniXNU
+        env:
+          # prepare-xnu-source.py lists Apple sources through the GitHub API (upstream macos.yml).
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set +e
           set -uo pipefail
