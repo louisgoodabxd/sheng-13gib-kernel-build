@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Rewrite device/configs/sheng_ipados27_defconfig for the Apple-Xcode CI build.
 
-Usage: write-defconfig.py <defconfig> <level:2|3> <lto:thin|full|off> <inline_threshold>
+Usage: write-defconfig.py <defconfig> <lto:thin|full|off> <inline_threshold>
+Hybrid scheme: core optimisation comes from the XNU hybrid patch
+(CFLAGS_DEVELOPMENTARM64=-Os, osfmk/hot-BSD at $XNU_HOT_OPT), so this file
+carries NO global -O* at all.
 The -mtune flag comes from $MTUNE_FLAG (Apple-clang probe result, empty when
 rejected). Never emits -march (Apple arm64e diversity must stay native) and
 never emits any handicapping flag. Warning suppressions are preserved from
@@ -14,17 +17,13 @@ from pathlib import Path
 
 
 def main() -> int:
-    if len(sys.argv) != 5:
+    if len(sys.argv) != 4:
         print(__doc__)
         return 2
     path = Path(sys.argv[1])
-    level = sys.argv[2]
-    lto = sys.argv[3]
-    inline = sys.argv[4]
+    lto = sys.argv[2]
+    inline = sys.argv[3]
     mtune = os.environ.get("MTUNE_FLAG", os.environ.get("UNIXNU_MTUNE", "")).strip()
-    if level not in ("2", "3"):
-        print(f"bad level {level!r}")
-        return 2
     if lto not in ("thin", "full", "off"):
         print(f"bad lto mode {lto!r}")
         return 2
@@ -41,7 +40,7 @@ def main() -> int:
                 warnings = [t for t in m.group(1).split() if t.startswith("-Wno-")]
             break
 
-    extra = [f"-O{level}"]
+    extra = []  # hybrid: no global -O (see ipados-hybrid-hot-o3.patch)
     if lto == "thin":
         extra.append("-flto=thin")
     elif lto == "full":

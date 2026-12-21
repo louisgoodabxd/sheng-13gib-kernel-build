@@ -24,7 +24,9 @@ U = WS / "UniXNU"
 DEV = WS / "device"
 ART = WS / "artifact"
 ART.mkdir(parents=True, exist_ok=True)
-EXPECTED_O = "-O" + os.environ.get("EFFECTIVE_OPT_LEVEL", "3")
+HOT_OPT = os.environ.get("EFFECTIVE_HOT_OPT") or ("-O" + os.environ.get("EFFECTIVE_OPT_LEVEL", "3"))
+HOT_BSD = {"systemcalls.o", "ubc_subr.o", "vfs_lookup.o", "vfs_syscalls.o", "vfs_bio.o",
+           "vfs_cache.o", "vfs_vnops.o", "kern_exec.o", "sys_generic.o", "vm_unix.o"}
 LTO_MODE = os.environ.get("LTO_MODE", "thin")
 MTUNE = os.environ.get("MTUNE_FLAG", "").strip()
 FAILURES = []
@@ -65,10 +67,17 @@ def parse_record(path):
 
 
 def audit_compile_flags(obj_base):
+    """Hybrid classification audit.
+
+    osfmk/* and the hot BSD objects must run at HOT_OPT (fbt_arm.o keeps its
+    upstream -fno-lto -O2 treatment); every other core object is the cold
+    majority at -Os. '(none)' (assembler/generated records without an -O
+    token) is tolerated and counted, never a pass by itself.
+    """
     files = sorted(obj_base.rglob("*.o.json")) + sorted(obj_base.rglob("*.cpo.json"))
     result = {"files": len(files), "parse_failures": [], "bad_token_files": 0,
-              "effective_O": {}, "full_set": 0, "with_O": 0, "no_O": 0,
-              "mismatches": [], "bad_details": []}
+              "effective_O": {}, "hot_opt": HOT_OPT, "mismatches": [], "bad_details": [],
+              "by_class": {}}
     opt_re = re.compile(r"^-O[0-9szg]*$")
     for f in files:
         try:
@@ -78,12 +87,12 @@ def audit_compile_flags(obj_base):
             continue
         joined = " ".join(args)
         bad = []
-        for tok in ("-Os", "-Oz", "-O1"):
+        for tok in ("-O1", "-O0"):
             if tok in args:
                 bad.append(tok + " token")
         if "inline-threshold=0" in joined:
             bad.append("inline-threshold=0")
-        if any(t == "-fno-unroll-loops" or t.startswith("-fno-unroll-loops") for t in args):
+        if any(a == "-fno-unroll-loops" or a.startswith("-fno-unroll-loops") for a in args):
             bad.append("-fno-unroll-loops")
         for needle in ("UBSAN", "SCHED_HYGIENE_DEBUG", "PROC_REF_DEBUG", "IOASSERT=1"):
             if needle in joined:
@@ -91,21 +100,21 @@ def audit_compile_flags(obj_base):
         opts = [a for a in args if opt_re.match(a)]
         eff = opts[-1] if opts else "(none)"
         result["effective_O"][eff] = result["effective_O"].get(eff, 0) + 1
-        is_fbt = f.name.startswith("fbt_arm")
-        if eff == "(none)":
-            result["no_O"] += 1
+        rel = f.relative_to(obj_base).parts
+        comp = rel[0] if rel else ""
+        if f.name.startswith("fbt_arm"):
+            expected, klass = "-O2", "fbt_exception"
+        elif comp == "osfmk" or f.name.replace(".json", "") in HOT_BSD:
+            expected, klass = HOT_OPT, "hot"
         else:
-            result["with_O"] += 1
-            if eff in ("-O0", "-O1", "-Os", "-Oz"):
-                bad.append(f"effective {eff}")
-            if eff != EXPECTED_O and not is_fbt:
-                result["mismatches"].append(f.name)
-        has_flto = any(a == "-flto" or a.startswith("-flto=") for a in args)
-        full = eff == EXPECTED_O and (LTO_MODE == "off" or has_flto)
-        if MTUNE:
-            full = full and MTUNE in args
-        if full:
-            result["full_set"] += 1
+            expected, klass = "-Os", "cold"
+        cls = result["by_class"].setdefault(klass, {"files": 0, "effective_O": {}})
+        cls["files"] += 1
+        cls["effective_O"][eff] = cls["effective_O"].get(eff, 0) + 1
+        if eff != "(none)" and eff != expected:
+            result["mismatches"].append(f"{klass}:{f.name}={eff}!={expected}")
+        if eff in ("-O0", "-O1"):
+            bad.append(f"effective {eff}")
         if bad:
             result["bad_token_files"] += 1
             if len(result["bad_details"]) < 10:
@@ -114,6 +123,10 @@ def audit_compile_flags(obj_base):
 
 
 def audit_external(build_root):
+    """External archive commands: never -flto (native Mach-O only), never
+    -O0/-O1, and the hot-driver command records (compile-command.json from
+    the arm-driver/corecrypto builders, adreno740 kits/accelerator) at -O3.
+    """
     build_dir = build_root / "tree/build"
     files = []
     if build_dir.is_dir():
@@ -124,8 +137,11 @@ def audit_external(build_root):
             if p.name == "compile_commands.json":
                 continue
             files.append(p)
+    opt_re = re.compile(r"^-O[0-9szg]*$")
     with_flto = []
+    effective = []
     for p in files:
+        rel = str(p.relative_to(build_dir)) if build_dir.is_dir() else str(p)
         try:
             data = json.loads(p.read_text(errors="ignore"))
             if isinstance(data, dict) and isinstance(data.get("arguments"), list):
@@ -136,9 +152,16 @@ def audit_external(build_root):
                 tokens = p.read_text(errors="ignore").split()
         except Exception:  # noqa: BLE001
             tokens = p.read_text(errors="ignore").split()
-        if any(t == "-flto" or t.startswith("-flto=") for t in tokens):
-            with_flto.append(str(p.relative_to(build_dir)))
-    return {"files_scanned": len(files), "with_flto": with_flto}
+        if any(a == "-flto" or a.startswith("-flto=") for a in tokens):
+            with_flto.append(rel)
+        opts = [a for a in tokens if opt_re.match(a)]
+        low = rel.lower()
+        hot_pattern = ("compile-command" in p.name or "adreno740" in low
+                       or "sheng-source" in low or "arm-driver" in low
+                       or "corecrypto" in low or "libpthread" in low)
+        effective.append({"path": rel, "effective_O": opts[-1] if opts else "(none)",
+                          "hot_pattern": bool(hot_pattern)})
+    return {"files_scanned": len(files), "with_flto": with_flto, "effective": effective}
 
 
 def find_kernelcache(want_sha):
@@ -357,19 +380,25 @@ def main():
 
     flags = audit_compile_flags(obj_base)
     manifest_extra["compile_flags"] = flags
-    with_o = flags["with_O"] or 1
-    manifest_extra["compile_flags"]["full_fraction"] = flags["full_set"] / with_o
     check("flags_no_bad_tokens",
-          flags["bad_token_files"] == 0 and not flags["parse_failures"] and not flags["mismatches"],
-          f"bad={flags['bad_token_files']} parsefail={len(flags['parse_failures'])} "
-          f"mismatches={flags['mismatches'][:5]} details={flags['bad_details'][:2]}")
-    check("flags_expected_opt_majority", flags["full_set"] / with_o >= 0.95,
-          f"full-set {flags['full_set']}/{with_o}={flags['full_set']/with_o:.3f} effective_O={flags['effective_O']}")
+          flags["bad_token_files"] == 0 and not flags["parse_failures"],
+          f"bad={flags['bad_token_files']} parsefail={len(flags['parse_failures'])} details={flags['bad_details'][:2]}")
+    check("flags_hybrid_classification",
+          not flags["mismatches"] and flags["by_class"].get("hot", {}).get("files", 0) > 100,
+          f"hot_opt={HOT_OPT} mismatches={flags['mismatches'][:8]} by_class={flags['by_class']}")
 
     ext = audit_external(build_root)
     manifest_extra["external_commands"] = ext
     check("external_commands_no_flto", not ext["with_flto"],
           f"scanned={ext['files_scanned']} with_flto={ext['with_flto'][:5]}")
+    bad_ext_o = [d for d in ext.get("effective", []) if d["effective_O"] in ("-O0", "-O1")]
+    hot_ext_bad = [d for d in ext.get("effective", [])
+                   if d.get("hot_pattern") and d["effective_O"] != "-O3"]
+    manifest_extra["external_commands"]["bad_effective_o"] = bad_ext_o
+    manifest_extra["external_commands"]["hot_not_o3"] = hot_ext_bad
+    check("external_no_o0_o1", not bad_ext_o, f"{bad_ext_o[:5]}")
+    check("external_hot_drivers_o3", not hot_ext_bad,
+          f"hot-pattern commands not at -O3: {hot_ext_bad[:5]}")
 
     cache_path = find_kernelcache(kernel_json.get("inputs", {}).get("kernelcache_sha256", ""))
     manifest_extra["kernelcache"] = str(cache_path) if cache_path else None
@@ -411,7 +440,8 @@ def write_manifest(extra, build_root):
         "os": "ipados-27.0.1-24A446",
         "config": "sheng_ipados27_defconfig",
         "opt_level_input": os.environ.get("OPT_LEVEL_INPUT", ""),
-        "effective_opt_level": EXPECTED_O,
+        "effective_hot_opt": HOT_OPT,
+        "effective_opt_level": HOT_OPT,
         "fallback_reason": os.environ.get("FALLBACK_REASON", ""),
         "lto_mode": LTO_MODE,
         "inline_threshold": os.environ.get("INLINE_THRESHOLD", ""),
