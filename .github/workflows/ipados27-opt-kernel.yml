@@ -145,6 +145,7 @@ jobs:
       - name: Build kernel (honest -O3 first, honest -O2 only on 0xbb0000 limit)
         working-directory: UniXNU
         run: |
+          set +e
           set -uo pipefail
           case "$OPT_LEVEL_INPUT" in
             auto-o3-fallback-o2) FIRST_LEVEL=3; ALLOW_FALLBACK=1 ;;
@@ -183,7 +184,8 @@ jobs:
               echo "effective opt level: -O2 (honest fallback)"
             else
               echo "build attempt -O${FIRST_LEVEL} failed rc=$RC (no fallback: reason is not the 0xbb0000 limit, or fallback disabled)"
-              tail -n 120 "$LOG1" || true
+              grep -n -E "error:|Error|FAILED|Traceback|FATAL" "$LOG1" | tail -n 40 || true
+              tail -n 200 "$LOG1" || true
               exit "$RC"
             fi
           else
