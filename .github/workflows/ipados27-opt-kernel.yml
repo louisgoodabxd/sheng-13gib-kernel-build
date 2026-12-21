@@ -137,10 +137,12 @@ jobs:
           rm -f /tmp/mtune-probe.o
           if printf 'int unixnu_mtune_probe;\n' | xcrun --sdk iphoneos clang -arch arm64e -mkernel -Werror -mtune=cortex-x3 -x c - -c -o /tmp/mtune-probe.o 2>/tmp/mtune-probe.log; then
             echo "MTUNE_FLAG=-mtune=cortex-x3" >> "$GITHUB_ENV"
+            echo "MTUNE_PROBE=accepted" >> "$GITHUB_ENV"
             echo "UNIXNU_MTUNE=-mtune=cortex-x3" >> "$GITHUB_ENV"
             echo "probe: Apple Xcode clang ACCEPTS -mtune=cortex-x3"
           else
             echo "MTUNE_FLAG=" >> "$GITHUB_ENV"
+            echo "MTUNE_PROBE=rejected" >> "$GITHUB_ENV"
             echo "UNIXNU_MTUNE=" >> "$GITHUB_ENV"
             echo "probe: Apple Xcode clang REJECTS -mtune=cortex-x3 (proceed without it; -march is never forced)"
             cat /tmp/mtune-probe.log || true
