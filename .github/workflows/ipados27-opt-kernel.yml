@@ -1,0 +1,212 @@
+name: iPadOS 27 extreme-opt kernel (daily)
+
+# Builds the extreme-optimised iPadOS 27.0.1-24A446 kernel on macOS 26 +
+# Apple Xcode 26 from upstream UniXNU / UniXNU-sheng, applying only the
+# additive patches in ipados27-opt-patches/ of this repository.
+# Honest -O3 first; automatic honest -O2 fallback only on the 0xbb0000
+# __TEXT_EXEC hard limit. Zero-trust gates (prelink policy, compile flags,
+# layout, objdump) fail the job. No handicapping flags, ever.
+# Schedule 20:00 UTC = 04:00 Beijing: tracks upstream main daily.
+
+on:
+  workflow_dispatch:
+    inputs:
+      opt_level:
+        description: "Optimisation level (auto: -O3, honest -O2 fallback only on the 0xbb0000 limit)"
+        type: choice
+        options:
+          - auto-o3-fallback-o2
+          - O3
+          - O2
+        default: auto-o3-fallback-o2
+      lto_mode:
+        description: "Kernel LTO mode"
+        type: choice
+        options:
+          - thin
+          - full
+          - off
+        default: thin
+      inline_threshold:
+        description: "LLVM inline threshold for the LTO link (never 0)"
+        type: string
+        default: "100"
+      unixnu_ref:
+        description: "UniXNU/UniXNU ref to build"
+        type: string
+        default: main
+      device_ref:
+        description: "UniXNU/UniXNU-sheng ref to build"
+        type: string
+        default: main
+  schedule:
+    - cron: '0 20 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ipados27-opt-kernel
+  cancel-in-progress: false
+
+jobs:
+  kernel:
+    runs-on: macos-26
+    timeout-minutes: 240
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      OPT_LEVEL_INPUT: ${{ inputs.opt_level || 'auto-o3-fallback-o2' }}
+      LTO_MODE: ${{ inputs.lto_mode || 'thin' }}
+      INLINE_THRESHOLD: ${{ inputs.inline_threshold || '100' }}
+    steps:
+      - name: Check out this repository (opt patches)
+        uses: actions/checkout@v4
+
+      - name: Check out UniXNU core sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.unixnu_ref || 'main' }}
+          path: UniXNU
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Check out UniXNU-sheng device sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: ${{ inputs.device_ref || 'main' }}
+          path: device
+          submodules: recursive
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Select Xcode 26
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install build tools (Homebrew llvm never enters PATH)
+        run: |
+          brew install dtc llvm lld cmake ninja unifdef zstd openssl@3 blacktop/tap/ipsw
+          echo "llvm-objdump (explicit path only): $(brew --prefix llvm)/bin/llvm-objdump"
+          xcrun clang --version | head -n 1
+          echo "UniXNU: $(git -C UniXNU rev-parse HEAD)"
+          echo "UniXNU-sheng: $(git -C device rev-parse HEAD)"
+
+      - name: Apply ipados27 extreme-opt patches
+        run: |
+          set -euo pipefail
+          git -C UniXNU apply --check "$GITHUB_WORKSPACE/ipados27-opt-patches/unixnu-ipados27-opt.patch"
+          git -C UniXNU apply "$GITHUB_WORKSPACE/ipados27-opt-patches/unixnu-ipados27-opt.patch"
+          git -C device apply --check "$GITHUB_WORKSPACE/ipados27-opt-patches/sheng-ipados27-opt.patch"
+          git -C device apply "$GITHUB_WORKSPACE/ipados27-opt-patches/sheng-ipados27-opt.patch"
+          ATH="$GITHUB_WORKSPACE/device/drivers/Ath12kWifi"
+          if [ -d "$ATH" ] && git -C "$ATH" apply --check "$GITHUB_WORKSPACE/ipados27-opt-patches/ath12k-submodule-fixes.patch" 2>/dev/null; then
+            git -C "$ATH" apply "$GITHUB_WORKSPACE/ipados27-opt-patches/ath12k-submodule-fixes.patch"
+            echo "ath12k-submodule-fixes.patch applied inside Ath12kWifi submodule"
+          else
+            echo "ath12k-submodule-fixes.patch: not applicable to current Ath12kWifi pin (upstream fixed or changed); skipping"
+          fi
+          git -C UniXNU diff --stat | tail -n 5
+          git -C device diff --stat | tail -n 5
+
+      - name: Probe Apple clang -mtune=cortex-x3 acceptance
+        run: |
+          set -uo pipefail
+          rm -f /tmp/mtune-probe.o
+          if printf 'int unixnu_mtune_probe;\n' | xcrun --sdk iphoneos clang -arch arm64e -mkernel -Werror -mtune=cortex-x3 -x c - -c -o /tmp/mtune-probe.o 2>/tmp/mtune-probe.log; then
+            echo "MTUNE_FLAG=-mtune=cortex-x3" >> "$GITHUB_ENV"
+            echo "UNIXNU_MTUNE=-mtune=cortex-x3" >> "$GITHUB_ENV"
+            echo "probe: Apple Xcode clang ACCEPTS -mtune=cortex-x3"
+          else
+            echo "MTUNE_FLAG=" >> "$GITHUB_ENV"
+            echo "UNIXNU_MTUNE=" >> "$GITHUB_ENV"
+            echo "probe: Apple Xcode clang REJECTS -mtune=cortex-x3 (proceed without it; -march is never forced)"
+            cat /tmp/mtune-probe.log || true
+          fi
+
+      - name: Build kernel (honest -O3 first, honest -O2 only on 0xbb0000 limit)
+        working-directory: UniXNU
+        run: |
+          set -uo pipefail
+          case "$OPT_LEVEL_INPUT" in
+            auto-o3-fallback-o2) FIRST_LEVEL=3; ALLOW_FALLBACK=1 ;;
+            O3|o3) FIRST_LEVEL=3; ALLOW_FALLBACK=0 ;;
+            O2|o2) FIRST_LEVEL=2; ALLOW_FALLBACK=0 ;;
+            *) echo "unsupported opt_level: $OPT_LEVEL_INPUT" >&2; exit 1 ;;
+          esac
+          case "$LTO_MODE" in thin|full|off) ;; *) echo "unsupported lto_mode: $LTO_MODE" >&2; exit 1 ;; esac
+          [[ "$INLINE_THRESHOLD" =~ ^[0-9]+$ ]] || { echo "inline_threshold must be numeric: $INLINE_THRESHOLD" >&2; exit 1; }
+          [ "$INLINE_THRESHOLD" != "0" ] || { echo "inline_threshold=0 is forbidden" >&2; exit 1; }
+          DEFCONFIG="$GITHUB_WORKSPACE/device/configs/sheng_ipados27_defconfig"
+          HELPER="$GITHUB_WORKSPACE/ipados27-opt-patches/write-defconfig.py"
+          run_attempt() {
+            LEVEL="$1"; LOG="$2"
+            python3 "$HELPER" "$DEFCONFIG" "$LEVEL" "$LTO_MODE" "$INLINE_THRESHOLD" > "$GITHUB_WORKSPACE/defconfig-O${LEVEL}.txt" || return 99
+            echo "=== defconfig (level $LEVEL) ===" >> "$LOG"
+            cat "$DEFCONFIG" >> "$LOG"
+            ./unixnu defconfig sheng_ipados27_defconfig --device ../device --os ipados-27.0.1-24A446 >> "$LOG" 2>&1 || return $?
+            ./unixnu build kernel --device ../device --os ipados-27.0.1-24A446 --jobs "$(sysctl -n hw.ncpu)" >> "$LOG" 2>&1
+            return $?
+          }
+          LOG1="$GITHUB_WORKSPACE/build-attempt-O${FIRST_LEVEL}.log"
+          : > "$LOG1"
+          run_attempt "$FIRST_LEVEL" "$LOG1"; RC=$?
+          if [ "$RC" -ne 0 ]; then
+            if [ "$ALLOW_FALLBACK" = "1" ] && [ "$FIRST_LEVEL" = "3" ] && grep -q "Native code would collide with collection data" "$LOG1"; then
+              echo "attempt -O3 failed only on the 0xbb0000 __TEXT_EXEC hard limit; honest -O2 retry (no handicapping flags)"
+              tail -n 60 "$LOG1" || true
+              LOG2="$GITHUB_WORKSPACE/build-attempt-O2.log"
+              : > "$LOG2"
+              run_attempt 2 "$LOG2"; RC2=$?
+              tail -n 80 "$LOG2" || true
+              [ "$RC2" -eq 0 ] || { echo "O2 fallback build failed rc=$RC2" >&2; exit "$RC2"; }
+              echo "EFFECTIVE_OPT_LEVEL=2" >> "$GITHUB_ENV"
+              echo "FALLBACK_REASON=Native code would collide with collection data (0xbb0000 __TEXT_EXEC hard limit) at -O3; honest -O2 rebuild" >> "$GITHUB_ENV"
+              echo "effective opt level: -O2 (honest fallback)"
+            else
+              echo "build attempt -O${FIRST_LEVEL} failed rc=$RC (no fallback: reason is not the 0xbb0000 limit, or fallback disabled)"
+              tail -n 120 "$LOG1" || true
+              exit "$RC"
+            fi
+          else
+            echo "EFFECTIVE_OPT_LEVEL=$FIRST_LEVEL" >> "$GITHUB_ENV"
+            echo "FALLBACK_REASON=" >> "$GITHUB_ENV"
+            echo "effective opt level: -O${FIRST_LEVEL}"
+            tail -n 40 "$LOG1" || true
+          fi
+
+      - name: Zero-trust gates and manifest
+        run: |
+          python3 "$GITHUB_WORKSPACE/ipados27-opt-patches/gates.py"
+
+      - name: Upload kernel artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipados27-opt-kernel-${{ github.run_id }}
+          path: |
+            artifact/kernel.macho
+            artifact/kernel.json
+            artifact/kernel.map.json
+            artifact/prelink.log
+            artifact/manifest.json
+          if-no-files-found: warn
+          retention-days: 14

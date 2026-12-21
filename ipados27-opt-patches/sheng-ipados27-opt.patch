@@ -1,0 +1,240 @@
+diff --git a/package/LegacyDisplayProbe.cpp b/package/LegacyDisplayProbe.cpp
+index 3992955..eeacfae 100644
+--- a/package/LegacyDisplayProbe.cpp
++++ b/package/LegacyDisplayProbe.cpp
+@@ -512,7 +512,9 @@ void native_legacy_display_probe(void) {
+     native_legacy_stage=1;void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+     if(!handle){native_legacy_display_checkpoint();return;}
+     native_legacy_display_static_init();
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+     {unsigned dpLvl=0;if(PE_parse_boot_argn("dp",&dpLvl,sizeof dpLvl) && dpLvl>=3u && &sheng_external_display_static_init)sheng_external_display_static_init();}
++#endif
+     native_gop_presenter_static_init();native_legacy_meta_status=OSMetaClass::postModLoad(handle);
+     if(native_legacy_meta_status){native_legacy_display_checkpoint();return;}
+     PE_Video video={};native_legacy_stage=2;
+@@ -567,6 +569,13 @@ extern "C" void sheng_dpu_probe(void);
+ extern "C" void sheng_display_standby_probe(void) __attribute__((weak_import));
+ extern "C" void sheng_dp_probe(void) __attribute__((weak_import));
+ extern "C" int sheng_ext_display_attach(void) {
++#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
++    // ShengExternalDisplay is compiled only for macOS (build-gop-legacy-display-27.py); on iOS
++    // there is no provider for its weak_import symbols, whose arm64e authenticated pointers
++    // fail the Linux ld64 link. The attach is inert without dp>=3 anyway.
++    (void)activeExternalDisplay; (void)activeExternalNub;
++    return -1;
++#else
+     if (activeExternalDisplay) return 0;
+     if (!&sheng_external_display_allocate) return -1;
+     IOService *parent = IOService::getResourceService();
+@@ -613,6 +622,7 @@ extern "C" int sheng_ext_display_attach(void) {
+     OSSafeReleaseNULL(extNub);
+     OSSafeReleaseNULL(dtParent);
+     return rc;
++#endif
+ }
+ // IOKit's busy services while the registry is not quiet: the network configuration names interfaces only once IOKit is quiet (or after its
+ // 240 s limit), and the TimeSync clock manager waits for quiet too, so a service whose matching never ends holds up the network, TimeSync
+diff --git a/package/ShengDp.cpp b/package/ShengDp.cpp
+index 32fe8a2..b325c44 100644
+--- a/package/ShengDp.cpp
++++ b/package/ShengDp.cpp
+@@ -1654,6 +1654,9 @@ size_t sheng_dp_format_report(char *out, size_t capacity) {
+         if (&sheng_ext_underrun_count) snap.ext_underruns = sheng_ext_underrun_count();
+     }
+     size_t pos = sheng_dp_format_status(out, capacity, &snap);
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++    // sheng_ext_display_stats is provided by ShengExternalDisplay, compiled only for macOS;
++    // its weak_import authenticated pointer fails the iOS link when unprovided.
+     if (&sheng_ext_display_stats && pos + 1u < capacity) {
+         uint32_t e[12] = {};
+         sheng_ext_display_stats(e);
+@@ -1664,6 +1667,7 @@ size_t sheng_dp_format_report(char *out, size_t capacity) {
+             if (n > 0) pos = (static_cast<size_t>(n) < capacity - pos) ? pos + static_cast<size_t>(n) : capacity - 1u;
+         }
+     }
++#endif
+     return pos;
+ }
+ 
+diff --git a/scripts/build-adreno740-kits.py b/scripts/build-adreno740-kits.py
+index c69fc13..32a2c9b 100644
+--- a/scripts/build-adreno740-kits.py
++++ b/scripts/build-adreno740-kits.py
+@@ -43,6 +43,10 @@ for source in sources:
+             i += 1
+         elif value == '-Xclang' and recipe['arguments'][i + 1].startswith('-W'):
+             i += 1
++        elif value.startswith('-flto') or value.startswith('-DBUILT_LTO'):
++            pass  # Native Mach-O only: never replay the kernel's LTO flags.
++        elif value == '-D' and i + 1 < len(recipe['arguments']) and recipe['arguments'][i + 1].startswith('BUILT_LTO'):
++            i += 1  # split -D BUILT_LTO=1 form; loop tail adds the second step
+         elif not value.startswith('-W') and value not in ('-MD', '-MP'):
+             command.append(value)
+         i += 1
+diff --git a/scripts/build-boot-progress.py b/scripts/build-boot-progress.py
+index 5e96575..df1fd66 100644
+--- a/scripts/build-boot-progress.py
++++ b/scripts/build-boot-progress.py
+@@ -27,6 +27,10 @@ while i < len(args):
+         i += 1
+     elif arg == '-D' and args[i+1].startswith('XNU_BOOT_PROGRESS='):
+         i += 1
++    elif arg.startswith('-flto') or arg.startswith('-DBUILT_LTO'):
++        pass  # Native Mach-O only: never replay the kernel's LTO flags.
++    elif arg == '-D' and i+1 < len(args) and args[i+1].startswith('BUILT_LTO'):
++        i += 1  # split -D BUILT_LTO=1 form; loop tail adds the second step
+     elif not arg.startswith(('-W', '-DXNU_BOOT_PROGRESS=')):
+         command.append(arg)
+     i += 1
+@@ -54,6 +58,10 @@ while j < len(policy_args):
+         j += 1
+     elif arg == '-Xclang' and policy_args[j+1].startswith('-W'):
+         j += 1
++    elif arg.startswith('-flto') or arg.startswith('-DBUILT_LTO'):
++        pass  # Native Mach-O only: never replay the kernel's LTO flags.
++    elif arg == '-D' and j+1 < len(policy_args) and policy_args[j+1].startswith('BUILT_LTO'):
++        j += 1  # split -D BUILT_LTO=1 form; loop tail adds the second step
+     elif not arg.startswith('-W'):
+         policy_command.append(arg)
+     j += 1
+diff --git a/scripts/build-gop-legacy-display-27.py b/scripts/build-gop-legacy-display-27.py
+index 14206f7..c088417 100644
+--- a/scripts/build-gop-legacy-display-27.py
++++ b/scripts/build-gop-legacy-display-27.py
+@@ -315,6 +315,10 @@ def compile_cpp(src, dst, extra=()):
+             i += 1
+         elif value == '-Xclang' and args[i + 1].startswith('-W'):
+             i += 1
++        elif value.startswith('-flto') or value.startswith('-DBUILT_LTO'):
++            pass  # Native Mach-O only: never replay the kernel's LTO flags into board archives.
++        elif value == '-D' and i + 1 < len(args) and args[i + 1].startswith('BUILT_LTO'):
++            i += 1  # split -D BUILT_LTO=1 form; loop tail adds the second step
+         elif not value.startswith('-W'):
+             cmd.append(value)
+         i += 1
+@@ -337,6 +341,10 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
+             i += 1
+         elif value == '-Xclang' and args[i + 1].startswith('-W'):
+             i += 1
++        elif value.startswith('-flto') or value.startswith('-DBUILT_LTO'):
++            pass  # Native Mach-O only: never replay the kernel's LTO flags into board archives.
++        elif value == '-D' and i + 1 < len(args) and args[i + 1].startswith('BUILT_LTO'):
++            i += 1  # split -D BUILT_LTO=1 form; loop tail adds the second step
+         elif not value.startswith('-W'):
+             cmd.append(value)
+         i += 1
+@@ -360,6 +368,10 @@ def compile_cpp_asm(src, dst, extra=()):
+             i += 1
+         elif value == '-Xclang' and args[i + 1].startswith('-W'):
+             i += 1
++        elif value.startswith('-flto') or value.startswith('-DBUILT_LTO'):
++            pass  # Native Mach-O only: never replay the kernel's LTO flags into board archives.
++        elif value == '-D' and i + 1 < len(args) and args[i + 1].startswith('BUILT_LTO'):
++            i += 1  # split -D BUILT_LTO=1 form; loop tail adds the second step
+         elif not value.startswith('-W'):
+             cmd.append(value)
+         i += 1
+@@ -578,7 +590,7 @@ for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', (
+                     ('BluetoothProbe', ('-I', str(BLUETOOTH / 'include'), '-I', str(ROOT / 'kits/Sm8550Platform'))),
+                     ('AdspProbe', ()), ('AudioProbe', audio_extra),
+                     ('BacklightProbe', ()), ('DisplayTimingProbe', ()), ('ShengDisplayStandby', ()), ('ShengPanelPower', ()),
+-                    ('ShengDpu9Backend', dpu9_extra), ('ShengDp', ('-Oz',)),
++                    ('ShengDpu9Backend', dpu9_extra + ('-O3',)), ('ShengDp', ('-Oz',)),  # hot display backend -O3; cold DP probe stays -Oz
+                     ('BatteryProbe', ()), ('KeyboardProbe', ()),
+                     *((('QcomDevAuth', ()),) if USE_UPSTREAM_QCOM_DEVAUTH else ()),
+                     ('ShengPowerPolicy', ()), ('ShengSleep', ()), ('ShengLed', ()), ('FingerprintProbe', ('-Oz',)),
+@@ -598,8 +610,8 @@ for stem, extra in [('WifiNet', ('-I', str(WIFI / 'include'))), ('AppleARMBackli
+ if USE_NATIVE_IOA2_AUDIO:
+     IOA2_OUT = board_dir / 'native-ioa2-audio'
+     IOA2_OUT.mkdir(parents=True, exist_ok=True)
+-    compile_c(IOA2 / 'src/NativeIOA2Core.c', IOA2_OUT / 'NativeIOA2Core.o', extra=('-Oz', '-I', str(IOA2 / 'include')))
+-    compile_cpp_asm(IOA2 / 'src/NativeIOA2Audio.cpp', IOA2_OUT / 'NativeIOA2Audio.raw.s', ('-Oz', '-I', str(IOA2 / 'include')))
++    compile_c(IOA2 / 'src/NativeIOA2Core.c', IOA2_OUT / 'NativeIOA2Core.o', extra=('-O3', '-I', str(IOA2 / 'include')))
++    compile_cpp_asm(IOA2 / 'src/NativeIOA2Audio.cpp', IOA2_OUT / 'NativeIOA2Audio.raw.s', ('-O3', '-I', str(IOA2 / 'include')))
+     patch_cmd = ['python3', IOA2 / 'scripts/patch_ioa2_asm.py',
+                  '--in', IOA2_OUT / 'NativeIOA2Audio.raw.s', '--out', IOA2_OUT / 'NativeIOA2Audio.s']
+     kc_env = os.environ.get('UNIXNU_KERNELCACHE_DECOMPRESSED')
+@@ -749,7 +761,7 @@ for i in range(xhci_abi.get('base_slots', 168), len(xhci_slots)):
+ xhci_header += f'}};\nstatic_assert(sizeof(AppleUSBXHCI)=={xhci_abi["instance_size"]},"Original controller instance size");\n'
+ (USB_OUT / 'OriginalUsbXhciABI.h').write_text(xhci_header)
+ usb_flags = ('-I', str(USB_OUT), '-I', str(USB), '-I', str(KITS))
+-compile_cpp(USB / 'QcomDwc3.cpp', USB_OUT / 'QcomDwc3.o', usb_flags)
++compile_cpp(USB / 'QcomDwc3.cpp', USB_OUT / 'QcomDwc3.o', usb_flags + ('-O3',))  # hot USB path; UsbProbe below stays -Os
+ compile_cpp(KITS / 'UsbProbe.cpp', USB_OUT / 'UsbProbe.o', usb_flags)
+ usb_raw = (USB_OUT / 'QcomDwc3.o').read_bytes()
+ usb_found = object_symbols(usb_raw)
+@@ -826,7 +838,10 @@ iris_flags = ('-I', str(IRIS / 'include'), '-I', str(IRIS / 'kernel'), '-I', str
+               '-I', str(IRIS / 'deps/linux/drivers/media/platform/qcom/iris'), '-I', str(ROOT / 'kits/Sm8550Platform'), '-I', str(ROOT / 'kits/ArmSmmu4K'))
+ for src in (KITS / 'VideoProbe.cpp', KITS / 'VideoToolboxProbe.cpp', IRIS / 'kernel/IrisMedia.cpp', IRIS / 'kernel/VtHost.cpp',
+             IRIS / 'kernel/VtParavirt.cpp'):
+-    compile_cpp(src, IRIS_OUT / (src.stem + '.o'), iris_flags + ('-Os',))   # native text is short of room
++    # Hot video-decode path at -O3 (last -O wins over the -Os default in compile_cpp);
++    # the *Probe units stay -Os. Watch __TEXT vs __PRELINK_TEXT after the build.
++    hot_opt = ('-O3',) if src.stem in ('VtParavirt', 'IrisMedia', 'VtHost') else ('-Os',)
++    compile_cpp(src, IRIS_OUT / (src.stem + '.o'), iris_flags + hot_opt)
+ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_VtParavirt.cpp',
+      IRIS_OUT / 'VtParavirt.o', IRIS_OUT / 'VtParavirt.late.o'])
+ input_objects += [IRIS_OUT / 'VideoProbe.o', IRIS_OUT / 'VideoToolboxProbe.o', IRIS_OUT / 'IrisMedia.o', IRIS_OUT / 'VtHost.o',
+@@ -858,7 +873,7 @@ if MACOS:
+     compile_cpp(KITS / 'ShengEthernet.cpp', ETH_OUT / 'ShengEthernet.o',
+                 ('-I', str(ETH_OUT / 'include'), '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Headers',
+                  f'-DSHENG_ETHERNET_CONTROLLER_SIZE={eth_abi["instance_size"]}',
+-                 f'-DSHENG_ETHERNET_INTERFACE_SIZE={eth_abi["interface_instance_size"]}'))
++                 f'-DSHENG_ETHERNET_INTERFACE_SIZE={eth_abi["interface_instance_size"]}', '-O3'))  # hot NIC path
+     eth_raw = (ETH_OUT / 'ShengEthernet.o').read_bytes()
+     eth_found = object_symbols(eth_raw)
+     eth_pure = int(eth_abi['pure_target'], 16)
+@@ -928,7 +943,7 @@ if MACOS:
+     aes_abi = json.loads(Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json').read_text())
+     require(aes_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'AES fixture of the same collection')
+     require(int(aes_abi['instance_size'], 16) == 0x120, 'IOAESAccelerator instance size of OriginalAESABI.h')
+-    compile_cpp(ROOT / 'drivers/SoftwareAES/NativeAES.cpp', AES_OUT / 'NativeAES.o', ('-DNATIVE_AES_DARWIN26=1',))
++    compile_cpp(ROOT / 'drivers/SoftwareAES/NativeAES.cpp', AES_OUT / 'NativeAES.o', ('-DNATIVE_AES_DARWIN26=1', '-O3'))  # hot crypto path
+     aes_raw = (AES_OUT / 'NativeAES.o').read_bytes()
+     aes_found = object_symbols(aes_raw)
+     aes_slots = [(int(t, 16), int(d, 16)) for t, d in aes_abi['slots']]
+@@ -979,7 +994,7 @@ if MACOS:
+     # Shares OriginalLegacyFramebufferABI.h and original-bindings.o with NativeLegacyDisplay; verify exact PAC vtable match.
+     ext_obj = OUT / 'ShengExternalDisplay.o'
+     compile_cpp(KITS / 'ShengExternalDisplay.cpp', ext_obj,
+-                ('-Oz', '-I', str(OUT), '-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(KITS)))
++                ('-O3', '-I', str(OUT), '-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(KITS)))  # hot display path (was -Oz)
+     ext_raw = ext_obj.read_bytes()
+     ext_found = object_symbols(ext_raw)
+     ext_vt = '__ZTV20ShengExternalDisplay'
+diff --git a/scripts/build-qca-bluetooth.py b/scripts/build-qca-bluetooth.py
+index 5473fba..9db3300 100644
+--- a/scripts/build-qca-bluetooth.py
++++ b/scripts/build-qca-bluetooth.py
+@@ -16,7 +16,15 @@ sources=[component/f for f in ('src/qbt_core.c','src/qbt_linux.c','src/qbt_geni.
+ sources += [soc/f for f in ('Sm8550GeniUart.c','Sm8550Gcc.c','Sm8550QupDma.c')]
+ objects=[]
+ for source in sources:
+-    obj=out/(source.stem+'.o');cc=list(base);cc[cc.index('-xc')+1]=str(source);cc[cc.index('-o')+1]=str(obj)
++    obj=out/(source.stem+'.o')
++    # Native Mach-O only: drop -flto/-DBUILT_LTO=1 (joined or split -D form) from the base command.
++    cc=[];_i=0
++    while _i < len(base):
++        _v=base[_i]
++        if _v.startswith('-flto') or _v.startswith('-DBUILT_LTO'): _i+=1;continue
++        if _v=='-D' and _i+1 < len(base) and base[_i+1].startswith('BUILT_LTO'): _i+=2;continue
++        cc.append(_v);_i+=1
++    cc[cc.index('-xc')+1]=str(source);cc[cc.index('-o')+1]=str(obj)
+     if '-MF' in cc:cc[cc.index('-MF')+1]=str(obj.with_suffix('.d'))
+     cc += ['-I'+str(d) for d in (component/'include',component/'src',component/'shim',component/'out/linux',soc,tree/'kits/ArmSmmu4K')]
+     cc += ['-Wno-sign-compare']
+diff --git a/scripts/build-qcom-iris.py b/scripts/build-qcom-iris.py
+index a21a105..f568128 100644
+--- a/scripts/build-qcom-iris.py
++++ b/scripts/build-qcom-iris.py
+@@ -30,6 +30,10 @@ for source in sources:
+             i += 1
+         elif value == '-Xclang' and args[i + 1].startswith('-W'):
+             i += 1
++        elif value.startswith('-flto') or value.startswith('-DBUILT_LTO'):
++            pass  # Native Mach-O only: never replay the kernel's LTO flags.
++        elif value == '-D' and i + 1 < len(args) and args[i + 1].startswith('BUILT_LTO'):
++            i += 1  # split -D BUILT_LTO=1 form; loop tail adds the second step
+         elif not value.startswith('-W'):
+             cmd.append(value)
+         i += 1

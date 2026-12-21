@@ -1,0 +1,540 @@
+diff --git a/profiles/os/ipados-27.0.1-24A446/patches/xnu/series b/profiles/os/ipados-27.0.1-24A446/patches/xnu/series
+index 896eafe..156f632 100644
+--- a/profiles/os/ipados-27.0.1-24A446/patches/xnu/series
++++ b/profiles/os/ipados-27.0.1-24A446/patches/xnu/series
+@@ -5,6 +5,8 @@ arch:../../../patches/xnu-12377/darwin26-syscalls.patch
+ arch:../../../patches/xnu-12377/darwin26-kpi.patch
+ arch:../../../patches/xnu-12377/darwin26-launch-constraint-kpi.patch
+ arch:../../../patches/xnu-12377/darwin26-shared-region.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-perf-strip-dev-overhead.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-perf-strip-dev-overhead-extreme.patch
+ ../xnu-12377/vm-apple-protect-decrypt-err.patch
+ ../../../macos-27.3-26C5035r/patches/xnu-12377/owner-compat-inject.patch
+ ../xnu-12377/ios-auth-compat-addon-mount.patch
+diff --git a/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-perf-strip-dev-overhead-extreme.patch b/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-perf-strip-dev-overhead-extreme.patch
+new file mode 100644
+index 0000000..3656ad9
+--- /dev/null
++++ b/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-perf-strip-dev-overhead-extreme.patch
+@@ -0,0 +1,87 @@
++Strip the remaining ABI-safe DEVELOPMENT overhead (extreme pass, on top of
++macos-perf-strip-dev-overhead.patch) so hot paths run at RELEASE parity while
++KERNEL_CONFIGS stays DEVELOPMENT (OS_REFCNT_DEBUG and the DEVELOPMENT boot-arg
++ABI are kept):
++- PERF_DBG_DEV: drop sched_hygiene_debug, config_debug_syscall_rejection and
++  alternate_debugger (and the now-unreferenced ALTERNATE_DEBUGGER option in
++  MASTER.arm64.bcm2837). Keep config_dtrace, zleaks and the KDP interactive
++  debugging extras untouched.
++- KERNEL_DEV: drop proc_ref_debug and mach_assert. Both are pure tracking /
++  assertion side effects with no ABI-visible state; every use site is an
++  #if/#ifdef that already has a compiling RELEASE (feature-off) path.
++- MACH_DEV: drop config_io_accounting and config_task_suspend_stats
++  (internal counters only; feature-off paths are the RELEASE ones).
++- iokit DEVELOPMENT: -DIOASSERT=0, matching RELEASE.
++
++Deliberately not touched: config_dtrace, zleaks,
++config_kdp_interactive_debugging, DEVELOPMENT itself, stack protector.
++
++Shared by the macOS 27.3 and iPadOS 27 (24A446) profiles: the KERNEL_BASE and
++MACH_BASE context lines differ between their machine configs, so those lines
++are trimmed from the hunk context (the changed lines are identical).
++diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
++--- a/config/MASTER.arm64.bcm2837
+++++ b/config/MASTER.arm64.bcm2837
++@@ -22,5 +22,5 @@
++ #  KERNEL_RELEASE = [ KERNEL_BASE release ]
++-#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits config_ext_paniclog ]
+++#  KERNEL_DEV =     [ KERNEL_BASE development config_xnupost config_proc_resource_limits config_ext_paniclog ]
++ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
++ #  BSD_EXTRAS_BASE = [ ]
++ #  BSD_EXTRAS_DEV = [ config_coredump config_ucoredump ]
++@@ -61,8 +61,8 @@
++ 
++ #  PERF_DBG_BASE =  [ mach_kdp config_serial_kdp CPU_COUNTERS_BASE kperf PERF_EXTRAS_BASE ]
++ #  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
++-#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection PERF_EXTRAS_DEV ]
+++#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks PERF_EXTRAS_DEV ]
++ #  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEBUG config_memory_microstackshot ]
++ #  PERF_DBG_KASAN = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV config_memory_microstackshot ]
++ #if SOC_IS_VIRTUALIZED
++ #  PARAVIRT_BASE =  [ config_pv_ticket ]
++@@ -73,5 +73,5 @@
++ #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
++-#  MACH_DEV =       [ MACH_BASE config_skip_precise_user_kernel_time config_io_accounting config_task_suspend_stats ]
+++#  MACH_DEV =       [ MACH_BASE config_skip_precise_user_kernel_time ]
++ #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]
++ #  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi config_taskwatch config_preadopt_tg ]
++ #  SCHED_RELEASE =  [ SCHED_BASE ]
++@@ -110,7 +110,6 @@
++ makeoptions	OSFMK_MACHINE = "arm64"				# <mach>
++ 
++ options		COUNT_SYSCALLS		# count bsd system calls 	# <countcalls>
++ options     TRASH_VFP_ON_SAVE   # <debug,trash_vfp>
++-options		ALTERNATE_DEBUGGER	# <alternate_debugger>
++ 
++ options   CONFIG_VNODES=1024		# <xsmall>
++diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
++--- a/iokit/conf/Makefile.template
+++++ b/iokit/conf/Makefile.template
++@@ -22,7 +22,7 @@
++ #-DIOKITDEBUG=-1
++ 
++ CFLAGS_RELEASE += -DIOASSERT=0
++-CFLAGS_DEVELOPMENT += -DIOASSERT=1
+++CFLAGS_DEVELOPMENT += -DIOASSERT=0
++ CFLAGS_DEBUG += -DIOASSERT=1
++ 
++ #
++diff --git a/osfmk/ipc/ipc_port.h b/osfmk/ipc/ipc_port.h
++index b4293ab..6aef0aa 100644
++--- a/osfmk/ipc/ipc_port.h
+++++ b/osfmk/ipc/ipc_port.h
++@@ -200,11 +200,11 @@ struct ipc_port {
++ 	uint32_t                        ip_made_pid;    /* for debugging */
++ #endif  /* MACH_ASSERT */
++ };
++-#if DEVELOPMENT || DEBUG
+++#if MACH_ASSERT
++ xnu_static_assert_struct_size(struct ipc_port, 160);
++-#else /* DEVELOPMENT || DEBUG */
+++#else /* MACH_ASSERT */
++ xnu_static_assert_struct_size(struct ipc_port, 144);
++-#endif /* DEVELOPMENT || DEBUG */
+++#endif /* MACH_ASSERT */
++ 
++ 
++ static inline bool
+diff --git a/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-perf-strip-dev-overhead.patch b/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-perf-strip-dev-overhead.patch
+index 32f13e7..d5b0311 100644
+--- a/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-perf-strip-dev-overhead.patch
++++ b/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-perf-strip-dev-overhead.patch
+@@ -5,6 +5,10 @@ boot-argument parsing and prelink compatibility:
+ - Drop lock_stats/config_iotrace/config_memory_microstackshot from PERF_DBG_DEV (keep zleaks for DEVELOPMENT z_btlog ABI; inactive unless -zl).
+ - Enable config_skip_precise_user_kernel_time and drop importance_trace in MACH_DEV (MACH_RELEASE parity).
+ - Drop ubsan_minimal from VM_DEV (paired with UBSAN_MINIMAL_RUNTIME=DEBUG in build-xnu-4k-baseline.sh).
++
++Shared by the macOS 27.3 and iPadOS 27 (24A446) profiles: the MACH_BASE and
++SECURITY_BASE context lines differ between their machine configs, so those
++lines are trimmed from the hunk context (the changed lines are identical).
+ diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+ index d8efa0e..2503e85 100644
+ --- a/config/MASTER.arm64.bcm2837
+@@ -32,16 +36,14 @@ index d8efa0e..2503e85 100644
+  #  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEBUG config_memory_microstackshot ]
+  #  PERF_DBG_KASAN = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV config_memory_microstackshot ]
+  #if SOC_IS_VIRTUALIZED
+-@@ -71,7 +71,7 @@
+- #endif
+- #  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_io_compression_stats config_arm_pfz phys_write_acct config_service_port_info PARAVIRT_BASE ]
++@@ -73,5 +73,5 @@
+  #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
+ -#  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace config_task_suspend_stats ]
+ +#  MACH_DEV =       [ MACH_BASE config_skip_precise_user_kernel_time config_io_accounting config_task_suspend_stats ]
+  #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]
+  #  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi config_taskwatch config_preadopt_tg ]
+  #  SCHED_RELEASE =  [ SCHED_BASE ]
+-@@ -89,7 +89,7 @@
++@@ -89,6 +89,6 @@
+  #endif /* MASTER_CONFIG_ENABLE_KERNEL_TAG && MASTER_CONFIG_ENABLE_SPTM */
+  #  VM_BASE =        [ vps_dynamic_prio vm_pressure_events jetsam freeze memorystatus config_code_decryption phantom_cache config_secluded_memory config_cs_validation_bitmap config_deferred_reclaim config_map_ranges VM_EXTRA ]
+  #  VM_RELEASE =     [ VM_BASE ]
+@@ -49,7 +51,6 @@ index d8efa0e..2503e85 100644
+ +#  VM_DEV =         [ VM_BASE dynamic_codesigning VM_EXTRA_DEV ]
+  #  VM_DEBUG =       [ VM_BASE dynamic_codesigning ubsan_minimal VM_EXTRA_DEV ]
+  #  VM_KASAN =       [ VM_BASE dynamic_codesigning config_kasan config_ubsan config_kcov config_ksancov kernel_tagging kernel_tbi]
+- #  SECURITY_BASE =    [ config_macf config_audit kernel_integrity config_csr config_csr_from_dt config_secure_bsd_root config_supplemental_signatures second_static_trust_cache reslide_shared_cache ]
+ diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+ index 9edf8c5..f08e61e 100644
+ --- a/osfmk/kern/zalloc.c
+diff --git a/profiles/os/macos-27.3-26C5035r/patches/xnu/series b/profiles/os/macos-27.3-26C5035r/patches/xnu/series
+index 34ae56a..7a6bac6 100644
+--- a/profiles/os/macos-27.3-26C5035r/patches/xnu/series
++++ b/profiles/os/macos-27.3-26C5035r/patches/xnu/series
+@@ -9,6 +9,7 @@ arch:../../../patches/xnu-12377/darwin26-shared-region.patch
+ ../xnu-12377/macos-machine-config.patch
+ ../xnu-12377/macos-disable-ios-cs-enforcement.patch
+ ../xnu-12377/macos-perf-strip-dev-overhead.patch
++../xnu-12377/macos-perf-strip-dev-overhead-extreme.patch
+ ../xnu-12377/macos-target-kernel.patch
+ ../xnu-12377/macos-darwin26-kpi.patch
+ ../xnu-12377/macos-owner-data-firmlinks.patch
+diff --git a/scripts/build-adreno740-accelerator.py b/scripts/build-adreno740-accelerator.py
+index 8ce0e6b..ac3d915 100644
+--- a/scripts/build-adreno740-accelerator.py
++++ b/scripts/build-adreno740-accelerator.py
+@@ -70,6 +70,10 @@ while i < len(args):
+         i += 1
+     elif v == '-Xclang' and args[i + 1].startswith('-W'):
+         i += 1
++    elif v.startswith('-flto') or v.startswith('-DBUILT_LTO'):
++        pass  # Native Mach-O only: never replay the kernel's LTO flags into this archive.
++    elif v == '-D' and i + 1 < len(args) and args[i + 1].startswith('BUILT_LTO'):
++        i += 1  # split -D BUILT_LTO=1 form (loop tail adds the second step)
+     elif not v.startswith('-W') and v not in ('-MD', '-MP'):
+         cmd.append(v)
+     i += 1
+diff --git a/scripts/build-arm-driver.py b/scripts/build-arm-driver.py
+index b027a9b..6cff1cd 100644
+--- a/scripts/build-arm-driver.py
++++ b/scripts/build-arm-driver.py
+@@ -7,7 +7,7 @@ from pathlib import Path
+ import subprocess
+ import sys
+ 
+-from kernel_target import ARCH, TRIPLE, check_object
++from kernel_target import ARCH, TRIPLE, check_object, strip_lto_flags
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+ parser = argparse.ArgumentParser(description=__doc__)
+@@ -67,7 +67,8 @@ if args.negative_aes_kat:
+     source = out / 'NativeAES.cpp'
+     source.write_text(text.replace(marker, '0x77,0x49,0xab,0xac'))
+ destination = out / (component + '.o')
+-arguments = record['arguments']
++# Native Mach-O only: strip the kernel's -flto/-DBUILT_LTO=1 from the replayed record.
++arguments = strip_lto_flags(record['arguments'])
+ command = []
+ index = 0
+ while index < len(arguments):
+diff --git a/scripts/build-corecrypto-14.py b/scripts/build-corecrypto-14.py
+index 54c5791..76ab625 100755
+--- a/scripts/build-corecrypto-14.py
++++ b/scripts/build-corecrypto-14.py
+@@ -8,6 +8,7 @@ import concurrent.futures
+ import argparse
+ import hashlib
+ import json
++import os
+ from pathlib import Path
+ import platform
+ import subprocess
+@@ -73,9 +74,12 @@ for header in SOURCE.glob('*/corecrypto/*.h'):
+     if not link.exists():
+         link.symlink_to(header)
+ sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
++# Apple Xcode clang -mtune probe (workflow): UNIXNU_MTUNE='-mtune=cortex-x3' or '' when rejected.
++_MTUNE = os.environ.get('UNIXNU_MTUNE', '-mtune=cortex-x3')
++MTUNE_FLAGS = [_MTUNE] if _MTUNE else []
+ framework = ROOT / '.cache/fakeroot/System/Library/Frameworks/Kernel.framework/Versions/A'
+ command = ['xcrun', '--sdk', 'iphoneos', 'clang', '-target', TRIPLE, '-isysroot', sdk,
+-           '-mkernel', '-ffreestanding', '-fno-builtin', '-fno-stack-check', '-std=gnu99', '-fblocks', '-O2',
++           '-mkernel', '-ffreestanding', '-fno-builtin', '-fno-stack-check', '-std=gnu99', '-fblocks', '-O3', *MTUNE_FLAGS,
+            '-fno-vectorize', '-fno-slp-vectorize', '-mno-implicit-float',
+            '-DKERNEL=1', '-DKERNEL_PRIVATE=1', '-DBUILDKERNEL=1', '-DCC_USE_ASM=0', '-DNDEBUG=1',
+            '-DCC_DISABLE_RSAKEYGEN=1', '-Wno-deprecated-declarations', '-Wno-incompatible-library-redeclaration',
+@@ -109,7 +113,7 @@ def compile_one(source):
+             'diagnostic': result.stdout[-2500:] if result.returncode else None}
+ 
+ 
+-with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
++with concurrent.futures.ThreadPoolExecutor(max_workers=int(os.environ.get('JOBS') or os.cpu_count() or 4)) as executor:
+     results = list(executor.map(compile_one, sources))
+ failed = [result for result in results if result['exit_code']]
+ report = {'source_url': 'https://github.com/ONLYA/corecrypto-2023', 'source_revision': REVISION,
+diff --git a/scripts/build-libpthread-kernel.py b/scripts/build-libpthread-kernel.py
+index 08d9f68..882f3fd 100644
+--- a/scripts/build-libpthread-kernel.py
++++ b/scripts/build-libpthread-kernel.py
+@@ -9,7 +9,7 @@ import sys
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+ sys.path.insert(0, str(ROOT / 'scripts'))
+-from kernel_target import TRIPLE, check_object
++from kernel_target import TRIPLE, check_object, strip_lto_flags
+ from xnu_symbols import kernel_names
+ SOURCE = ROOT / 'refer/libpthread'
+ # The OS profile pins the source; without it, the Darwin 23 revision.
+@@ -33,12 +33,16 @@ OUT.mkdir(parents=True, exist_ok=True)
+ recipe = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/prng_random.o.json'
+ record = json.loads(recipe.read_text().strip().rstrip(','))
+ sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
++# Apple Xcode clang -mtune probe (workflow): UNIXNU_MTUNE='-mtune=cortex-x3' or '' when rejected.
++_MTUNE = os.environ.get('UNIXNU_MTUNE', '-mtune=cortex-x3')
++MTUNE_FLAGS = [_MTUNE] if _MTUNE else []
+ 
+ 
+ def compile_one(source, destination, namespace=None):
+     if source.name == 'source_pthread_bootstrap.c':
+         command = []
+-        arguments = record['arguments']
++        # Native Mach-O only: strip -flto/-DBUILT_LTO=1 from the replayed record.
++        arguments = strip_lto_flags(record['arguments'])
+         index = 0
+         while index < len(arguments):
+             value = arguments[index]
+@@ -54,7 +58,7 @@ def compile_one(source, destination, namespace=None):
+         framework = ROOT / '.cache/fakeroot/System/Library/Frameworks/Kernel.framework/Versions/A'
+         command = ['xcrun', '--sdk', 'iphoneos', 'clang', '-target', TRIPLE,
+                    '-isysroot', sdk, '-mkernel', '-ffreestanding', '-fno-builtin', '-fno-stack-check',
+-                   '-std=gnu11', '-fblocks', '-O2', '-mno-implicit-float',
++                   '-std=gnu11', '-fblocks', '-O3', *MTUNE_FLAGS, '-mno-implicit-float',
+                    '-DKERNEL=1', '-DKERNEL_PRIVATE=1', '-DXNU_KERNEL_PRIVATE=1',
+                    '-DMACH_KERNEL_PRIVATE=1', '-DMACH_ASSERT=1', '-DDEBUG=1',
+                    '-D__PTHREAD_EXPOSE_INTERNALS__=1', '-DABSOLUTETIME_SCALAR_TYPE=1', '-DNEEDS_SCHED_CALL_T=1',
+diff --git a/scripts/build-sheng-source-drivers.py b/scripts/build-sheng-source-drivers.py
+index f0cb6f8..b8a44f1 100644
+--- a/scripts/build-sheng-source-drivers.py
++++ b/scripts/build-sheng-source-drivers.py
+@@ -29,8 +29,24 @@ def load_helper(name, path):
+     return module
+ 
+ 
++def strip_lto_flags(arguments):
++    """Drop -flto/-flto=* and -DBUILT_LTO=1 (joined or split -D form) from a kernel record."""
++    result, index = [], 0
++    while index < len(arguments):
++        value = arguments[index]
++        if value.startswith('-flto') or value.startswith('-DBUILT_LTO'):
++            index += 1
++        elif value == '-D' and index + 1 < len(arguments) and arguments[index + 1].startswith('BUILT_LTO'):
++            index += 2
++        else:
++            result.append(value)
++            index += 1
++    return result
++
++
+ def compile_command(record, source, output, includes, extra):
+-    arguments = record['arguments']
++    # External archives must be native Mach-O: never replay the kernel's -flto/-DBUILT_LTO=1.
++    arguments = strip_lto_flags(record['arguments'])
+     command = [arguments[0], *includes]
+     index = 1
+     replaced = False
+@@ -99,10 +115,12 @@ def main():
+     record = json.loads(recipe.read_text().strip().rstrip(','))
+     c_recipe = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json'
+     c_record = json.loads(c_recipe.read_text().strip().rstrip(','))
+-    # Audit the existing object too, before compiling with a possibly stale recipe.
++    # Audit the existing object too, before compiling with a possibly stale recipe. Under
++    # ThinLTO the core recipe objects are LLVM bitcode, not Mach-O; accept either form here
++    # (our own outputs below still get the strict Mach-O check_object).
+     kernel_object = Path(record['directory']) / 'IOPlatformExpert.cpo'
+-    target.check_object(kernel_object.read_bytes(), 'Kernel compilation recipe')
+-    target.check_object((Path(c_record['directory']) / 'startup.o').read_bytes(), 'Kernel C compilation recipe')
++    target.check_core_object(kernel_object.read_bytes(), 'Kernel compilation recipe')
++    target.check_core_object((Path(c_record['directory']) / 'startup.o').read_bytes(), 'Kernel C compilation recipe')
+     kernel = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped'
+     out = tree / 'build/sheng-source-drivers'
+     out.mkdir(parents=True, exist_ok=True)
+diff --git a/scripts/build-sheng-source-storage.py b/scripts/build-sheng-source-storage.py
+index 10dee17..137dc77 100644
+--- a/scripts/build-sheng-source-storage.py
++++ b/scripts/build-sheng-source-storage.py
+@@ -235,6 +235,8 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
+         record = (bsd if source.name in bsd_sources else c) if source.suffix == '.c' else cpp
+         output = out / (source.stem + '.o')
+         command = build.compile_command(record, source, output, includes, flags)
++        # Belt and braces (compile_command already strips): native Mach-O only, never bitcode.
++        command = target.strip_lto_flags(command) if hasattr(target, 'strip_lto_flags') else command
+         if source == base:
+             command.append('-Wno-error')
+         result = subprocess.run(command, cwd=record['directory'], text=True,
+diff --git a/scripts/build-xnu-4k-baseline.sh b/scripts/build-xnu-4k-baseline.sh
+index e183de2..fdd363a 100755
+--- a/scripts/build-xnu-4k-baseline.sh
++++ b/scripts/build-xnu-4k-baseline.sh
+@@ -613,7 +613,13 @@ if [ "$NATIVE_PAN" != 0 ] && [ "$NATIVE_PAN" != 1 ]; then
+   exit 1
+ fi
+ EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_NATIVE_PAN=$NATIVE_PAN"
+-if [ "$NATIVE_PAN" = 1 ]; then
++# fbt_perfCallback's inline asm defines named labels; at -O3 clang clones the function
++# and the assembler rejects the duplicated labels (dtrace_invop_callsite_*). Keep -O2 here.
++# NOTE: a command-line *_CFLAGS_ADD overrides bsd/conf/Makefile.arm64's
++# "fbt_arm.o_CFLAGS_ADD += $(CFLAGS_NOLTO_FLAG)", so spell -fno-lto out explicitly to
++# preserve the upstream NOLTO treatment (otherwise the ThinLTO backend clones it too).
++EXTRA_MAKE_ARGS+=("fbt_arm.o_CFLAGS_ADD=-fno-lto -O2")
++if [ "$NATIVE_PAN" = 1 ] && [ "$XNU_ARCH_STRING" != arm64e ]; then
+   EXTRA_MAKE_ARGS+=("copyio.o_CFLAGS_ADD=-march=armv8.1-a")
+   EXTRA_MAKE_ARGS+=("pcb.o_CFLAGS_ADD=-march=armv8.1-a")
+   EXTRA_MAKE_ARGS+=("platform_tests.o_CFLAGS_ADD=-march=armv8.1-a")
+@@ -854,6 +860,42 @@ if not stamp.exists() or stamp.read_text() != identity:
+     stamp.write_text(identity)
+ PY
+ EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_BOOT_PROGRESS=$BOOT_PROGRESS"
++# ThinLTO (BUILD_LTO=1, PRE_LTO link path in MakeInc.kernel) needs an ld with LLVM LTO
++# support; refuse to build instead of silently producing a broken kernel. The Apple
++# ld64 in the CLT toolchain reports "LTO support using: LLVM version ..." for -v.
++LTO_MAKE_ARGS=()
++if [ "${XNU_BUILD_LTO:-0}" = 1 ]; then
++  LD_BIN=$(command -v ld || true)
++  LD_VERSION=$("$LD_BIN" -v 2>&1 || true)
++  case "$LD_VERSION" in
++    *"no builtin LTO support"*|*"LTO support using:"*)
++      case "$LD_VERSION" in
++        *"no builtin LTO support"*)
++          echo "error: XNU_BUILD_LTO=1 but $LD_BIN has no builtin LTO support; refusing to build a broken kernel" >&2
++          exit 1 ;;
++      esac ;;
++    *)
++      echo "error: XNU_BUILD_LTO=1 but $LD_BIN does not report 'LTO support using:'; refusing to build a broken kernel" >&2
++      exit 1 ;;
++  esac
++fi
++if [ -n "${XNU_LDFLAGS_KERNEL_LTO:-}" ]; then
++  LTO_MAKE_ARGS+=("LDFLAGS_KERNEL_LTO=$XNU_LDFLAGS_KERNEL_LTO")
++fi
++# Dead-strip control at the PRE_LTO final link. XNU's MakeInc.def defaults
++# LDFLAGS_KERNEL_STRIP_LTO=-dead_strip whenever USE_LTO=1, and MakeInc.kernel applies
++# it to DEVELOPMENT too -- but DEVELOPMENT has no exported_symbols_list (that is
++# RELEASE-only) and -dead_strip then drops the weak vtable/metaclass symbols the
++# fileset prelink must pair by name (__ZTV*/metaClass, 1707 unpaired when measured).
++# Default therefore: pass an empty override (no dead strip). XNU_STRIP_LTO=1 selects
++# XNU's dead_strip explicitly; any other non-empty value passes through verbatim.
++if [ "${XNU_STRIP_LTO:-0}" = 1 ]; then
++  LTO_MAKE_ARGS+=("LDFLAGS_KERNEL_STRIP_LTO=-Wl,-dead_strip,-no_dead_strip_inits_and_terms")
++elif [ -n "${XNU_STRIP_LTO:-}" ] && [ "${XNU_STRIP_LTO}" != 0 ]; then
++  LTO_MAKE_ARGS+=("LDFLAGS_KERNEL_STRIP_LTO=$XNU_STRIP_LTO")
++elif [ "${XNU_BUILD_LTO:-0}" = 1 ]; then
++  LTO_MAKE_ARGS+=("LDFLAGS_KERNEL_STRIP_LTO=")
++fi
+ make -C .cache/xnu-work "${XNU_BUILD_TARGET:-build}" SDKROOT="${XNU_SDKROOT:-iphoneos}" ARCH_CONFIGS=ARM64 \
+   MACHINE_CONFIGS=BCM2837 KERNEL_CONFIGS=DEVELOPMENT \
+   ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG="$XNU_ARCH_STRING" LARGE_MEMORY_DEFINE=-UARM_LARGE_MEMORY \
+@@ -861,7 +903,7 @@ make -C .cache/xnu-work "${XNU_BUILD_TARGET:-build}" SDKROOT="${XNU_SDKROOT:-iph
+   DEPLOYMENT_TARGET_FLAGS="-miphoneos-version-min=$IOS_VERSION $XNU_TARGET_DEFINE" \
+   DEPLOYMENT_LINKER_FLAGS="-Wl,-ios_version_min,$IOS_VERSION" \
+   RC_DARWIN_KERNEL_VERSION="$XNU_DARWIN" RC_ProjectSourceVersion="$XNU_VERSION" \
+-  BUILD_LTO=0 BOUND_CHECKS=0 ${XNU_UBSAN_MINIMAL_RUNTIME:+UBSAN_MINIMAL_RUNTIME="$XNU_UBSAN_MINIMAL_RUNTIME"} BUILD_WERROR="${XNU_BUILD_WERROR:-0}" MAKEJOBS=-j"${JOBS:-4}" \
++  BUILD_LTO="${XNU_BUILD_LTO:-0}" BOUND_CHECKS=0 ${XNU_UBSAN_MINIMAL_RUNTIME:+UBSAN_MINIMAL_RUNTIME="$XNU_UBSAN_MINIMAL_RUNTIME"} BUILD_WERROR="${XNU_BUILD_WERROR:-0}" MAKEJOBS=-j"${JOBS:-4}" ${LTO_MAKE_ARGS[@]+"${LTO_MAKE_ARGS[@]}"} \
+   CFLAGS_EXTRA="$EXTRA_CFLAGS" "${EXTRA_MAKE_ARGS[@]}" ${XNU_HOST_MAKE_ARGS[@]+"${XNU_HOST_MAKE_ARGS[@]}"} \
+   OBJROOT="$ROOT/build/xnu/ios-obj" SYMROOT="$ROOT/build/xnu/ios-sym" DSTROOT="$ROOT/build/xnu/ios-dst"
+ if [ "${XNU_SOURCE_CORECRYPTO14:-0}" = 1 ] && [ "$CRYPTO_BOOTSTRAP_MODE" = source ]; then
+diff --git a/scripts/kernel_target.py b/scripts/kernel_target.py
+index 985e5bb..8e11bbe 100644
+--- a/scripts/kernel_target.py
++++ b/scripts/kernel_target.py
+@@ -17,6 +17,39 @@ if ARCH not in _SUBTYPES:
+ SUBTYPE = _SUBTYPES[ARCH]
+ 
+ 
++def is_bitcode(data):
++    """True for an LLVM bitcode object (magic 0x0b17c0de), as produced by -flto compiles."""
++    return len(data) >= 4 and struct.unpack_from('<I', data)[0] == 0x0b17c0de
++
++
++def strip_lto_flags(arguments):
++    """Drop -flto/-flto=* and -DBUILT_LTO=1 (both joined and split -D forms) from a replayed
++    kernel compile record, so an external archive is always native Mach-O, never bitcode."""
++    result, index = [], 0
++    while index < len(arguments):
++        value = arguments[index]
++        if value.startswith('-flto') or value.startswith('-DBUILT_LTO'):
++            index += 1
++        elif value == '-D' and index + 1 < len(arguments) and arguments[index + 1].startswith('BUILT_LTO'):
++            index += 2
++        elif value == '-flto' and index + 1 < len(arguments) and arguments[index + 1].startswith('='):
++            index += 2
++        else:
++            result.append(value)
++            index += 1
++    return result
++
++
++def check_core_object(data, what):
++    """Audit a core XNU recipe object. With ThinLTO the core objects are LLVM bitcode
++    (0x0b17c0de), not Mach-O; accept bitcode here (the recipe itself pins the target
++    triple) and strictly check plain Mach-O objects. Returns True if bitcode."""
++    if is_bitcode(data):
++        return True
++    check_object(data, what)
++    return False
++
++
+ def check_object(data, what):
+     """Refuse a relocatable object whose architecture or deployment differs from the kernel target."""
+     magic, cpu, subtype, kind, count = struct.unpack_from('<5I', data)
+diff --git a/scripts/unixnu/kernel.py b/scripts/unixnu/kernel.py
+index 17329db..dda9fdb 100644
+--- a/scripts/unixnu/kernel.py
++++ b/scripts/unixnu/kernel.py
+@@ -281,6 +281,33 @@ def build(ctx, modules):
+         if previous_mode != page_mode:
+             log(f'kernel: page size mode changed ({previous_mode} -> {page_mode}); cleaning {obj_dir}')
+             shutil.rmtree(obj_dir)
++    # The archive builders replay the bootstrap pass's .o.json compile records, so a change to any
++    # flag that reaches those records must force a fresh bootstrap instead of silently replaying
++    # stale records. Fingerprint the flags that shape kernel and archive compilation; a missing or
++    # mismatched stamp cleans obj_dir so the bootstrap below regenerates every record. The stamp is
++    # written only after the main kernel build succeeds, so a failed build re-cleans next time and an
++    # unchanged rebuild never cleans.
++    compile_flag_names = ('XNU_EXTRA_CFLAGS', 'CROSS_EXTRA_FLAGS', 'DARWIN_TRIPLE',
++                          'XNU_UBSAN_MINIMAL_RUNTIME', 'XNU_NATIVE_PAN', 'UNIXNU_XNU_ARCH',
++                          'XNU_BUILD_LTO', 'XNU_LDFLAGS_KERNEL_LTO', 'XNU_STRIP_LTO')
++    fingerprint = ''.join(f'{name}={env.get(name, "")}\n' for name in compile_flag_names)
++    # A changed patch series (or any patch's content) must not reuse a stale obj_dir:
++    # fingerprint the UNIXNU_PATCH_LIST file plus every listed patch's content hash.
++    patch_list = env.get('UNIXNU_PATCH_LIST', '')
++    if patch_list and Path(patch_list).is_file():
++        patch_entries = [line.strip() for line in Path(patch_list).read_text().splitlines() if line.strip()]
++        fingerprint += 'UNIXNU_PATCH_LIST=' + hashlib.sha256(Path(patch_list).read_bytes()).hexdigest() + '\n'
++        for entry in patch_entries:
++            patch_path = Path(entry)
++            digest = hashlib.sha256(patch_path.read_bytes()).hexdigest() if patch_path.is_file() else 'missing'
++            fingerprint += f'patch:{entry}={digest}\n'
++    compile_flags_mode = hashlib.sha256(fingerprint.encode()).hexdigest()
++    compile_stamp = obj_dir / '.compile-flags-mode'
++    if obj_dir.is_dir():
++        previous_flags = compile_stamp.read_text().strip() if compile_stamp.is_file() else ''
++        if previous_flags != compile_flags_mode:
++            log(f'kernel: compile flags changed ({previous_flags or "none"} -> {compile_flags_mode}); cleaning {obj_dir}')
++            shutil.rmtree(obj_dir)
+     record = obj_dir / 'osfmk/DEVELOPMENT/startup.o.json'
+     framework = ctx.tree / '.cache/fakeroot/System/Library/Frameworks/Kernel.framework/Versions/A'
+     headers_ready = any((framework / directory / 'kern/clock.h').is_file()
+@@ -295,7 +322,11 @@ def build(ctx, modules):
+         try:
+             run(['bash', script], cwd=ctx.tree, env=subprocess_env, log_file=ctx.logs / 'kernel-bootstrap.log')
+         except Error:
+-            if not record.is_file() or not (obj_dir / 'link.filelist').is_file() or not any(
++            # PRE_LTO (BUILD_LTO=1) splits the link into ltolink/nonltolink filelists and never
++            # writes link.filelist; either pair proves the compile records are complete.
++            link_ready = (obj_dir / 'link.filelist').is_file() or (
++                (obj_dir / 'ltolink.filelist').is_file() and (obj_dir / 'nonltolink.filelist').is_file())
++            if not record.is_file() or not link_ready or not any(
+                 (framework / directory / 'kern/clock.h').is_file()
+                 for directory in ('Headers', 'PrivateHeaders')
+             ):
+@@ -310,6 +341,8 @@ def build(ctx, modules):
+     adreno_abi = adreno_abi_sha256(ctx) if config.get('XNU_NATIVE_ADRENO') and config.get('XNU_BUILD_ARCHIVES') else None
+     build_archives(ctx, env)
+     run(['bash', script], cwd=ctx.tree, env=env, log_file=ctx.logs / 'kernel.log')
++    obj_dir.mkdir(parents=True, exist_ok=True)
++    compile_stamp.write_text(compile_flags_mode + '\n')
+     if adreno_abi and adreno_abi != adreno_abi_sha256(ctx):
+         raise Error('Adreno ABI changed during the kernel build; rerun the build from a stable source tree')
+     return adreno_abi
+diff --git a/scripts/xnu_symbols.py b/scripts/xnu_symbols.py
+index 1b77a41..cb690bc 100644
+--- a/scripts/xnu_symbols.py
++++ b/scripts/xnu_symbols.py
+@@ -24,11 +24,24 @@ def kernel_names(root, global_only=True):
+     if checkpoint.is_file():
+         return defined_names([checkpoint], global_only)
+     filelist = root / OBJ / 'link.filelist'
+-    if not filelist.is_file():
++    if filelist.is_file():
++        # A pass whose compile failed leaves its filelist naming objects it did not produce; the next pass rebuilds them and its
++        # link sees them, so only the objects that exist are read here.
++        objects = [line.strip() for line in filelist.read_text().splitlines() if line.strip()]
++    elif (root / OBJ / 'nonltolink.filelist').is_file():
++        # PRE_LTO (BUILD_LTO=1): the bitcode objects in ltolink.filelist cannot be read by nm;
++        # the ld -r partitions in justlto.o/ are the same code as native Mach-O, so read those
++        # plus the non-LTO objects. justlto.tmp.o (the converged -r output) is not read: its
++        # symbols duplicate the partitions'.
++        directory = root / OBJ
++        objects = [line.strip() for line in (directory / 'nonltolink.filelist').read_text().splitlines() if line.strip()]
++        justlto = directory / 'justlto.o'
++        if justlto.is_dir():
++            objects += [str(path) for path in sorted(justlto.glob('*.o'))]
++        elif justlto.is_file():
++            objects.append(str(justlto))
++    else:
+         raise SystemExit('No XNU symbol names: run a kernel pass first (it writes link.filelist)')
+-    # A pass whose compile failed leaves its filelist naming objects it did not produce; the next pass rebuilds them and its
+-    # link sees them, so only the objects that exist are read here.
+-    objects = [line.strip() for line in filelist.read_text().splitlines() if line.strip()]
+     names = defined_names([path for path in objects if Path(path).is_file()], global_only)
+     # The link also exports aliases (all-alias.exp: "_real _alias") that no object defines under that name.
+     aliases = root / OBJ / 'all-alias.exp'
