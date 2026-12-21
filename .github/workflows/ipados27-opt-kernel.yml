@@ -151,6 +151,8 @@ jobs:
         env:
           # prepare-xnu-source.py lists Apple sources through the GitHub API (upstream macos.yml).
           GITHUB_TOKEN: ${{ github.token }}
+          # Keyboard MCU vendor blob is optional data; upstream package.sh sets this for clean OSS CI.
+          UNIXNU_ALLOW_MISSING_FIRMWARE: "1"
         run: |
           set +e
           set -uo pipefail
