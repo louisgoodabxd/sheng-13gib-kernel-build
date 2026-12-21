@@ -146,13 +146,19 @@ jobs:
             cat /tmp/mtune-probe.log || true
           fi
 
+      - name: Fetch pinned device firmware (real keyboard MCU blob)
+        working-directory: device
+        run: |
+          set -euo pipefail
+          python3 scripts/extract-files.py
+          python3 scripts/extract-files.py --check
+          shasum -a 256 .cache/firmware/nanosic/MCU_Upgrade.bin .cache/firmware/novatek/novatek_nt36532_n81a_fw_csot.bin
+
       - name: Build kernel (honest -O3 first, honest -O2 only on 0xbb0000 limit)
         working-directory: UniXNU
         env:
           # prepare-xnu-source.py lists Apple sources through the GitHub API (upstream macos.yml).
           GITHUB_TOKEN: ${{ github.token }}
-          # Keyboard MCU vendor blob is optional data; upstream package.sh sets this for clean OSS CI.
-          UNIXNU_ALLOW_MISSING_FIRMWARE: "1"
         run: |
           set +e
           set -uo pipefail
