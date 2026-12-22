@@ -1,0 +1,35 @@
+diff --git a/package/BootLog.c b/package/BootLog.c
+index 30d3472..ca48b68 100644
+--- a/package/BootLog.c
++++ b/package/BootLog.c
+@@ -450,7 +450,7 @@ extern volatile uint32_t native_touch_edge_stats[4] __attribute__((weak_import))
+ extern volatile uint32_t native_touch_edge_install[3] __attribute__((weak_import));
+ extern volatile uint32_t native_touch_hid_multi[3] __attribute__((weak_import));
+ extern volatile int32_t native_backlight_request[6] __attribute__((weak_import));
+-extern volatile uint32_t native_usb_stats[54] __attribute__((weak_import));
++extern volatile uint32_t native_usb_stats[64] __attribute__((weak_import));
+ extern volatile uint64_t native_adreno_reassert_ticks __attribute__((weak_import));
+ extern volatile uint64_t native_adreno_cache_stats[5] __attribute__((weak_import));
+ // NativeAdrenoPublish.cpp: per process name that opened the GPU, and the processes that asked the Metal discovery for its plugin.
+@@ -2301,6 +2301,8 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
+       at = put(out, at, cap, row, sizeof row);
+       snprintf(row, sizeof row, "[usb host] role=%x n=%u xhci=%x cmd=%x sts=%x port=%x/%x hcs=%x dev=%u last=%x", native_usb_stats[44], native_usb_stats[45], native_usb_stats[46], native_usb_stats[47], native_usb_stats[48], native_usb_stats[49], native_usb_stats[50], native_usb_stats[51], native_usb_stats[52], native_usb_stats[53]);
+       at = put(out, at, cap, row, sizeof row);
++      snprintf(row, sizeof row, "[usb evt] guard=%x mf=%u dmf=%u cc=%u evt=%x residual=%u txthr=%x fladj=%x", native_usb_stats[60], native_usb_stats[54], native_usb_stats[55], native_usb_stats[56], native_usb_stats[57], native_usb_stats[58], native_usb_stats[62], native_usb_stats[61]);
++      at = put(out, at, cap, row, sizeof row);
+     }
+     snprintf(row, sizeof row, boot_log_battery_format,
+              native_battery_stats[0], native_battery_stats[1], native_battery_stats[2], native_battery_stats[3], native_battery_stats[4],
+diff --git a/package/UsbProbe.cpp b/package/UsbProbe.cpp
+index abd16a0..2965971 100644
+--- a/package/UsbProbe.cpp
++++ b/package/UsbProbe.cpp
+@@ -12,7 +12,7 @@ extern "C" bool qcom_dwc3_bring_up(void);
+ extern "C" void qcom_dwc3_publish(void);
+ extern "C" void qcom_dwc3_diag(bool);
+ extern "C" void qcom_dwc3_static_init(void) __asm__("__GLOBAL__sub_I_QcomDwc3.cpp");
+-extern "C" volatile uint32_t native_usb_stats[54];
++extern "C" volatile uint32_t native_usb_stats[64];
+ extern "C" void qcom_dwc3_host_load(int);
+ static void worker(void *, wait_result_t) {
+     IOSleep(3000);

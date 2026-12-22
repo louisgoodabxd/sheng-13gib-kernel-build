@@ -1,4 +1,4 @@
-name: Latest sheng macOS kernel (484b8a6 + 2b4662b + USB + GPU-UV + O2)
+name: Latest sheng macOS kernel + USB host trace-v2 + quirks + route-ir0
 
 # Clean Apple Clang baseline build of native 16 KiB macOS 27.3 (26C5035r)
 # matching UniXNU @ 6281515 + UniXNU-sheng @ 70a7880 with this tablet's
@@ -184,6 +184,15 @@ jobs:
           git -C device/drivers/QcomDwc3 apply "$PWD/build/usb/sheng-usb-role-switch-7c13943.patch"
           git -C device/drivers/QcomDwc3 diff --stat
 
+      - name: Apply USB host trace-v2 (fixed cc/MFINDEX) + gated quirks + BootLog row
+        run: |
+          git -C device/drivers/QcomDwc3 apply --check "$PWD/build/usb/sheng-usb-trace-v2-and-host-quirks.patch"
+          git -C device/drivers/QcomDwc3 apply "$PWD/build/usb/sheng-usb-trace-v2-and-host-quirks.patch"
+          git -C device apply --check "$PWD/build/usb/usb-trace-bootlog-and-probe-2b4662b.patch"
+          git -C device apply "$PWD/build/usb/usb-trace-bootlog-and-probe-2b4662b.patch"
+          git -C device/drivers/QcomDwc3 diff --stat
+          git -C device diff --stat package/BootLog.c package/UsbProbe.cpp
+
       - name: Apply safe -O2 hotpath optimizations (XNU hot objs, storage, GPU submit)
         run: |
           python3 - <<'PY'
@@ -249,6 +258,11 @@ jobs:
               (Path('UniXNU/scripts/build-xnu-4k-baseline.sh'), 'vm_fault.o pmap.o sched_prim.o ipc_kmsg.o'),
               (Path('UniXNU/scripts/build-sheng-source-storage.py'), "'-O2', '-fno-vectorize'"),
               (Path('UniXNU/scripts/build-adreno740-accelerator.py'), "'-O2', '-fno-vectorize'"),
+              (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'xhci evt type='),
+              (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'usb-host-quirks'),
+              (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'cap[runtime / 4]'),
+              (Path('device/package/BootLog.c'), '[usb evt]'),
+              (Path('device/package/UsbProbe.cpp'), 'native_usb_stats[64]'),
           ]
           for p, needle in checks:
               t = p.read_text(encoding='utf-8')
@@ -311,11 +325,117 @@ jobs:
             (cd artifacts && shasum -a 256 kernel.macho $( [ -f kernel.macho.vroot ] && echo kernel.macho.vroot )) > artifacts/SHA256SUMS.txt
           fi
 
+      - name: Generate route-ir0 copy (all AppleUSBXHCI TRB interrupters -> 0)
+        if: success()
+        run: |
+          python3 - <<'PY'
+          import hashlib, struct
+          from pathlib import Path
+          src = Path('artifacts/kernel.macho')
+          dst = Path('artifacts/kernel-ir0.macho')
+          raw = bytearray(src.read_bytes())
+          # Locate com.apple.driver.usb.AppleUSBXHCI fileset entry
+          ncmds = struct.unpack_from('<I', raw, 16)[0]
+          off = 32
+          xhci_fo = None
+          for _ in range(ncmds):
+              cmd, csz = struct.unpack_from('<2I', raw, off)
+              if cmd == 0x80000035:
+                  vm, fo, noff, _ = struct.unpack_from('<QQII', raw, off + 8)
+                  nm = raw[off+noff:raw.find(b'\x00', off+noff)].decode()
+                  if nm == 'com.apple.driver.usb.AppleUSBXHCI':
+                      xhci_fo = fo
+                      break
+              off += csz
+          assert xhci_fo is not None, 'AppleUSBXHCI fileset entry not found'
+          encmds = struct.unpack_from('<I', raw, xhci_fo + 16)[0]
+          eo = xhci_fo + 32
+          txt_vm = txt_fo = txt_sz = None
+          symoff = nsyms = stroff = fn_off = fn_sz = None
+          text_base = struct.unpack_from('<Q', raw, xhci_fo + 32 + 24)[0]
+          for _ in range(encmds):
+              ec, ecs = struct.unpack_from('<2I', raw, eo)
+              if ec == 0x19:
+                  sn = raw[eo+8:eo+24].rstrip(b'\x00').decode()
+                  if sn == '__TEXT':
+                      text_base = struct.unpack_from('<Q', raw, eo+24)[0]
+                  elif sn == '__TEXT_EXEC':
+                      txt_vm, txt_sz, txt_fo, _ = struct.unpack_from('<4Q', raw, eo+24)
+              elif ec == 0x2:
+                  symoff, nsyms, stroff, _ = struct.unpack_from('<4I', raw, eo + 8)
+              elif ec == 0x26:
+                  fn_off, fn_sz = struct.unpack_from('<2I', raw, eo + 8)
+              eo += ecs
+          assert all(x is not None for x in (txt_vm, txt_fo, txt_sz, symoff, fn_off))
+          syms = {}
+          for i in range(nsyms):
+              sx, _, _, _, val = struct.unpack_from('<IBBHQ', raw, symoff + i*16)
+              if val:
+                  nm = raw[stroff+sx:raw.find(b'\x00', stroff+sx)].decode('ascii', 'ignore')
+                  syms[nm] = val
+          p, cur, fstarts = fn_off, text_base, []
+          while p < fn_off + fn_sz:
+              val = sh = 0
+              while True:
+                  b = raw[p]; p += 1; val |= (b & 0x7f) << sh
+                  if not (b & 0x80): break
+                  sh += 7
+              if not val: break
+              cur += val; fstarts.append(cur)
+          def fn_range(name):
+              st = syms[name]
+              idx = fstarts.index(st)
+              en = fstarts[idx + 1] if idx + 1 < len(fstarts) else txt_vm + txt_sz
+              return st, en
+          def ir_field(w):
+              if (w & 0xdfe00000) == 0x52a00000:
+                  return {0x40: 1, 0x80: 2}.get((w >> 5) & 0xffff)
+              if (w & 0xffc0fc00) == 0x32000000:
+                  return {10: 1, 9: 2}.get((w >> 16) & 0x3f)
+              return None
+          def ir0(w):
+              if (w & 0xff000000) == 0x32000000:
+                  return 0x2a0003e0 | ((w >> 5) & 31) << 16 | (w & 31)
+              return w & ~(0xffff << 5)
+          want = {
+              '__ZN19AppleUSBXHCIRequest7prepareEv': 8,
+              '__ZN30AppleUSBXHCIIsochronousRequest7prepareEv': 5,
+              '__ZN25AppleUSBXHCISparseRequest7prepareEv': 2,
+          }
+          total = 0
+          for fn, expected in want.items():
+              st, en = fn_range(fn)
+              st_fo = txt_fo + (st - txt_vm)
+              words = list(struct.unpack_from(f'<{(en - st)//4}I', raw, st_fo))
+              patched = []
+              for i, w in enumerate(words):
+                  f = ir_field(w)
+                  if f is not None:
+                      patched.append((st_fo + 4*i, w, ir0(w), 'trb'))
+                  elif w == 0xf2fd3b90:  # movk x16, #0xe9dc, lsl #48 (addTD)
+                      for back in range(1, 6):
+                          bw = words[i - back]
+                          if bw in (0x52800023, 0x52800043):
+                              patched.append((st_fo + 4*(i - back), bw, 0x52800003, 'addTD'))
+                              break
+              assert len(patched) == expected, f'{fn}: got {len(patched)}, expected {expected}: {patched}'
+              for fo, old, new, kind in patched:
+                  struct.pack_into('<I', raw, fo, new)
+                  print(f'route-ir0 {fn} {kind} @{hex(fo)}: {old:08x} -> {new:08x}')
+              total += len(patched)
+          assert total == 15
+          dst.write_bytes(raw)
+          h = hashlib.sha256(raw).hexdigest()
+          print(f'PASS route-ir0: {total} sites patched -> {dst} sha256={h}')
+          with open('artifacts/SHA256SUMS.txt', 'a') as f:
+              f.write(f'{h}  kernel-ir0.macho\n')
+          PY
+
       - name: Upload baseline kernel artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-macos-latest-usb-guv-o2-484b8a6-2b4662b-${{ github.run_id }}
+          name: kernel-macos-usb-host-debug-${{ github.run_id }}
           path: |
             artifacts/*
             UniXNU/out/**/logs/*.log
