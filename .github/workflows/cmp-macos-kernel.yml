@@ -1,4 +1,4 @@
-name: Latest sheng macOS kernel (484b8a6 + 2b4662b + USB + GPU-UV)
+name: Latest sheng macOS kernel (484b8a6 + 2b4662b + USB + GPU-UV + O2)
 
 # Clean Apple Clang baseline build of native 16 KiB macOS 27.3 (26C5035r)
 # matching UniXNU @ 6281515 + UniXNU-sheng @ 70a7880 with this tablet's
@@ -180,9 +180,57 @@ jobs:
 
       - name: Apply mandatory USB role-switch fix (QcomDwc3 @ 7c13943)
         run: |
-          git -C device/drivers/QcomDwc3 apply --check ../build/usb/sheng-usb-role-switch-7c13943.patch
-          git -C device/drivers/QcomDwc3 apply ../build/usb/sheng-usb-role-switch-7c13943.patch
+          git -C device/drivers/QcomDwc3 apply --check "$PWD/build/usb/sheng-usb-role-switch-7c13943.patch"
+          git -C device/drivers/QcomDwc3 apply "$PWD/build/usb/sheng-usb-role-switch-7c13943.patch"
           git -C device/drivers/QcomDwc3 diff --stat
+
+      - name: Apply safe -O2 hotpath optimizations (XNU hot objs, storage, GPU submit)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          def rep(p, old, new, label):
+              t = p.read_text(encoding='utf-8')
+              c = t.count(old)
+              if c != 1:
+                  raise SystemExit(f'{p}: expected 1 match for {label}, got {c}')
+              p.write_text(t.replace(old, new, 1), encoding='utf-8')
+              print(f'O2-opt: patched {p} ({label})')
+
+          xnu = Path('UniXNU/scripts/build-xnu-4k-baseline.sh')
+          rep(xnu,
+              'EXTRA_MAKE_ARGS+=("ubc_subr.o_CFLAGS_ADD=-DXNU_NATIVE_CS_HASH_CACHE=$CS_HASH_CACHE_MODE")',
+              'EXTRA_MAKE_ARGS+=("ubc_subr.o_CFLAGS_ADD=-DXNU_NATIVE_CS_HASH_CACHE=$CS_HASH_CACHE_MODE -O2")',
+              'ubc_subr.o -O2')
+          rep(xnu,
+              'EXTRA_MAKE_ARGS+=("zalloc.o_CFLAGS_ADD=-DXNU_ZONE_PGZ_ALIGNMENT_PROBE=$ZONE_PGZ_PROBE")',
+              'EXTRA_MAKE_ARGS+=("zalloc.o_CFLAGS_ADD=-DXNU_ZONE_PGZ_ALIGNMENT_PROBE=$ZONE_PGZ_PROBE -O2")',
+              'zalloc.o -O2')
+          rep(xnu,
+              '  EXTRA_MAKE_ARGS+=("copyio.o_CFLAGS_ADD=-march=armv8.1-a")',
+              '  EXTRA_MAKE_ARGS+=("copyio.o_CFLAGS_ADD=-march=armv8.1-a -O2")',
+              'copyio.o -O2')
+          rep(xnu,
+              'EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_BOOT_PROGRESS=$BOOT_PROGRESS"',
+              'EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_BOOT_PROGRESS=$BOOT_PROGRESS"\n'
+              'for _hot_obj in vm_fault.o pmap.o sched_prim.o ipc_kmsg.o; do\n'
+              '  EXTRA_MAKE_ARGS+=("${_hot_obj}_CFLAGS_ADD=-O2")\n'
+              'done',
+              'vm_fault/pmap/sched_prim/ipc_kmsg -O2')
+
+          rep(Path('UniXNU/scripts/build-sheng-source-storage.py'),
+              "    flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',\n"
+              "             '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1']",
+              "    flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',\n"
+              "             '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1',\n"
+              "             '-O2', '-fno-vectorize', '-fno-slp-vectorize']",
+              'sheng-source-storage -O2')
+
+          rep(Path('UniXNU/scripts/build-adreno740-accelerator.py'),
+              "        '-I', str(ROOT / '.cache/xnu-work/osfmk')]",
+              "        '-O2', '-fno-vectorize', '-fno-slp-vectorize', '-mgeneral-regs-only',\n"
+              "        '-I', str(ROOT / '.cache/xnu-work/osfmk')]",
+              'adreno740-accelerator -O2')
+          PY
 
       - name: Mandatory device patch completeness gate
         run: |
@@ -198,6 +246,9 @@ jobs:
               (Path('device/package/GpuPowerProbe.cpp'), 'applyGpuUndervolt'),
               (Path('device/package/GpuPowerProbe.cpp'), 'sheng-gpu-uv'),
               (Path('device/package/GpuPowerProbe.cpp'), 'guv-l1'),
+              (Path('UniXNU/scripts/build-xnu-4k-baseline.sh'), 'vm_fault.o pmap.o sched_prim.o ipc_kmsg.o'),
+              (Path('UniXNU/scripts/build-sheng-source-storage.py'), "'-O2', '-fno-vectorize'"),
+              (Path('UniXNU/scripts/build-adreno740-accelerator.py'), "'-O2', '-fno-vectorize'"),
           ]
           for p, needle in checks:
               t = p.read_text(encoding='utf-8')
@@ -264,7 +315,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-macos-latest-usb-guv-484b8a6-2b4662b-${{ github.run_id }}
+          name: kernel-macos-latest-usb-guv-o2-484b8a6-2b4662b-${{ github.run_id }}
           path: |
             artifacts/*
             UniXNU/out/**/logs/*.log
