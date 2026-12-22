@@ -1,0 +1,194 @@
+diff --git a/package/BootDiagExport.c b/package/BootDiagExport.c
+index d31f2eee..d26078d7 100644
+--- a/package/BootDiagExport.c
++++ b/package/BootDiagExport.c
+@@ -844,6 +844,22 @@ static const char d_dp_ctrl[] BDE_DC = "USB-C DP ctrl: 1=reprobe 2=hw 3=off 4=tr
+ SYSCTL_PROC(_kern, OID_AUTO, unixnu_dp_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+             NULL, 0, unixnu_dp_ctrl, "I", d_dp_ctrl);
+ 
++extern size_t qcom_dwc3_format_diag(char *out, size_t capacity) __attribute__((weak_import));
++static int unixnu_usb_diag SYSCTL_HANDLER_ARGS {
++#pragma unused(oidp, arg1, arg2)
++  if (!&qcom_dwc3_format_diag) return ENOTSUP;
++  const size_t capacity = 4096u;
++  char *text = IOMallocData(capacity);
++  if (!text) return ENOMEM;
++  const size_t length = qcom_dwc3_format_diag(text, capacity);
++  const int error = SYSCTL_OUT(req, text, length);
++  IOFreeData(text, capacity);
++  return error;
++}
++static const char d_usb_diag[] BDE_DC = "QcomDwc3 device and host state, xHCI interrupters and first failed transfers";
++SYSCTL_PROC(_kern, OID_AUTO, unixnu_usb_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++            NULL, 0, unixnu_usb_diag, "A", d_usb_diag);
++
+ static int unixnu_wifi_aspm SYSCTL_HANDLER_ARGS {
+ #pragma unused(arg1, arg2)
+   if (!&sheng_wifi_aspm_control) return ENOTSUP;
+diff --git a/porting.toml b/porting.toml
+index ce800f20..ccf1532b 100644
+--- a/porting.toml
++++ b/porting.toml
+@@ -431,6 +431,11 @@ completion = ["A known frame appears with correct geometry and colors, then user
+ limits = ["The late display builder needs qualified prelink candidates and ABI records. A timing request requires a measured presentation result. The 24A446 default-surface adapter still requires a hardware boot result.", "On iPadOS 27 backlight off on sleep is not verified. The range of 2, 140 and 500 nits is not measured and only sets the slider's scale."]
+ next_action = ["Record frame timing, pixel format and presentation evidence for each image used to qualify display.", "On iPadOS 27, verify that sleep turns the backlight off."]
+ 
++[[area.evidence]]
++kind = "source"
++reference = "scripts/build-gop-legacy-display-27.py"
++result = "The added xHCI interrupter define affects only the generated USB header. The display objects and bindings are built as before."
++
+ [[area.evidence]]
+ kind = "host"
+ reference = "package/ShengDpu9Backend.cpp"
+@@ -765,6 +770,11 @@ completion = ["Keys, consumer keys and the touchpad reach iPadOS, with touchpad
+ limits = ["The pointer hitches about once a second while moving; the cause is not known.", "The tablet accelerometer is not available, so only the hall sensors gate input, not the hinge angle.", "The mic mute LED is not synchronized, and the backlight is a fixed level.", "Raw pointer motion, buffer reuse, battery synchronization and communication recovery have host coverage; their effect on the reported macOS charging and idle failures is not yet measured on hardware.", "Controller suspend and resume are not implemented."]
+ next_action = ["Measure diagonal pointer cadence, charging at boot and keyboard/touchpad response after extended idle with the recovery image.", "Implement controller suspend and resume."]
+ 
++[[area.evidence]]
++kind = "source"
++reference = "scripts/build-gop-legacy-display-27.py"
++result = "The added xHCI interrupter define affects only the generated USB header. The keyboard objects and bindings are built as before."
++
+ [[area.evidence]]
+ kind = "source"
+ reference = "scripts/build-gop-legacy-display-27.py"
+@@ -1231,6 +1241,18 @@ completion = ["A Mac enumerates the device, usbmuxd lists it and lockdownd answe
+ limits = ["Sustained transfers and app installation have not run.", "One cable orientation has run on USB 3.", "Host mode runs Apple's xHCI stack and completes commands; enumerating a peripheral is not verified.", "MobileDeviceMinimumVersion has no answer; a Mac treats that as no update needed.", "fairplayd.A2 and adid stay disabled: with both enabled, SpringBoard does not finish starting."]
+ next_action = ["Run a sustained transfer and an app installation.", "Test the reverse cable orientation on USB 3.", "Verify peripheral enumeration in host mode."]
+ 
++[[area.evidence]]
++kind = "source"
++reference = "scripts/usb-xhci-26C5035r.json"
++result = "The macOS 27.3 AppleUSBXHCI layout names isochronousInterrupt, ioInterrupt, ringDoorbell and the 32-bit register accessors (slots 391, 393, 398, 418, 420). The names were added after the file was generated; add them again when it is regenerated. The build defines QCOM_DWC3_HAS_XHCI_INTR_HOOKS only when the first three are present, so layouts without them are unchanged."
++
++[[area.evidence]]
++kind = "host"
++reference = "scripts/build-gop-legacy-display-27.py"
++command = "Compile QcomDwc3.cpp as arm64e with the macOS kernel flags against the generated OriginalUsbXhciABI.h"
++revision = "34d454f1d52e022dfb23951dfd33bae2123e306d"
++result = "The pinned driver 7c13943a757cd5e0234b51e13b159c858de6b57b and the host-mode driver both compile with -Werror. This revision has not run on hardware."
++
+ [[area.evidence]]
+ kind = "source"
+ reference = "package/AudioProbe.cpp"
+@@ -1824,6 +1846,11 @@ completion = ["Kernel and prelink succeed, payload contains all declared inputs,
+ limits = ["Device logging confirms the reference/import repair passed corecrypto initialization and reached the native legacy-display constructor. The next failure exposed unrelocated absolute adapter branches. Hardware verifies the branch repair and vnode descriptor repair through OS/SystemCryptex mounting. The final collection still reports two unresolved data references and 24 trap references; later boot validation must be recorded separately.", "Image output depends on the selected ABI audits, firmware and volume policy inputs."]
+ next_action = ["Attach artifact paths and exact source revisions to the next image build record."]
+ 
++[[area.evidence]]
++kind = "source"
++reference = "scripts/usb-xhci-26C5035r.json"
++result = "The macOS 27.3 xHCI class layout gained method names. Its kernelcache hash, slot targets and diversities are unchanged."
++
+ [[area.evidence]]
+ kind = "source"
+ reference = "board.toml"
+@@ -2132,6 +2159,11 @@ completion = ["Each claimed milestone has a reproducible command, a matching sou
+ limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
+ next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+ 
++[[area.evidence]]
++kind = "source"
++reference = "package/BootDiagExport.c"
++result = "kern.unixnu_usb_diag returns the text of qcom_dwc3_format_diag() (roles, controller registers, interrupter progress, first failed transfers). It returns ENOTSUP with a driver that has no such function."
++
+ [[area.evidence]]
+ kind = "source"
+ reference = "package/AudioProbe.cpp"
+diff --git a/scripts/build-gop-legacy-display-27.py b/scripts/build-gop-legacy-display-27.py
+index e4a9892f..fe03b945 100644
+--- a/scripts/build-gop-legacy-display-27.py
++++ b/scripts/build-gop-legacy-display-27.py
+@@ -814,10 +814,15 @@ def object_vtable(data, found, name, count):
+ xhci_methods = {int(k): v for k, v in xhci_abi['methods'].items()}
+ xhci_names = ({int(k): v for k, v in xhci_abi['macros'].items()} if 'macros' in xhci_abi else
+               {188: 'XHCI_DESIRED_POWER', 315: 'XHCI_READ64', 317: 'XHCI_WRITE64'})
++# QcomDwc3 services the secondary interrupters itself when the layout names these methods.
++xhci_has_intr_hooks = {'isochronousInterrupt', 'ioInterrupt', 'ringDoorbell'} <= {m['name'] for m in xhci_methods.values()}
+ xhci_header = '''// Generated from the reviewed AppleUSBXHCI fixture; opaque private storage only.
+ #pragma once
+ #include <IOKit/IOService.h>
++class IOInterruptEventSource;
+ '''
++if xhci_has_intr_hooks:
++    xhci_header += '#define QCOM_DWC3_HAS_XHCI_INTR_HOOKS 1\n'
+ for slot, macro in xhci_names.items():
+     xhci_header += f'#define {macro} {xhci_methods[slot]["name"]}\n'
+ xhci_header += f'''class AppleUSBXHCI : public IOService {{
+diff --git a/scripts/usb-xhci-26C5035r.json b/scripts/usb-xhci-26C5035r.json
+index c10ec67e..7916e1d8 100644
+--- a/scripts/usb-xhci-26C5035r.json
++++ b/scripts/usb-xhci-26C5035r.json
+@@ -2316,9 +2316,9 @@
+    "parameters": ""
+   },
+   "391": {
+-   "name": "opaque391_225204",
++   "name": "isochronousInterrupt",
+    "returns": "void",
+-   "parameters": ""
++   "parameters": "IOInterruptEventSource *,int"
+   },
+   "392": {
+    "name": "opaque392_173046",
+@@ -2326,9 +2326,9 @@
+    "parameters": ""
+   },
+   "393": {
+-   "name": "opaque393_337423",
++   "name": "ioInterrupt",
+    "returns": "void",
+-   "parameters": ""
++   "parameters": "IOInterruptEventSource *,int"
+   },
+   "394": {
+    "name": "opaque394_124790",
+@@ -2351,9 +2351,9 @@
+    "parameters": ""
+   },
+   "398": {
+-   "name": "opaque398_178090",
+-   "returns": "void",
+-   "parameters": ""
++   "name": "ringDoorbell",
++   "returns": "IOReturn",
++   "parameters": "uint32_t,uint32_t"
+   },
+   "399": {
+    "name": "opaque399_133021",
+@@ -2451,9 +2451,9 @@
+    "parameters": ""
+   },
+   "418": {
+-   "name": "opaque418_122748",
+-   "returns": "void",
+-   "parameters": ""
++   "name": "opaque418_115797",
++   "returns": "uint32_t",
++   "parameters": "void *,uint32_t"
+   },
+   "419": {
+    "name": "opaque419_184055",
+@@ -2461,9 +2461,9 @@
+    "parameters": "void *,uint32_t"
+   },
+   "420": {
+-   "name": "opaque420_269576",
++   "name": "opaque420_100041",
+    "returns": "void",
+-   "parameters": ""
++   "parameters": "void *,uint32_t,uint32_t"
+   },
+   "421": {
+    "name": "opaque421_250860",
+@@ -2498,7 +2498,9 @@
+  },
+  "macros": {
+   "292": "XHCI_DESIRED_POWER",
++  "418": "XHCI_READ32",
+   "419": "XHCI_READ64",
++  "420": "XHCI_WRITE32",
+   "421": "XHCI_WRITE64"
+  },
+  "service_overrides": [

@@ -178,10 +178,20 @@ jobs:
           git -C device apply ../build/gpu-uv/gpu-uv-70a7880.patch
           git -C device diff --stat
 
-      - name: Apply mandatory USB role-switch fix (QcomDwc3 @ 7c13943)
+      - name: Apply UniXNU-sheng PR #283 (xHCI interrupter bindings + unixnu_usb_diag)
         run: |
-          git -C device/drivers/QcomDwc3 apply --check "$PWD/build/usb/sheng-usb-role-switch-7c13943.patch"
-          git -C device/drivers/QcomDwc3 apply "$PWD/build/usb/sheng-usb-role-switch-7c13943.patch"
+          git -C device apply --check ../build/usb/unixnu-sheng-pr283.patch
+          git -C device apply ../build/usb/unixnu-sheng-pr283.patch
+
+      - name: Apply UniXNU-sheng feat/ext-dp-ubwc (DPU 9.0 UBWC 4.0 DP out + AltMode PAN + SET_UOR)
+        run: |
+          git -C device apply --check ../build/usb/unixnu-sheng-ext-dp-ubwc.patch
+          git -C device apply ../build/usb/unixnu-sheng-ext-dp-ubwc.patch
+
+      - name: Apply QcomDwc3 PR #5 (xHCI host enumeration, IR1/2 polling, U3 block, UCSI recovery)
+        run: |
+          git -C device/drivers/QcomDwc3 apply --check "$PWD/build/usb/qcomdwc3-pr5.patch"
+          git -C device/drivers/QcomDwc3 apply "$PWD/build/usb/qcomdwc3-pr5.patch"
           git -C device/drivers/QcomDwc3 diff --stat
 
       - name: Apply safe -O2 hotpath optimizations (XNU hot objs, storage, GPU submit)
@@ -240,9 +250,19 @@ jobs:
               (Path('device/drivers/ShengUfs/RootLayout.h'), 'wanted[] = "macos";'),
               (Path('device/configs/sheng_macos_defconfig'), 'CONFIG_XNU_ARM64_16K_PAGES=y'),
               (Path('device/configs/sheng_macos_defconfig'), '5F328FD5-CD58-4C1B-97E3-CB2FC3075516'),
+              (Path('device/scripts/usb-xhci-26C5035r.json'), 'isochronousInterrupt'),
+              (Path('device/scripts/build-gop-legacy-display-27.py'), 'QCOM_DWC3_HAS_XHCI_INTR_HOOKS'),
+              (Path('device/package/BootDiagExport.c'), 'qcom_dwc3_format_diag'),
+              (Path('device/package/BootDiagExport.c'), 'usb-ucsi:'),
               (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'GCTL.DSBLCLKGTNG'),
-              (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'repeater mode write failed'),
-              (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'xHCI DMA fsr='),
+              (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'usb-host-quirks'),
+              (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'isochronousInterrupt'),
+              (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'qcom_dwc3_format_diag'),
+              (Path('device/package/ShengDp.cpp'), 'sheng_battery_pan_reenable'),
+              (Path('device/package/ShengDpu9Backend.cpp'), 'native_dpu_ubwc_hbb'),
+              (Path('device/package/ShengExternalDisplay.cpp'), 'native_dpu_retain_ubwc_companion'),
+              (Path('device/package/ShengBattery.cpp'), 'SET_UOR'),
+              (Path('device/board.toml'), 'dp=3'),
               (Path('device/package/GpuPowerProbe.cpp'), 'applyGpuUndervolt'),
               (Path('device/package/GpuPowerProbe.cpp'), 'sheng-gpu-uv'),
               (Path('device/package/GpuPowerProbe.cpp'), 'guv-l1'),

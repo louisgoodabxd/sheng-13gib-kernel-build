@@ -1,0 +1,2161 @@
+diff --git a/board.toml b/board.toml
+index ddfd2653..fa38a67f 100644
+--- a/board.toml
++++ b/board.toml
+@@ -313,7 +313,8 @@ ramdisk_max_bytes = 199229440
+ # aks-data-identity=2 generates and persists a unique AKS identity in /private/var/.unixnu-aks-identity-v1 on first boot.
+ # aks-keybag=1 enables the dual-slot pure-integer software keybag (/private/var/.unixnu-aks-keybag-v1) on macOS 27.3.
+ # dpu-vblank=1 enables hardware DPU INTF_1 VBlank IRQ (GIC SPI 83) for direct scanout pacing on macOS 27.3.
+-"kernel_args" = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "aks-data-identity=2", "aks-keybag=1", "offline-hid-input=1", "offline-hid-home=1", "touch=4", "touch-hid=1", "touch-split=1", "buttons=1", "keyboard=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "backlight=1", "cpufreq=4", "dpu-scanout=2", "dpu-ubwc=2", "dpu-vblank=1", "no-lc=1", "vsync=120", "vsync-fixed=1", "usb=1", "adsp=2", "audio=4", "wifi=5", "apfs-boot-shim=1", "ethernet=1", "bluetooth=1", "awdl=1", "als=2", "fb-half=2", "gpu-power=9", "gpu-metal=1", "fb-gpu=1", "fb-bgra=1", "gpu-dcvs=1", "gpu-addon=1", "timebase-hz=24000000", "ca-triple-buffer=1", "uefi-watchdog=1", "vm_compression_limit=163840", "ci-mps=0", "fingerprint=1"]
++# dp=3 enables USB-C DisplayPort Alt-Mode external display (DPU 9.0 CTL_1/DMA4-5/INTF_0 with UBWC 4.0 and INTF_0 VSync IRQ).
++"kernel_args" = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "aks-data-identity=2", "aks-keybag=1", "offline-hid-input=1", "offline-hid-home=1", "touch=4", "touch-hid=1", "touch-split=1", "buttons=1", "keyboard=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "backlight=1", "cpufreq=4", "dpu-scanout=2", "dpu-ubwc=2", "dpu-vblank=1", "dp=3", "no-lc=1", "vsync=120", "vsync-fixed=1", "usb=1", "adsp=2", "audio=4", "wifi=5", "apfs-boot-shim=1", "ethernet=1", "bluetooth=1", "awdl=1", "als=2", "fb-half=2", "gpu-power=9", "gpu-metal=1", "fb-gpu=1", "fb-bgra=1", "gpu-dcvs=1", "gpu-addon=1", "timebase-hz=24000000", "ca-triple-buffer=1", "uefi-watchdog=1", "vm_compression_limit=163840", "ci-mps=0", "fingerprint=1"]
+ 
+ # Signed-text fixups applied when each page passes code-signing validation:
+ # 1. QuartzCore IOMFBDisplay::framebuffer_pixel_format (26C5035r dyld_shared_cache_arm64e.03 +0x5de1134): keep 8-bit BGRA
+diff --git a/package/BootDiagExport.c b/package/BootDiagExport.c
+index d31f2eee..cd5f114e 100644
+--- a/package/BootDiagExport.c
++++ b/package/BootDiagExport.c
+@@ -346,9 +346,10 @@ extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
+ extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
+ extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import));
+ extern volatile int32_t native_charge_thermal_stats[16] __attribute__((weak_import));
++extern volatile uint32_t native_usb_stats[54] __attribute__((weak_import));
+ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
+ #pragma unused(oidp, arg1, arg2)
+-  char text[1280];
++  char text[1536];
+   size_t at = 0;
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wformat-nonliteral"
+@@ -402,6 +403,15 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
+                      t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15]);
+     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+   }
++  if (&native_usb_stats) {
++    static const char f_usb[] BDE_DC =
++      "usb-ucsi: st=%d ver=%x stat=%x cci=%x chg=%x role=%x n=%u retimer=%x pcs=%x rev=%u vbus=%x xhci=%x dev=%u\n";
++    const volatile uint32_t *u = native_usb_stats;
++    int n = snprintf(text + at, sizeof text - at, f_usb,
++                     (int)(u[40] & 0xffffu), u[40] >> 16, u[41], u[42], u[43],
++                     u[44], u[45], u[32], u[33], u[34], u[35], u[46], u[52]);
++    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
++  }
+ #pragma clang diagnostic pop
+   if (!at) return ENOTSUP;
+   text[at] = 0;
+diff --git a/package/ShengBattery.cpp b/package/ShengBattery.cpp
+index 1e63f2bb..88cf4375 100644
+--- a/package/ShengBattery.cpp
++++ b/package/ShengBattery.cpp
+@@ -59,6 +59,9 @@ extern "C" bool qcom_ucsi_connection(uint32_t *, uint32_t *) __attribute__((weak
+ // The Type-C Alt-Mode owner (32780) shares PMIC_RTR_ADSP_APPS when DisplayPort bring-up is enabled (dp=1).
+ extern "C" uint32_t sheng_dp_altmode_start(uint8_t *) __attribute__((weak_import));
+ extern "C" uint32_t sheng_dp_altmode_receive(const uint8_t *, uint32_t, uint8_t *) __attribute__((weak_import));
++extern "C" bool sheng_dp_altmode_is_acked(void) __attribute__((weak_import));
++extern "C" void sheng_dp_altmode_note_sent(uint32_t) __attribute__((weak_import));
++extern "C" void sheng_dp_altmode_reset_link(void) __attribute__((weak_import));
+ extern "C" bool sheng_dp_is_active(void) __attribute__((weak_import));
+ extern "C" ShengAdspChannel *sheng_adsp_channel(const char *, uint32_t, uint32_t, int, const ShengAdspClient *, void *) __attribute__((weak_import));
+ extern "C" int sheng_adsp_send(ShengAdspChannel *, const void *, uint32_t) __attribute__((weak_import));
+@@ -93,8 +96,11 @@ namespace {
+ // The keyboard thread only writes atomics. This service and its event source live for the platform lifetime.
+ volatile int gKeyboardAttached = -1;
+ IOInterruptEventSource *volatile gKeyboardInbox;
++volatile uint32_t gPanReenablePending = 0;
+ constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kRefreshChgMs = 10000, kRefreshChgLowSocMs = 8000,
+-                   kRefreshChgOffMs = 20000, kSlowEvery = 10, kRing = 16, kMessage = 560;
++                   kRefreshChgOffMs = 20000, kSlowEvery = 10, kRing = 16, kMessage = 560,
++                   kDefaultUcsiDelayMs = 1500, kPanInitialDelayMs = 200, kPanRetryDelayMs = 1000,
++                   kPanMaxAttempts = 5, kOvpBootSettleMs = 2500, kDpRoleSwapDelayMs = 2000;
+ constexpr uint64_t kSpmiCore = 0xc400000, kSpmiObs = 0xc440000, kSpmiChn = 0xc500000, kSpmiCnfg = 0xc42d000;
+ void adc5DelayUs(void *, uint32_t us) { IODelay(us); }
+ uint64_t chargeNowMs() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
+@@ -149,11 +155,22 @@ class ShengBattery : public IOPMPowerSource {
+     uint32_t sdpLimit = 0;
+     ShengAdspChannel *channel = nullptr;
+     IOTimerEventSource *ucsiTimer = nullptr;
++    IOTimerEventSource *panTimer = nullptr;
++    IOTimerEventSource *ovpTimer = nullptr;
++    IOTimerEventSource *dpSwapTimer = nullptr;
+     uint8_t ucsiOut[kMessage];
+-    // Diagnosis (boot argument ucsi-delay, seconds): the first UCSI command (PPM_RESET) waits this long after the channel came up, so the
+-    // charger rows before it show what the port was doing without the reset.
+-    uint32_t ucsiDelayMs = 0;
++    // Delay before the first UCSI PPM_RESET (boot-arg ucsi-delay in seconds, default 1500 ms) so
++    // ALTMODE_PAN_EN (200 ms) and ADSP charger_pd Type-C bring-up settle before PPM_RESET runs.
++    uint32_t ucsiDelayMs = kDefaultUcsiDelayMs;
+     bool ucsiPending = false;
++    bool panAcked = false;
++    uint32_t panAttempts = 0;
++    bool ovpBootTried = false, ovpTimerArmed = false;
++    int lastUsbOnlineForOvp = -1;
++    uint32_t ovpLastCableGen = 0, kbdRearmCableGen = 0;
++    bool dpSwapArmed = false;
++    uint32_t dpSwapSentGen = 0, dpSwapRetries = 0;
++    uint64_t channelUpMs = 0;
+ #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+     int rootAcSent = -1;    // the AC state last sent to IOPMrootDomain, -1 until first known reading
+     IONotifier *sleepNotifier = nullptr;
+@@ -194,6 +211,7 @@ class ShengBattery : public IOPMPowerSource {
+         const int xm_pd = ((bm.valid >> BmUsbOnline) & 1u) && bm.value[BmUsbOnline] != 0 &&
+                           real_type >= 6 && real_type <= 8;
+         sheng_charge_auth_observe(&auth, connected, (pd_sink || xm_pd) ? 6 : 5, now);
++        scheduleDpRoleSwap(generation, status);
+         return true;
+     }
+ 
+@@ -210,6 +228,161 @@ class ShengBattery : public IOPMPowerSource {
+         }
+         if (self && self->wasUp && qcom_ucsi_tick) self->ucsiSend(qcom_ucsi_tick(self->ucsiOut));
+     }
++    static void panAction(OSObject *owner, IOTimerEventSource *sender) {
++        ShengBattery *self = OSDynamicCast(ShengBattery, owner);
++        if (!self || !self->wasUp || !self->channel || !sheng_dp_altmode_start) return;
++        if (sheng_dp_altmode_is_acked && sheng_dp_altmode_is_acked()) {
++            self->panAcked = true;
++            return;
++        }
++        if (self->panAttempts >= kPanMaxAttempts) return;
++        const uint32_t n = sheng_dp_altmode_start(self->ucsiOut);
++        if (!n || n > kMessage) return;
++        if (sheng_adsp_send(self->channel, self->ucsiOut, n) == 0) {
++            const uint32_t retries = self->panAttempts;
++            self->panAttempts++;
++            if (sheng_dp_altmode_note_sent) sheng_dp_altmode_note_sent(retries);
++            if (self->panAttempts < kPanMaxAttempts) sender->setTimeoutMS(kPanRetryDelayMs);
++        } else {
++            sender->setTimeoutMS(500);
++        }
++    }
++    static void ovpAction(OSObject *owner, IOTimerEventSource *) {
++        ShengBattery *self = OSDynamicCast(ShengBattery, owner);
++        if (!self) return;
++        self->ovpTimerArmed = false;
++        if (!self->wasUp) return;
++        if (sheng_battmgr_ovp_waiting_step2(&self->bm)) {
++            sheng_battmgr_ovp_step2_ready(&self->bm);
++        } else {
++            self->checkOvpRecover();
++        }
++        self->pump();
++    }
++    void syncOvpTimer() {
++        if (!ovpTimer) return;
++        if (sheng_battmgr_ovp_waiting_step2(&bm)) {
++            if (!ovpTimerArmed) {
++                ovpTimerArmed = true;
++                ovpTimer->setTimeoutMS(SHENG_BATTMGR_OVP_PULSE_MS);
++            }
++        }
++    }
++    bool isUsbDeviceEnumerated() {
++        OSDictionary *match = IOService::serviceMatching("QcomDwc3Xdci");
++        OSIterator *it = match ? IOService::getMatchingServices(match) : nullptr;
++        bool enumerated = false;
++        while (!enumerated && it) {
++            OSObject *obj = it->getNextObject();
++            if (!obj) break;
++            IORegistryEntry *entry = OSDynamicCast(IORegistryEntry, obj);
++            OSObject *prop = entry ? entry->copyProperty("CurrentState") : nullptr;
++            OSDictionary *st = OSDynamicCast(OSDictionary, prop);
++            if (st) {
++                OSNumber *addr = OSDynamicCast(OSNumber, st->getObject("DeviceAddress"));
++                OSBoolean *onBus = OSDynamicCast(OSBoolean, st->getObject("OnBus"));
++                OSString *devState = OSDynamicCast(OSString, st->getObject("DeviceState"));
++                if ((addr && addr->unsigned32BitValue() != 0u) ||
++                    (onBus && onBus->isTrue()) ||
++                    (devState && !devState->isEqualTo("Disconnected"))) {
++                    enumerated = true;
++                }
++            }
++            OSSafeReleaseNULL(prop);
++        }
++        OSSafeReleaseNULL(it);
++        OSSafeReleaseNULL(match);
++        return enumerated;
++    }
++    void scheduleDpRoleSwap(uint32_t gen, uint32_t status) {
++        if (!dpSwapTimer || !qcom_ucsi_request_data_host || !panAcked) return;
++        const bool connected = ((status >> 19) & 1u) != 0u;
++        const uint32_t opmode = (status >> 16) & 7u;
++        const bool altmode = ((status >> 22) & 1u) != 0u;
++        const uint32_t partner = (status >> 29) & 7u;
++        const bool dpActive = (&sheng_dp_is_active && sheng_dp_is_active());
++        if (!connected || opmode != 3u || altmode || partner != 1u || dpActive) {
++            if (dpSwapArmed) {
++                dpSwapTimer->cancelTimeout();
++                dpSwapArmed = false;
++            }
++            return;
++        }
++        if (gen == dpSwapSentGen || dpSwapArmed) return;
++        dpSwapArmed = true;
++        dpSwapRetries = 0;
++        dpSwapTimer->setTimeoutMS(kDpRoleSwapDelayMs);
++    }
++    static void dpSwapAction(OSObject *owner, IOTimerEventSource *sender) {
++        ShengBattery *self = OSDynamicCast(ShengBattery, owner);
++        if (!self) return;
++        self->dpSwapArmed = false;
++        if (!self->wasUp || !self->panAcked || !qcom_ucsi_connection || !qcom_ucsi_request_data_host) return;
++        if (&sheng_dp_is_active && sheng_dp_is_active()) return;
++        uint32_t gen = 0, status = 0;
++        if (!qcom_ucsi_connection(&gen, &status)) return;
++        const bool connected = ((status >> 19) & 1u) != 0u;
++        const uint32_t opmode = (status >> 16) & 7u;
++        const bool altmode = ((status >> 22) & 1u) != 0u;
++        const uint32_t partner = (status >> 29) & 7u;
++        if (!connected || opmode != 3u || altmode || partner != 1u || gen == self->dpSwapSentGen) return;
++        if (self->isUsbDeviceEnumerated()) {
++            self->dpSwapSentGen = gen;
++            return;
++        }
++        const uint32_t n = qcom_ucsi_request_data_host(self->ucsiOut);
++        if (n) {
++            self->dpSwapSentGen = gen;
++            self->ucsiSend(n);
++            IOLog("sheng battery: pd partner=dfp with no usb host -> UCSI SET_UOR(DFP) for DP (gen=%u)\n", gen);
++        } else if (self->dpSwapRetries < 3u) {
++            self->dpSwapRetries++;
++            self->dpSwapArmed = true;
++            sender->setTimeoutMS(500);
++        }
++    }
++    void checkOvpRecover() {
++        if (!wasUp || !((bm.valid >> BmUsbOnline) & 1u)) return;
++        const int curOnline = bm.value[BmUsbOnline] != 0 ? 1 : 0;
++        const bool justUnplugged = (lastUsbOnlineForOvp == 1 && curOnline == 0);
++        lastUsbOnlineForOvp = curOnline;
++        if (curOnline != 0 || bm.keyboard_acked != 1 || bm.ovp_stage != 0u || bm.ovp_in_flight >= 0) return;
++        if (!((bm.valid >> BmUsbVoltage) & 1u)) return;
++        const int32_t uv = bm.value[BmUsbVoltage];
++        if (justUnplugged && uv < 2000000) {
++            sheng_battmgr_request_ovp_recover(&bm);
++            IOLog("sheng battery: usb unplug with keyboard attached -> 1-shot OVPGATE unlatch\n");
++            return;
++        }
++        const uint64_t now = chargeNowMs();
++        if (!ovpBootTried && channelUpMs && uv < 2000000) {
++            if (now < channelUpMs + kOvpBootSettleMs) {
++                if (ovpTimer && !ovpTimerArmed) {
++                    ovpTimerArmed = true;
++                    ovpTimer->setTimeoutMS((uint32_t)(channelUpMs + kOvpBootSettleMs - now));
++                }
++                return;
++            }
++            ovpBootTried = true;
++            sheng_battmgr_request_ovp_recover(&bm);
++            IOLog("sheng battery: usb=0 mv=%d with keyboard attached -> 1-shot OVPGATE unlatch\n", uv / 1000);
++            return;
++        }
++        uint32_t gen = 0, status = 0;
++        if (qcom_ucsi_connection && qcom_ucsi_connection(&gen, &status) && ((status >> 19) & 1u)) {
++            if (uv < 2000000 && gen != ovpLastCableGen) {
++                ovpLastCableGen = gen;
++                sheng_battmgr_request_ovp_recover(&bm);
++                IOLog("sheng battery: ucsi connected with usb=0 mv=%d -> 1-shot OVPGATE unlatch (gen=%u)\n",
++                      uv / 1000, gen);
++            } else if (uv >= 3500000 && gen != kbdRearmCableGen) {
++                kbdRearmCableGen = gen;
++                sheng_battmgr_request_kbd_rearm(&bm);
++                IOLog("sheng battery: ucsi connected with usb=0 mv=%d -> 1-shot keyboard 0xe4 rearm (gen=%u)\n",
++                      uv / 1000, gen);
++            }
++        }
++    }
+ 
+     static void dspState(void *context, int up) {
+         ShengBattery *self = static_cast<ShengBattery *>(context);
+@@ -500,7 +673,8 @@ class ShengBattery : public IOPMPowerSource {
+ 
+     void pump() {
+         if (!wasUp) return;
+-        if (auth.pending || bm.in_flight || bm.limit_in_flight || bm.keyboard_in_flight >= 0 ||
++        syncOvpTimer();
++        if (auth.pending || bm.in_flight || bm.limit_in_flight || bm.keyboard_in_flight >= 0 || bm.ovp_in_flight >= 0 ||
+             bm.suspend_in_flight >= 0 || bm.thermal_in_flight >= 0 || bm.fcc_in_flight != 0u) return;
+         uint8_t out[SHENG_CHARGE_REQUEST_BYTES];
+         uint32_t n = sheng_battmgr_next(&bm, out);
+@@ -774,6 +948,7 @@ class ShengBattery : public IOPMPowerSource {
+     void handle(int result) {
+         if (result == BmCycleDone) {
+             publish();
++            checkOvpRecover();
+             if (!observeCable() && (bm.valid >> BmUsbOnline) & 1) {
+                 int type = (bm.valid >> BmUsbAdapter) & 1 ? bm.value[BmUsbAdapter] : 0;
+                 if (!type && (bm.valid >> BmUsbType) & 1) type = bm.value[BmUsbType];
+@@ -782,6 +957,7 @@ class ShengBattery : public IOPMPowerSource {
+                 sheng_charge_auth_observe(&auth, bm.value[BmUsbOnline], type, chargeNowMs());
+             }
+         }
++        syncOvpTimer();
+         pump();
+         counters();
+     }
+@@ -795,6 +971,23 @@ class ShengBattery : public IOPMPowerSource {
+             if (__atomic_exchange_n(&self->channelLost, 0u, __ATOMIC_ACQ_REL)) {
+                 self->request->cancelTimeout();
+                 self->authTimer->cancelTimeout();
++                if (self->ucsiTimer) self->ucsiTimer->cancelTimeout();
++                if (self->panTimer) self->panTimer->cancelTimeout();
++                if (self->ovpTimer) self->ovpTimer->cancelTimeout();
++                if (self->dpSwapTimer) self->dpSwapTimer->cancelTimeout();
++                self->ucsiPending = false;
++                self->panAcked = false;
++                self->panAttempts = 0;
++                self->ovpBootTried = false;
++                self->ovpTimerArmed = false;
++                self->lastUsbOnlineForOvp = -1;
++                self->ovpLastCableGen = 0;
++                self->kbdRearmCableGen = 0;
++                self->dpSwapArmed = false;
++                self->dpSwapSentGen = 0;
++                self->dpSwapRetries = 0;
++                self->channelUpMs = 0;
++                if (sheng_dp_altmode_reset_link) sheng_dp_altmode_reset_link();
+                 if (self->acDebounceTimer) self->acDebounceTimer->cancelTimeout();
+                 self->acDebounceArmed = false;
+                 if (self->chargeThermalTimer) self->chargeThermalTimer->cancelTimeout();
+@@ -816,24 +1009,43 @@ class ShengBattery : public IOPMPowerSource {
+ #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                 self->ensureSleepInterest();
+ #endif
++                self->channelUpMs = chargeNowMs();
+                 const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);
+                 if (attached >= 0) sheng_battmgr_keyboard(&self->bm, attached);
+                 self->syncChargeLimit();
+                 native_battery_stats[0] = self->published ? 4 : 3;
+                 uint8_t enable[SHENG_BATTMGR_ENABLE_BYTES];
+                 sheng_adsp_send(self->channel, enable, sheng_battmgr_enable_request(enable));
++                if (sheng_dp_altmode_start && self->panTimer) {
++                    self->panAcked = false;
++                    self->panAttempts = 0;
++                    self->panTimer->setTimeoutMS(kPanInitialDelayMs);
++                }
+                 if (qcom_ucsi_start && self->ucsiDelayMs) {self->ucsiPending = true; self->ucsiTimer->setTimeoutMS(self->ucsiDelayMs);}
+                 else if (qcom_ucsi_start) self->ucsiSend(qcom_ucsi_start(self->ucsiOut));
+-                if (sheng_dp_altmode_start) {
+-                    const uint32_t n = sheng_dp_altmode_start(self->ucsiOut);
+-                    if (n && n <= kMessage) sheng_adsp_send(self->channel, self->ucsiOut, n);
+-                }
+                 sheng_battmgr_refresh(&self->bm, 1);
+                 self->pump();
+                 self->refresh->setTimeoutMS(kRefreshMs);
+             }
+             if (!up && before) {
+                 self->request->cancelTimeout(); self->authTimer->cancelTimeout();
++                if (self->ucsiTimer) self->ucsiTimer->cancelTimeout();
++                if (self->panTimer) self->panTimer->cancelTimeout();
++                if (self->ovpTimer) self->ovpTimer->cancelTimeout();
++                if (self->dpSwapTimer) self->dpSwapTimer->cancelTimeout();
++                self->ucsiPending = false;
++                self->panAcked = false;
++                self->panAttempts = 0;
++                self->ovpBootTried = false;
++                self->ovpTimerArmed = false;
++                self->lastUsbOnlineForOvp = -1;
++                self->ovpLastCableGen = 0;
++                self->kbdRearmCableGen = 0;
++                self->dpSwapArmed = false;
++                self->dpSwapSentGen = 0;
++                self->dpSwapRetries = 0;
++                self->channelUpMs = 0;
++                if (sheng_dp_altmode_reset_link) sheng_dp_altmode_reset_link();
+                 if (self->acDebounceTimer) self->acDebounceTimer->cancelTimeout();
+                 self->acDebounceArmed = false;
+                 if (self->chargeThermalTimer) self->chargeThermalTimer->cancelTimeout();
+@@ -859,6 +1071,10 @@ class ShengBattery : public IOPMPowerSource {
+             if (self->wasUp) {
+                 if (self->auth.state == ChargeDone || self->auth.state == ChargeFailed)
+                     self->auth.due_ms = chargeNowMs();
++                if (sheng_dp_altmode_start && self->panTimer && !self->panAcked) {
++                    self->panAttempts = 0;
++                    self->panTimer->setTimeoutMS(kPanInitialDelayMs);
++                }
+                 self->syncChargeLimit();
+                 sheng_battmgr_refresh(&self->bm, 1);
+                 self->observeCable();
+@@ -868,6 +1084,19 @@ class ShengBattery : public IOPMPowerSource {
+             }
+         }
+ #endif
++        if (__atomic_exchange_n(&gPanReenablePending, 0u, __ATOMIC_ACQ_REL)) {
++            if (self->wasUp && sheng_dp_altmode_start && self->panTimer) {
++                self->panAcked = false;
++                self->panAttempts = 0;
++                self->panTimer->setTimeoutMS(20);
++            }
++            if (self->wasUp && self->dpSwapTimer) {
++                self->dpSwapSentGen = 0;
++                self->dpSwapRetries = 0;
++                self->dpSwapArmed = true;
++                self->dpSwapTimer->setTimeoutMS(200);
++            }
++        }
+         const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);
+         if (self->wasUp) {
+             if (attached >= 0) sheng_battmgr_keyboard(&self->bm, attached);
+@@ -896,6 +1125,13 @@ class ShengBattery : public IOPMPowerSource {
+             if (sheng_dp_altmode_receive && length >= 4 &&
+                 ((uint32_t)data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24)) == 32780u) {
+                 const uint32_t reply = sheng_dp_altmode_receive(data, length, self->ucsiOut);
++                if (sheng_dp_altmode_is_acked && sheng_dp_altmode_is_acked()) {
++                    self->panAcked = true;
++                    if (self->panTimer) self->panTimer->cancelTimeout();
++                    uint32_t gen = 0, status = 0;
++                    if (qcom_ucsi_connection && qcom_ucsi_connection(&gen, &status))
++                        self->scheduleDpRoleSwap(gen, status);
++                }
+                 if (reply && reply <= kMessage && self->channel)
+                     sheng_adsp_send(self->channel, self->ucsiOut, reply);
+                 continue;
+@@ -971,14 +1207,19 @@ class ShengBattery : public IOPMPowerSource {
+         request = IOTimerEventSource::timerEventSource(this, &ShengBattery::requestAction);
+         refresh = IOTimerEventSource::timerEventSource(this, &ShengBattery::refreshAction);
+         ucsiTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::ucsiTick);
++        panTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::panAction);
++        ovpTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::ovpAction);
++        dpSwapTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::dpSwapAction);
+         authTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::authAction);
+         acDebounceTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::acDebounceAction);
+         chargeThermalTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::chargeThermalAction);
+-        if (!loop || !ringLock || !inbox || !request || !refresh || !ucsiTimer || !authTimer ||
++        if (!loop || !ringLock || !inbox || !request || !refresh || !ucsiTimer || !panTimer || !ovpTimer || !dpSwapTimer || !authTimer ||
+             !acDebounceTimer || !chargeThermalTimer ||
+             loop->addEventSource(inbox) != kIOReturnSuccess ||
+             loop->addEventSource(request) != kIOReturnSuccess || loop->addEventSource(refresh) != kIOReturnSuccess ||
+-            loop->addEventSource(ucsiTimer) != kIOReturnSuccess || loop->addEventSource(authTimer) != kIOReturnSuccess ||
++            loop->addEventSource(ucsiTimer) != kIOReturnSuccess || loop->addEventSource(panTimer) != kIOReturnSuccess ||
++            loop->addEventSource(ovpTimer) != kIOReturnSuccess || loop->addEventSource(dpSwapTimer) != kIOReturnSuccess ||
++            loop->addEventSource(authTimer) != kIOReturnSuccess ||
+             loop->addEventSource(acDebounceTimer) != kIOReturnSuccess ||
+             loop->addEventSource(chargeThermalTimer) != kIOReturnSuccess)
+             return false;
+@@ -1026,3 +1267,10 @@ extern "C" void sheng_battery_charge_limit_refresh(void) {
+     IOInterruptEventSource *event = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE);
+     if (event) event->interruptOccurred(nullptr, nullptr, 0);
+ }
++
++// Nonblocking poke from ShengDp (kern.unixnu_dp_ctrl=1) to re-send ALTMODE_PAN_EN over PMIC GLINK.
++extern "C" void sheng_battery_pan_reenable(void) {
++    __atomic_store_n(&gPanReenablePending, 1u, __ATOMIC_RELEASE);
++    IOInterruptEventSource *event = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE);
++    if (event) event->interruptOccurred(nullptr, nullptr, 0);
++}
+diff --git a/package/ShengBattmgr.c b/package/ShengBattmgr.c
+index ad565f7f..32e348cb 100644
+--- a/package/ShengBattmgr.c
++++ b/package/ShengBattmgr.c
+@@ -78,6 +78,8 @@ void sheng_battmgr_init(ShengBattmgr *b)
+     b->sdp_limit_ua = 900000;  /* a configured USB 3 port's 900 mA; the firmware's current limiting backs off if the port sags */
+     b->limit_port = -1;
+     b->keyboard_wanted = b->keyboard_acked = b->keyboard_in_flight = -1;
++    b->ovp_stage = 0;
++    b->ovp_in_flight = -1;
+     b->suspend_wanted = b->suspend_acked = b->suspend_in_flight = -1;
+     b->thermal_wanted = b->thermal_acked = b->thermal_in_flight = -1;
+ }
+@@ -91,6 +93,30 @@ void sheng_battmgr_keyboard(ShengBattmgr *b, int attached)
+     sheng_battmgr_refresh(b, 0);
+ }
+ 
++void sheng_battmgr_request_ovp_recover(ShengBattmgr *b)
++{
++    if (!b || b->ovp_stage != 0u || b->ovp_in_flight >= 0) return;
++    b->ovp_stage = 1u;
++}
++
++void sheng_battmgr_request_kbd_rearm(ShengBattmgr *b)
++{
++    if (!b || b->ovp_stage != 0u || b->ovp_in_flight >= 0 || b->keyboard_acked != 1) return;
++    b->ovp_stage = 4u;
++}
++
++void sheng_battmgr_ovp_step2_ready(ShengBattmgr *b)
++{
++    if (!b) return;
++    if (b->ovp_stage == 2u) b->ovp_stage = 3u;
++    else if (b->ovp_stage == 5u) b->ovp_stage = 6u;
++}
++
++int sheng_battmgr_ovp_waiting_step2(const ShengBattmgr *b)
++{
++    return b && (b->ovp_stage == 2u || b->ovp_stage == 5u);
++}
++
+ void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct)
+ {
+     if (limit_pct != 0u && (limit_pct < SHENG_BATTMGR_CHARGE_LIMIT_MIN || limit_pct > SHENG_BATTMGR_CHARGE_LIMIT_MAX))
+@@ -173,7 +199,7 @@ void sheng_battmgr_set_fcc_ua(ShengBattmgr *b, uint32_t fcc_ua)
+ int sheng_battmgr_busy(const ShengBattmgr *b)
+ {
+     if (!b) return 0;
+-    return b->in_flight || b->limit_in_flight || b->keyboard_in_flight >= 0 ||
++    return b->in_flight || b->limit_in_flight || b->keyboard_in_flight >= 0 || b->ovp_in_flight >= 0 ||
+            b->suspend_in_flight >= 0 || b->thermal_in_flight >= 0 || b->fcc_in_flight != 0u;
+ }
+ 
+@@ -214,7 +240,7 @@ void sheng_battmgr_refresh(ShengBattmgr *b, int slow)
+ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_BYTES])
+ {
+     if (sheng_battmgr_busy(b)) return 0;
+-    if (b->keyboard_wanted >= 0 && b->keyboard_wanted != b->keyboard_acked && b->keyboard_tries < 3) {
++    if (b->ovp_stage < 4u && b->keyboard_wanted >= 0 && b->keyboard_wanted != b->keyboard_acked && b->keyboard_tries < 3) {
+         header(out, SHENG_BATTMGR_OP_BOARD_SET);
+         put32(out + 12, 0);
+         put32(out + 16, SHENG_BATTMGR_KEYBOARD_PLUGIN);
+@@ -224,6 +250,36 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
+         b->keyboard_tries++;
+         return SHENG_BATTMGR_REQUEST_BYTES;
+     }
++    if (b->ovp_stage == 1u || b->ovp_stage == 3u) {
++        const uint32_t val = (b->ovp_stage == 1u) ? 1u : 0u;
++        header(out, SHENG_BATTMGR_OP_BOARD_SET);
++        put32(out + 12, 0);
++        put32(out + 16, SHENG_BATTMGR_DAM_OVPGATE);
++        put32(out + 20, val);
++        b->ovp_in_flight = (int8_t)val;
++        return SHENG_BATTMGR_REQUEST_BYTES;
++    }
++    if (b->ovp_stage == 4u) {
++        header(out, SHENG_BATTMGR_OP_BOARD_SET);
++        put32(out + 12, 0);
++        put32(out + 16, SHENG_BATTMGR_KEYBOARD_PLUGIN);
++        put32(out + 20, 0u);
++        b->ovp_in_flight = 2;
++        return SHENG_BATTMGR_REQUEST_BYTES;
++    }
++    if (b->ovp_stage == 6u) {
++        if (b->keyboard_wanted == 1) {
++            header(out, SHENG_BATTMGR_OP_BOARD_SET);
++            put32(out + 12, 0);
++            put32(out + 16, SHENG_BATTMGR_KEYBOARD_PLUGIN);
++            put32(out + 20, 1u);
++            b->ovp_in_flight = 3;
++            return SHENG_BATTMGR_REQUEST_BYTES;
++        }
++        b->ovp_stage = 0u;
++        b->keyboard_acked = 0;
++        sheng_battmgr_refresh(b, 0);
++    }
+     if (b->suspend_wanted >= 0 && b->suspend_wanted != b->suspend_acked && b->suspend_tries < SHENG_BATTMGR_SUSPEND_MAX_TRIES) {
+         if (b->suspend_wanted == 1 && b->smart_chg_mode == 0) b->smart_chg_mode = 1;
+         if (b->suspend_wanted == 0 && b->smart_chg_clear_stage == 0) b->smart_chg_clear_stage = 1;
+@@ -447,6 +503,21 @@ static int finish(ShengBattmgr *b)
+ void sheng_battmgr_timeout(ShengBattmgr *b)
+ {
+     if (b->keyboard_in_flight >= 0) {b->keyboard_in_flight = -1; b->keyboard_result = -60; b->timeouts++; return;}
++    if (b->ovp_in_flight >= 0) {
++        const int8_t sent = b->ovp_in_flight;
++        b->ovp_in_flight = -1;
++        b->ovp_result = -60;
++        b->timeouts++;
++        if (sent == 1) {
++            b->ovp_stage = 2u;
++        } else if (sent == 2) {
++            b->ovp_stage = 5u;
++        } else {
++            b->ovp_stage = 0u;
++            sheng_battmgr_refresh(b, 0);
++        }
++        return;
++    }
+     if (b->suspend_in_flight >= 0) {
+         const int8_t sent = b->suspend_in_flight;
+         const uint32_t sent_val = b->suspend_in_flight_val;
+@@ -491,6 +562,21 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
+         if (length < 24) {b->ignored++; return BmIgnored;}
+         const uint32_t prop = le32(data + 12);
+         if (prop == SHENG_BATTMGR_KEYBOARD_PLUGIN) {
++            if (b->ovp_in_flight == 2 || b->ovp_in_flight == 3) {
++                const int8_t sent = b->ovp_in_flight;
++                b->ovp_in_flight = -1;
++                b->ovp_result = (int32_t)le32(data + 20);
++                if (!b->ovp_result) b->ovp_sets++;
++                else b->errors++;
++                if (sent == 2) {
++                    b->ovp_stage = 5u;
++                } else {
++                    b->ovp_stage = 0u;
++                    if (!b->ovp_result) b->keyboard_acked = 1;
++                    sheng_battmgr_refresh(b, 0);
++                }
++                return BmAnswer;
++            }
+             if (b->keyboard_in_flight < 0) {b->ignored++; return BmIgnored;}
+             b->keyboard_result = (int32_t)le32(data + 20);
+             if (!b->keyboard_result) {
+@@ -501,6 +587,21 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
+             b->keyboard_in_flight = -1;
+             return BmAnswer;
+         }
++        if (prop == SHENG_BATTMGR_DAM_OVPGATE) {
++            if (b->ovp_in_flight < 0) {b->ignored++; return BmIgnored;}
++            const int8_t sent = b->ovp_in_flight;
++            b->ovp_in_flight = -1;
++            b->ovp_result = (int32_t)le32(data + 20);
++            if (!b->ovp_result) b->ovp_sets++;
++            else b->errors++;
++            if (sent == 1) {
++                b->ovp_stage = 2u;
++            } else {
++                b->ovp_stage = 0u;
++                sheng_battmgr_refresh(b, 0);
++            }
++            return BmAnswer;
++        }
+         if (prop == SHENG_BATTMGR_SMART_CHG) {
+             if (b->suspend_in_flight < 0) {b->ignored++; return BmIgnored;}
+             const int8_t sent = b->suspend_in_flight;
+diff --git a/package/ShengBattmgr.h b/package/ShengBattmgr.h
+index b7afca7f..bf9c4392 100644
+--- a/package/ShengBattmgr.h
++++ b/package/ShengBattmgr.h
+@@ -36,7 +36,9 @@ extern "C" {
+ #define SHENG_SMART_CHG_NAV_DISABLE 0x02u
+ #define SHENG_SMART_CHG_GLOBAL_ENABLE 0x11u
+ #define SHENG_SMART_CHG_GLOBAL_DISABLE 0x10u
++#define SHENG_BATTMGR_DAM_OVPGATE 0xdau
+ #define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe4u
++#define SHENG_BATTMGR_OVP_PULSE_MS 120u
+ #define SHENG_BATTMGR_REQUEST_BYTES 24u
+ #define SHENG_BATTMGR_ENABLE_BYTES 28u
+ #define SHENG_BATTMGR_CHARGE_LIMIT_MIN 60u
+@@ -78,6 +80,12 @@ typedef struct {
+     uint8_t keyboard_tries;
+     uint32_t keyboard_sets;
+     int32_t keyboard_result;
++    /* One-shot SC8581 OVPGATE unlatch (0xda: 1 -> 120 ms -> 0) and keyboard 0xe4 USBIN re-arm (0 -> 120 ms -> 1).
++     * ovp_stage: 0 idle, 1 send 0xda=1, 2 wait, 3 send 0xda=0, 4 send 0xe4=0, 5 wait, 6 send 0xe4=1. */
++    uint8_t ovp_stage;
++    int8_t ovp_in_flight; /* -1 none, 0/1 for 0xda=0/1, 2/3 for 0xe4=0/1 */
++    uint32_t ovp_sets;
++    int32_t ovp_result;
+     /* Opt-in hardware bypass charge limit (0 disabled/default, 60..95 %) via OP_BOARD_SET 0x70 (XM_PROP_SMART_CHG). */
+     uint8_t charge_limit_pct;
+     uint8_t charge_suspended_by_us;   /* 1 when smart_chg is active and read-back != 0 */
+@@ -139,6 +147,14 @@ enum {BmIgnored = 0, BmAnswer = 1, BmCycleDone = 2, BmNotified = 3, BmEnabled =
+ void sheng_battmgr_init(ShengBattmgr *b);
+ /* Queue the latest cover state. Calls are serialized by the battery work loop. */
+ void sheng_battmgr_keyboard(ShengBattmgr *b, int attached);
++/* Trigger one-shot SC8581 OVPGATE unlatch pulse (0xda: 1 -> 120 ms -> 0). */
++void sheng_battmgr_request_ovp_recover(ShengBattmgr *b);
++/* Trigger one-shot keyboard cover 0xe4 re-arm pulse (0 -> 120 ms -> 1) when VBUS is present yet UsbOnline stays 0. */
++void sheng_battmgr_request_kbd_rearm(ShengBattmgr *b);
++/* Advance from 120 ms wait (stage 2 or 5) to sending step 2 (stage 3 or 6). */
++void sheng_battmgr_ovp_step2_ready(ShengBattmgr *b);
++/* Non-zero while waiting 120 ms between step 1 and step 2 of OVPGATE unlatch or keyboard 0xe4 re-arm. */
++int sheng_battmgr_ovp_waiting_step2(const ShengBattmgr *b);
+ /* Configure opt-in hardware bypass charge limit: 0 disables (two-stage clear on 0x70); 60..95 enables. */
+ void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct);
+ /* Maximum thermal level reported by ADSP (prop 11), or SHENG_BATTMGR_THERMAL_MAX_DEFAULT (15) when unknown. */
+diff --git a/package/ShengDp.cpp b/package/ShengDp.cpp
+index 32fe8a26..33d4e15e 100644
+--- a/package/ShengDp.cpp
++++ b/package/ShengDp.cpp
+@@ -34,6 +34,9 @@ uint32_t sheng_ext_vblank_count(void) __attribute__((weak_import));
+ uint32_t sheng_ext_underrun_count(void) __attribute__((weak_import));
+ bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
+ void sheng_ext_display_stats(uint32_t out[12]) __attribute__((weak_import));
++bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
++uint32_t native_dpu_ubwc_hbb(void) __attribute__((weak_import));
++void sheng_battery_pan_reenable(void) __attribute__((weak_import));
+ }
+ 
+ namespace {
+@@ -89,6 +92,7 @@ struct ShengDpState {
+     bool phyPowered;
+     bool dpuActive;
+     bool dpuDual;
++    bool dpuUbwcActive;
+     volatile uint32_t dpuActiveFlag;
+     volatile uint32_t dpActiveFlag;
+     bool systemSleeping;
+@@ -100,6 +104,7 @@ struct ShengDpState {
+     uint32_t dpuHeight;
+     uint32_t dpuIova;
+     uint32_t dpuStride;
++    uint32_t dpuLinearFetchCfg;
+     uint8_t auxCfgIdx;
+     uint8_t fsaCurEnable;
+     bool fsaProbed;
+@@ -117,9 +122,19 @@ struct ShengDpState {
+     ShengDpStatusSnapshot snap;
+ };
+ 
+-// Keep static __DATA minimal (12 bytes); ShengDpState is allocated with IOMallocData when dp>=1.
++// Keep static __DATA minimal; ShengDpState is allocated with IOMallocData when dp>=1.
+ static ShengDpState *volatile gDp = nullptr;
+ static volatile uint32_t gDpLevel = 0u;
++static volatile uint32_t gPanEnSent = 0u;
++static volatile uint32_t gPanEnAcked = 0u;
++static volatile uint32_t gPanEnRetries = 0u;
++static volatile uint32_t gPanRxCount = 0u;
++static volatile uint32_t gPanAckSent = 0u;
++static volatile uint32_t gPanLastOp = 0u;
++static volatile uint32_t gPanLastLen = 0u;
++static volatile uint32_t gPanLastRes = 0u;
++static volatile uint32_t gEarlyAltValid = 0u;
++static ShengDpAltmodeEvent gEarlyAlt = {};
+ 
+ inline uint32_t rd32(uintptr_t base, uint32_t off) {
+     return *reinterpret_cast<volatile uint32_t *>(base + off);
+@@ -931,12 +946,78 @@ bool dpProgramStream(ShengDpState *st, const ShengDpTiming &m, bool enableTpg, b
+ 
+ // ---- Phase 3: SM8550 DPU 9.0 Second Scanout Pipeline (CTL_1 + DMA4/5 + LM4/5 + PP4/5 + MERGE_3D_2 + INTF_0) ----
+ 
++void dpDpuWriteSsppFrame(uintptr_t m, uint32_t dmaBase, const ShengDpSsppFrameRegs &r, bool forceCleanLinear) {
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SRC_SIZE,       r.src_size);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SRC_IMG_SIZE,   r.src_img_size);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SRC_XY,         r.src_xy);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_OUT_SIZE,       r.out_size);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_OUT_XY,         r.out_xy);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SRC0_ADDR,      r.src0_addr);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SRC_YSTRIDE0,   r.ystride0);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SRC_FORMAT,     r.src_format);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SRC_UNPACK_PAT, r.unpack_pattern);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SRC_CONST_COLOR, r.const_color);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SW_PIX_EXT_C0_LR,  0u);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SW_PIX_EXT_C0_TB,  0u);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SW_PIX_EXT_C0_REQ, r.pe_req_size);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SW_PIX_EXT_C1_LR,  0u);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SW_PIX_EXT_C1_TB,  0u);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SW_PIX_EXT_C1_REQ, r.pe_req_size);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SW_PIX_EXT_C3_LR,  0u);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SW_PIX_EXT_C3_TB,  0u);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SW_PIX_EXT_C3_REQ, r.pe_req_size);
++    if (r.ubwc_active) {
++        wr32(m, dmaBase + SHENG_DPU_SSPP_SRC1_ADDR,        0u);
++        wr32(m, dmaBase + SHENG_DPU_SSPP_SRC2_ADDR,        r.src2_addr);
++        wr32(m, dmaBase + SHENG_DPU_SSPP_SRC3_ADDR,        0u);
++        wr32(m, dmaBase + SHENG_DPU_SSPP_SRC_YSTRIDE1,     r.ystride1);
++        wr32(m, dmaBase + SHENG_DPU_SSPP_UBWC_STATIC_CTRL, r.ubwc_static_ctrl);
++        wr32(m, dmaBase + SHENG_DPU_SSPP_FETCH_CONFIG,     r.fetch_config);
++    } else if (forceCleanLinear) {
++        wr32(m, dmaBase + SHENG_DPU_SSPP_SRC1_ADDR,        0u);
++        wr32(m, dmaBase + SHENG_DPU_SSPP_SRC2_ADDR,        0u);
++        wr32(m, dmaBase + SHENG_DPU_SSPP_SRC3_ADDR,        0u);
++        wr32(m, dmaBase + SHENG_DPU_SSPP_SRC_YSTRIDE1,     0u);
++        wr32(m, dmaBase + SHENG_DPU_SSPP_UBWC_STATIC_CTRL, 0u);
++        wr32(m, dmaBase + SHENG_DPU_SSPP_FETCH_CONFIG,     r.fetch_config);
++        wr32(m, dmaBase + SHENG_DPU_SSPP_UBWC_ERROR_STATUS, SHENG_DPU_UBWC_ERR_CLEAR);
++    }
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SRC_OP_MODE, r.op_mode);
++}
++
++void dpDpuResetUbwcPipe(uintptr_t m, uint32_t dmaBase) {
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SRC1_ADDR,         0u);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SRC2_ADDR,         0u);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SRC3_ADDR,         0u);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SRC_YSTRIDE1,      0u);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_UBWC_STATIC_CTRL,  0u);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_FETCH_CONFIG,      SHENG_DPU_FETCH_CFG_RESET);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_SRC_OP_MODE,       0u);
++    wr32(m, dmaBase + SHENG_DPU_SSPP_UBWC_ERROR_STATUS, SHENG_DPU_UBWC_ERR_CLEAR);
++}
++
++void dpDpuObserveUbwcErrors(ShengDpState *st, uintptr_t m) {
++    const uint32_t bases[2] = {SHENG_DPU_DMA4, SHENG_DPU_DMA5};
++    const unsigned count = st->dpuDual ? 2u : 1u;
++    for (unsigned i = 0; i < count; ++i) {
++        const uint32_t err = rd32(m, bases[i] + SHENG_DPU_SSPP_UBWC_ERROR_STATUS);
++        if (err) {
++            ++st->snap.dpu_ubwc_errors;
++            st->snap.dpu_ubwc_last_err = err;
++            wr32(m, bases[i] + SHENG_DPU_SSPP_UBWC_ERROR_STATUS, SHENG_DPU_UBWC_ERR_CLEAR);
++        }
++    }
++}
++
+ void dpDpuProgramSspp(ShengDpState *st, uint32_t dmaBase, uint32_t sx, uint32_t outX,
+-                      uint32_t sw, uint32_t sh, uint32_t iova, uint32_t stride, bool solidBlack) {
++                      uint32_t sw, uint32_t sh, uint32_t fullW, uint32_t fullH,
++                      uint32_t iova, uint32_t stride, bool solidBlack) {
+     const uintptr_t m = st->mdss.va;
+     // Clone firmware-tuned SM8550 QoS/LUT/CDP/CLK defaults from VIG0 (read-only), keeping linear fetch.
+     // Clear all 3 HBB bits [20:18] (UBWC 4.0 hbbEnc) when cloning VIG0 defaults for linear fetch.
+-    const uint32_t fetchCfg  = rd32(m, SHENG_DPU_VIG0 + 0x048u) & ~(7u << 18);
++    const uint32_t rawFetch  = rd32(m, SHENG_DPU_VIG0 + 0x048u) & ~(7u << 18);
++    const uint32_t fetchCfg  = rawFetch ? rawFetch : SHENG_DPU_FETCH_CFG_RESET;
++    st->dpuLinearFetchCfg    = fetchCfg;
+     uint32_t dangerLut       = rd32(m, SHENG_DPU_VIG0 + 0x060u);
+     uint32_t safeLut         = rd32(m, SHENG_DPU_VIG0 + 0x064u);
+     const uint32_t qosCtrl   = rd32(m, SHENG_DPU_VIG0 + 0x06cu);
+@@ -947,18 +1028,12 @@ void dpDpuProgramSspp(ShengDpState *st, uint32_t dmaBase, uint32_t sx, uint32_t
+     if (!dangerLut) dangerLut = 0x3ffffu; // sm8550_perf_data.danger_lut_tbl[0]
+     if (!safeLut)   safeLut   = 0xfe00u;  // sm8550_perf_data.safe_lut_tbl[0]
+ 
+-    const uint32_t sz = (sh << 16) | sw;
+-    wr32(m, dmaBase + 0x000u, sz);          // SRC_SIZE
+-    wr32(m, dmaBase + 0x008u, sx);          // SRC_XY (sy=0)
+-    wr32(m, dmaBase + 0x00cu, sz);          // OUT_SIZE
+-    wr32(m, dmaBase + 0x010u, outX);        // OUT_XY (shared pair X for SM8550 DPU_MIXER_SOURCESPLIT)
+-    wr32(m, dmaBase + 0x014u, iova);        // SRC0_ADDR
+-    wr32(m, dmaBase + 0x024u, stride);      // SRC_YSTRIDE0
+-    wr32(m, dmaBase + 0x030u, 0x000237ffu); // SRC_FORMAT: BGRA8888 (matches NativeDpuLayers)
+-    wr32(m, dmaBase + 0x034u, 0x03020001u); // SRC_UNPACK_PATTERN: BGRA
+-    wr32(m, dmaBase + 0x038u, solidBlack ? 0x80400000u : 0x80000000u); // SRC_OP_MODE
+-    wr32(m, dmaBase + 0x044u, 0u);          // SRC_CONSTANT_COLOR (black)
+-    wr32(m, dmaBase + 0x048u, fetchCfg);
++    ShengDpSsppFrameRegs regs;
++    if (sheng_dp_compute_sspp_frame(sx, outX, sw, sh, fullW, fullH, iova, stride,
++                                    solidBlack ? 1 : 0, nullptr, SHENG_DPU_UBWC_DEFAULT_HBB,
++                                    fetchCfg, &regs)) {
++        dpDpuWriteSsppFrame(m, dmaBase, regs, true);
++    }
+     wr32(m, dmaBase + 0x060u, dangerLut);
+     wr32(m, dmaBase + 0x064u, safeLut);
+     wr32(m, dmaBase + 0x06cu, qosCtrl);
+@@ -972,15 +1047,18 @@ void dpDpuProgramSspp(ShengDpState *st, uint32_t dmaBase, uint32_t sx, uint32_t
+ 
+ void dpDpuStopLocked(ShengDpState *st) {
+     if (&sheng_ext_vblank_enable) sheng_ext_vblank_enable(false);
+-    __atomic_store_n(&st->dpuActiveFlag, 0u, __ATOMIC_RELEASE);
+     if (!st->dpuActive || !st->mdss.va) {
+         st->dpuActive = false;
+         st->dpuDual = false;
++        st->dpuUbwcActive = false;
+         st->snap.dpu_active = 0u;
+         st->snap.dpu_dual = 0u;
++        st->snap.dpu_ubwc_active = 0u;
++        __atomic_store_n(&st->dpuActiveFlag, 0u, __ATOMIC_RELEASE);
+         return;
+     }
+     const uintptr_t m = st->mdss.va;
++    if (st->dpuUbwcActive) dpDpuObserveUbwcErrors(st, m);
+     wr32(m, SHENG_DPU_INTF0 + 0x000u, 0u); // INTF_TIMING_ENGINE_EN = 0
+     IODelay(20000);
+     wr32(m, SHENG_DPU_CTL1 + 0x010u, 0u);  // CTL_LAYER(LM_4)
+@@ -996,10 +1074,16 @@ void dpDpuStopLocked(ShengDpState *st) {
+     wr32(m, SHENG_DPU_CTL1 + 0x018u, SHENG_DPU_FLUSH_CTL | SHENG_DPU_FLUSH_INTF);
+     wr32(m, SHENG_DPU_MERGE3D2 + 0x004u, 0u);        // MERGE_3D_MODE = 0
+     wr32(m, SHENG_DPU_INTF0 + 0x25cu, 0x000f000fu); // unbind INTF_MUX
++    // Leave DMA4/DMA5 in clean linear defaults before releasing them back to ShengDpu9Backend.
++    dpDpuResetUbwcPipe(m, SHENG_DPU_DMA4);
++    if (st->dpuDual) dpDpuResetUbwcPipe(m, SHENG_DPU_DMA5);
+     st->dpuActive = false;
+     st->dpuDual = false;
++    st->dpuUbwcActive = false;
+     st->snap.dpu_active = 0u;
+     st->snap.dpu_dual = 0u;
++    st->snap.dpu_ubwc_active = 0u;
++    __atomic_store_n(&st->dpuActiveFlag, 0u, __ATOMIC_RELEASE);
+ }
+ 
+ void dpQuiesceLinkLocked(ShengDpState *st, bool keepAux) {
+@@ -1066,9 +1150,11 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
+ 
+     // 2. Program DMA4 (and DMA5 when dual-LM: width > 2560 or pclk > 300 MHz).
+     // Under SM8550 DPU_MIXER_SOURCESPLIT, DMA5 takes shared-pair OUT_XY.x = slice_left.
+-    dpDpuProgramSspp(st, SHENG_DPU_DMA4, 0u, 0u, plan.slice_left, plan.height, iova, stride, solidBlack);
++    dpDpuProgramSspp(st, SHENG_DPU_DMA4, 0u, 0u, plan.slice_left, plan.height,
++                     plan.width, plan.height, iova, stride, solidBlack);
+     if (dual) {
+-        dpDpuProgramSspp(st, SHENG_DPU_DMA5, plan.slice_left, plan.slice_left, plan.slice_right, plan.height, iova, stride, solidBlack);
++        dpDpuProgramSspp(st, SHENG_DPU_DMA5, plan.slice_left, plan.slice_left, plan.slice_right, plan.height,
++                         plan.width, plan.height, iova, stride, solidBlack);
+     }
+ 
+     // 3. Program LM_4 (and LM_5 when dual) with opaque Stage-0 replace blend.
+@@ -1159,12 +1245,14 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
+ 
+     st->dpuActive = true;
+     st->dpuDual = dual;
++    st->dpuUbwcActive = false;
+     st->dpuWidth = plan.width;
+     st->dpuHeight = plan.height;
+     st->dpuIova = iova;
+     st->dpuStride = stride;
+     st->snap.dpu_active = 1u;
+     st->snap.dpu_dual = plan.dual_lm;
++    st->snap.dpu_ubwc_active = 0u;
+     st->snap.stage = 7u;
+     __atomic_store_n(&st->dpuActiveFlag, 1u, __ATOMIC_RELEASE);
+     IOLog("sheng dp: dpu start %ux%u@%u dual=%u rdy=%u(%x)\n",
+@@ -1174,37 +1262,62 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
+ }
+ 
+ bool dpDpuFlipLocked(ShengDpState *st, uint32_t iova, uint32_t stride,
+-                     uint32_t width, uint32_t height, bool solidBlack) {
++                     uint32_t width, uint32_t height, bool solidBlack,
++                     const ShengDpUbwc *ubwc) {
+     if (st->systemSleeping || !st->dpuActive || !st->mdss.va) return false;
+     const uintptr_t m = st->mdss.va;
+     const uint32_t w = width ? width : st->dpuWidth;
+     const uint32_t h = height ? height : st->dpuHeight;
+     const bool dual = st->dpuDual;
+     const uint32_t sliceL = dual ? (w / 2u) : w;
+-    const uint32_t op = solidBlack ? 0x80400000u : 0x80000000u;
+-
+-    auto prog = [&](uint32_t d, uint32_t sx, uint32_t outX, uint32_t sw) {
+-        wr32(m, d + 0x000u, (h << 16) | sw);
+-        wr32(m, d + 0x008u, sx);
+-        wr32(m, d + 0x00cu, (h << 16) | sw);
+-        wr32(m, d + 0x010u, outX);
+-        wr32(m, d + 0x014u, iova);
+-        wr32(m, d + 0x024u, stride);
+-        wr32(m, d + 0x030u, 0x000237ffu);
+-        wr32(m, d + 0x034u, 0x03020001u);
+-        wr32(m, d + 0x038u, op);
+-        wr32(m, d + 0x044u, 0u);
+-    };
+-    prog(SHENG_DPU_DMA4, 0u, 0u, sliceL);
++    const bool wasUbwc = st->dpuUbwcActive;
++    const bool wantUbwc = (!solidBlack && ubwc && ubwc->active != 0u);
++
++    if (wasUbwc) {
++        dpDpuObserveUbwcErrors(st, m);
++    }
++    if (wantUbwc && !(&native_dpu_ubwc_ready && native_dpu_ubwc_ready())) {
++        return false;
++    }
++
++    const uint32_t hbb = (wantUbwc && &native_dpu_ubwc_hbb)
++        ? native_dpu_ubwc_hbb()
++        : SHENG_DPU_UBWC_DEFAULT_HBB;
++    const uint32_t linFetch = st->dpuLinearFetchCfg ? st->dpuLinearFetchCfg : SHENG_DPU_FETCH_CFG_RESET;
++
++    ShengDpSsppFrameRegs regsL;
++    ShengDpSsppFrameRegs regsR;
++    if (!sheng_dp_compute_sspp_frame(0u, 0u, sliceL, h, w, h, iova, stride,
++                                     solidBlack ? 1 : 0, wantUbwc ? ubwc : nullptr,
++                                     hbb, linFetch, &regsL)) {
++        return false;
++    }
++    if (dual && !sheng_dp_compute_sspp_frame(sliceL, sliceL, w - sliceL, h, w, h, iova, stride,
++                                             solidBlack ? 1 : 0, wantUbwc ? ubwc : nullptr,
++                                             hbb, linFetch, &regsR)) {
++        return false;
++    }
++
++    const bool cleanLinear = (!wantUbwc && wasUbwc);
++    dpDpuWriteSsppFrame(m, SHENG_DPU_DMA4, regsL, cleanLinear);
++    if (wantUbwc && !wasUbwc) {
++        wr32(m, SHENG_DPU_DMA4 + SHENG_DPU_SSPP_UBWC_ERROR_STATUS, SHENG_DPU_UBWC_ERR_CLEAR);
++    }
+     uint32_t flush = SHENG_DPU_FLUSH_DMA4 | SHENG_DPU_FLUSH_LM4 | SHENG_DPU_FLUSH_CTL;
+     if (dual) {
+-        prog(SHENG_DPU_DMA5, sliceL, sliceL, w - sliceL);
++        dpDpuWriteSsppFrame(m, SHENG_DPU_DMA5, regsR, cleanLinear);
++        if (wantUbwc && !wasUbwc) {
++            wr32(m, SHENG_DPU_DMA5 + SHENG_DPU_SSPP_UBWC_ERROR_STATUS, SHENG_DPU_UBWC_ERR_CLEAR);
++        }
+         flush |= SHENG_DPU_FLUSH_DMA5 | SHENG_DPU_FLUSH_LM5;
+     }
+     wr32(m, SHENG_DPU_CTL1 + 0x018u, flush);
+     st->dpuIova = iova;
+-    st->dpuStride = stride;
++    st->dpuStride = wantUbwc ? ubwc->pixel_pitch : stride;
++    st->dpuUbwcActive = wantUbwc;
++    st->snap.dpu_ubwc_active = wantUbwc ? 1u : 0u;
+     ++st->snap.dpu_flips;
++    if (wantUbwc) ++st->snap.dpu_ubwc_flips;
+     return true;
+ }
+ 
+@@ -1603,6 +1716,22 @@ void sheng_dp_probe(void) {
+     st->snap.lane_map = st->laneMap;
+     __atomic_store_n(&gDpLevel, lvl, __ATOMIC_RELEASE);
+     __atomic_store_n(&gDp, st, __ATOMIC_RELEASE);
++    if (__atomic_exchange_n(&gEarlyAltValid, 0u, __ATOMIC_ACQ_REL)) {
++        IOLockLock(st->lock);
++        if (!st->snap.alt_valid) {
++            st->alt = gEarlyAlt;
++            st->snap.alt_valid = 1u;
++            st->snap.alt_count = 1u;
++            st->snap.svid = st->alt.svid;
++            st->snap.mux_ctrl = st->alt.mux_ctrl;
++            st->snap.pin_assign = st->alt.pin_assign;
++            st->snap.hpd_state = st->alt.hpd_state;
++            st->snap.reverse = (st->alt.orientation == SHENG_DP_ORI_REVERSE) ? 1u : 0u;
++            st->snap.stage = 2u;
++            st->dirty = true;
++        }
++        IOLockUnlock(st->lock);
++    }
+ 
+     thread_t th = nullptr;
+     if (kernel_thread_start(dpWorker, st, &th) == KERN_SUCCESS && th) {
+@@ -1615,11 +1744,40 @@ uint32_t sheng_dp_altmode_start(uint8_t *out) {
+     return sheng_dp_altmode_encode_pan_en(out);
+ }
+ 
++bool sheng_dp_altmode_is_acked(void) {
++    return __atomic_load_n(&gPanEnAcked, __ATOMIC_ACQUIRE) != 0u;
++}
++
++void sheng_dp_altmode_note_sent(uint32_t retries) {
++    __atomic_store_n(&gPanEnSent, 1u, __ATOMIC_RELEASE);
++    __atomic_store_n(&gPanEnRetries, retries, __ATOMIC_RELEASE);
++}
++
++void sheng_dp_altmode_reset_link(void) {
++    __atomic_store_n(&gPanEnSent, 0u, __ATOMIC_RELEASE);
++    __atomic_store_n(&gPanEnAcked, 0u, __ATOMIC_RELEASE);
++    __atomic_store_n(&gPanEnRetries, 0u, __ATOMIC_RELEASE);
++}
++
+ uint32_t sheng_dp_altmode_receive(const uint8_t *data, uint32_t length, uint8_t *out) {
+     if (!__atomic_load_n(&gDpLevel, __ATOMIC_ACQUIRE) && !dpBootArgLevel()) return 0u;
++    __atomic_fetch_add(&gPanRxCount, 1u, __ATOMIC_RELAXED);
++    __atomic_store_n(&gPanLastLen, length, __ATOMIC_RELEASE);
++    if (data && length >= 12u) {
++        __atomic_store_n(&gPanLastOp, sheng_dp_le32(data + 8u), __ATOMIC_RELEASE);
++    }
++    if (data && length >= 16u) {
++        __atomic_store_n(&gPanLastRes, sheng_dp_le32(data + 12u), __ATOMIC_RELEASE);
++    }
+     ShengDpAltmodeEvent ev;
+-    if (sheng_dp_altmode_decode(data, length, &ev) != SHENG_DP_ALT_NOTIFY) return 0u;
++    const int kind = sheng_dp_altmode_decode(data, length, &ev);
++    if (kind == SHENG_DP_ALT_ACK) {
++        __atomic_store_n(&gPanEnAcked, 1u, __ATOMIC_RELEASE);
++        return 0u;
++    }
++    if (kind != SHENG_DP_ALT_NOTIFY) return 0u;
+ 
++    __atomic_store_n(&gPanEnAcked, 1u, __ATOMIC_RELEASE);
+     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+     if (st && st->lock) {
+         IOLockLock(st->lock);
+@@ -1634,8 +1792,13 @@ uint32_t sheng_dp_altmode_receive(const uint8_t *data, uint32_t length, uint8_t
+         if (st->snap.stage < 2u) st->snap.stage = 2u;
+         st->dirty = true;
+         IOLockUnlock(st->lock);
++    } else {
++        gEarlyAlt = ev;
++        __atomic_store_n(&gEarlyAltValid, 1u, __ATOMIC_RELEASE);
+     }
+-    return out ? sheng_dp_altmode_encode_pan_ack(out, ev.port_idx) : 0u;
++    if (!out) return 0u;
++    __atomic_fetch_add(&gPanAckSent, 1u, __ATOMIC_RELAXED);
++    return sheng_dp_altmode_encode_pan_ack(out, ev.port_idx);
+ }
+ 
+ size_t sheng_dp_format_report(char *out, size_t capacity) {
+@@ -1653,6 +1816,14 @@ size_t sheng_dp_format_report(char *out, size_t capacity) {
+         if (&sheng_ext_vblank_count) snap.ext_vblanks = sheng_ext_vblank_count();
+         if (&sheng_ext_underrun_count) snap.ext_underruns = sheng_ext_underrun_count();
+     }
++    snap.pan_en_sent = __atomic_load_n(&gPanEnSent, __ATOMIC_ACQUIRE) ? 1u : 0u;
++    snap.pan_en_acked = __atomic_load_n(&gPanEnAcked, __ATOMIC_ACQUIRE) ? 1u : 0u;
++    snap.pan_en_retries = static_cast<uint8_t>(__atomic_load_n(&gPanEnRetries, __ATOMIC_ACQUIRE) & 0xffu);
++    snap.pan_rx_count = __atomic_load_n(&gPanRxCount, __ATOMIC_ACQUIRE);
++    snap.pan_ack_sent = __atomic_load_n(&gPanAckSent, __ATOMIC_ACQUIRE);
++    snap.pan_last_op = __atomic_load_n(&gPanLastOp, __ATOMIC_ACQUIRE);
++    snap.pan_last_len = __atomic_load_n(&gPanLastLen, __ATOMIC_ACQUIRE);
++    snap.pan_last_res = __atomic_load_n(&gPanLastRes, __ATOMIC_ACQUIRE);
+     size_t pos = sheng_dp_format_status(out, capacity, &snap);
+     if (&sheng_ext_display_stats && pos + 1u < capacity) {
+         uint32_t e[12] = {};
+@@ -1674,7 +1845,11 @@ int sheng_dp_control(int set, int value) {
+     if (value < 0 || value > 7) return -2;
+     IOLockLock(st->lock);
+     st->lastCtrl = value;
+-    if (value == 1) st->reprobeReq = true;
++    bool needPanReenable = false;
++    if (value == 1) {
++        st->reprobeReq = true;
++        needPanReenable = !st->snap.alt_valid || !sheng_dp_altmode_is_acked();
++    }
+     else if (value == 2) st->diagProbeReq = true;
+     else if (value == 3) st->teardownReq = true;
+     else if (value == 4) st->tpgOnReq = true;
+@@ -1682,6 +1857,7 @@ int sheng_dp_control(int set, int value) {
+     else if (value == 6) st->toggleLaneMapReq = true;
+     else if (value == 7) st->cycleModeReq = true;
+     IOLockUnlock(st->lock);
++    if (needPanReenable && &sheng_battery_pan_reenable) sheng_battery_pan_reenable();
+     return 0;
+ }
+ 
+@@ -1786,15 +1962,20 @@ bool sheng_dp_dpu_start(const struct ShengDpTiming *mode, uint32_t iova, uint32_
+     return ok;
+ }
+ 
+-bool sheng_dp_dpu_flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height, bool solid_black) {
++bool sheng_dp_dpu_flip_ubwc(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height,
++                            bool solid_black, const struct ShengDpUbwc *ubwc) {
+     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+     if (!st || !st->lock) return false;
+     IOLockLock(st->lock);
+-    const bool ok = dpDpuFlipLocked(st, iova, stride, width, height, solid_black);
++    const bool ok = dpDpuFlipLocked(st, iova, stride, width, height, solid_black, ubwc);
+     IOLockUnlock(st->lock);
+     return ok;
+ }
+ 
++bool sheng_dp_dpu_flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height, bool solid_black) {
++    return sheng_dp_dpu_flip_ubwc(iova, stride, width, height, solid_black, nullptr);
++}
++
+ void sheng_dp_dpu_stop(void) {
+     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+     if (!st || !st->lock) return;
+diff --git a/package/ShengDp.h b/package/ShengDp.h
+index ae9ddfde..67be621e 100644
+--- a/package/ShengDp.h
++++ b/package/ShengDp.h
+@@ -22,6 +22,9 @@ typedef void (*ShengDpHotplugCb)(bool connected, void *ctx);
+ void sheng_dp_probe(void);
+ uint32_t sheng_dp_altmode_start(uint8_t *out);
+ uint32_t sheng_dp_altmode_receive(const uint8_t *data, uint32_t length, uint8_t *out);
++bool sheng_dp_altmode_is_acked(void);
++void sheng_dp_altmode_note_sent(uint32_t retries);
++void sheng_dp_altmode_reset_link(void);
+ size_t sheng_dp_format_report(char *out, size_t capacity);
+ int sheng_dp_control(int set, int value);
+ 
+@@ -39,6 +42,8 @@ uint32_t sheng_dp_max_pclk_khz(void);
+ // Phase 3 DPU 9.0 INTF_0 second scanout pipeline hooks (CTL_1 + DMA4/5 + LM4/5 + PP4/5 + MERGE_3D_2 + INTF_0):
+ bool sheng_dp_dpu_start(const struct ShengDpTiming *mode, uint32_t iova, uint32_t stride, bool solid_black);
+ bool sheng_dp_dpu_flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height, bool solid_black);
++bool sheng_dp_dpu_flip_ubwc(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height,
++                            bool solid_black, const struct ShengDpUbwc *ubwc);
+ void sheng_dp_dpu_stop(void);
+ uint32_t sheng_dp_dpu_frame_count(void);
+ bool sheng_dp_dpu_flush_pending(void);
+diff --git a/package/ShengDpCore.h b/package/ShengDpCore.h
+index 6953d60e..9dd2ed52 100644
+--- a/package/ShengDpCore.h
++++ b/package/ShengDpCore.h
+@@ -282,6 +282,48 @@ enum ShengPs5169Mode {
+ #define SHENG_DPU_FLUSH_PERIPH          (1u << 30)
+ #define SHENG_DPU_FLUSH_INTF            (1u << 31)
+ 
++// SM8550 DPU 9.0 SSPP (DMA4/DMA5) register offsets & UBWC 4.0 bitfields
++// (strictly aligned with ShengDpu9Backend.cpp and mainline dpu_hw_sspp.c).
++#define SHENG_DPU_SSPP_SRC_SIZE          0x000u
++#define SHENG_DPU_SSPP_SRC_IMG_SIZE      0x004u
++#define SHENG_DPU_SSPP_SRC_XY            0x008u
++#define SHENG_DPU_SSPP_OUT_SIZE          0x00cu
++#define SHENG_DPU_SSPP_OUT_XY            0x010u
++#define SHENG_DPU_SSPP_SRC0_ADDR         0x014u
++#define SHENG_DPU_SSPP_SRC1_ADDR         0x018u
++#define SHENG_DPU_SSPP_SRC2_ADDR         0x01cu
++#define SHENG_DPU_SSPP_SRC3_ADDR         0x020u
++#define SHENG_DPU_SSPP_SRC_YSTRIDE0      0x024u
++#define SHENG_DPU_SSPP_SRC_YSTRIDE1      0x028u
++#define SHENG_DPU_SSPP_SRC_FORMAT        0x030u
++#define SHENG_DPU_SSPP_SRC_UNPACK_PAT    0x034u
++#define SHENG_DPU_SSPP_SRC_OP_MODE       0x038u
++#define SHENG_DPU_SSPP_SRC_CONST_COLOR   0x03cu
++#define SHENG_DPU_SSPP_UBWC_STATIC_CTRL  0x044u
++#define SHENG_DPU_SSPP_FETCH_CONFIG      0x048u
++#define SHENG_DPU_SSPP_SW_PIX_EXT_C0_LR  0x100u
++#define SHENG_DPU_SSPP_SW_PIX_EXT_C0_TB  0x104u
++#define SHENG_DPU_SSPP_SW_PIX_EXT_C0_REQ 0x108u
++#define SHENG_DPU_SSPP_SW_PIX_EXT_C1_LR  0x110u
++#define SHENG_DPU_SSPP_SW_PIX_EXT_C1_TB  0x114u
++#define SHENG_DPU_SSPP_SW_PIX_EXT_C1_REQ 0x118u
++#define SHENG_DPU_SSPP_SW_PIX_EXT_C3_LR  0x120u
++#define SHENG_DPU_SSPP_SW_PIX_EXT_C3_TB  0x124u
++#define SHENG_DPU_SSPP_SW_PIX_EXT_C3_REQ 0x128u
++#define SHENG_DPU_SSPP_UBWC_ERROR_STATUS 0x138u
++
++#define SHENG_DPU_FETCH_CFG_RESET        0x00000087u
++#define SHENG_DPU_OP_BWC_EN              (1u << 0)
++#define SHENG_DPU_OP_SOLID_FILL          (1u << 22)
++#define SHENG_DPU_OP_PE_OVERRIDE         (1u << 31)
++#define SHENG_DPU_FMT_BGRA8888           0x000237ffu
++#define SHENG_DPU_FMT_UBWC_FETCH         (2u << 30)
++#define SHENG_DPU_UNPACK_BGRA            0x03020001u
++#define SHENG_DPU_UNPACK_UBWC_WZYX       0x03010002u
++#define SHENG_DPU_UBWC_STATIC_RGB40      (1u << 30)
++#define SHENG_DPU_UBWC_ERR_CLEAR         (1u << 31)
++#define SHENG_DPU_UBWC_DEFAULT_HBB       16u
++
+ // ---- Structures ----
+ 
+ enum ShengDpAltDecodeResult {
+@@ -392,6 +434,36 @@ struct ShengDpDpuPlan {
+     uint32_t ctl_flush_flip;
+ };
+ 
++struct ShengDpUbwc {
++    uint8_t  active;
++    uint32_t pixel_offset;
++    uint32_t pixel_pitch;
++    uint32_t flag_pitch;
++    uint32_t total_bytes;
++};
++
++struct ShengDpSsppFrameRegs {
++    uint32_t src_size;
++    uint32_t src_img_size;
++    uint32_t src_xy;
++    uint32_t out_size;
++    uint32_t out_xy;
++    uint32_t src0_addr;
++    uint32_t src1_addr;
++    uint32_t src2_addr;
++    uint32_t src3_addr;
++    uint32_t ystride0;
++    uint32_t ystride1;
++    uint32_t src_format;
++    uint32_t unpack_pattern;
++    uint32_t op_mode;
++    uint32_t const_color;
++    uint32_t ubwc_static_ctrl;
++    uint32_t fetch_config;
++    uint32_t pe_req_size;
++    uint8_t  ubwc_active;
++};
++
+ struct ShengDpStatusSnapshot {
+     uint8_t  enabled;
+     uint8_t  dp_level;       // boot-arg dp=<1|2|3>
+@@ -405,6 +477,15 @@ struct ShengDpStatusSnapshot {
+     uint8_t  mux_ctrl;
+     uint16_t svid;
+     uint32_t alt_count;
++    // PMIC GLINK AltMode PAN handshake telemetry
++    uint8_t  pan_en_sent;
++    uint8_t  pan_en_acked;
++    uint8_t  pan_en_retries;
++    uint32_t pan_rx_count;
++    uint32_t pan_ack_sent;
++    uint32_t pan_last_op;
++    uint32_t pan_last_len;
++    uint32_t pan_last_res;
+     uint8_t  fsa_ok;
+     uint8_t  fsa_id;
+     uint8_t  ps5169_ok;
+@@ -445,7 +526,11 @@ struct ShengDpStatusSnapshot {
+     // Phase 3: DPU 9.0 INTF_0 scanout telemetry
+     uint8_t  dpu_active;
+     uint8_t  dpu_dual;
++    uint8_t  dpu_ubwc_active;
+     uint32_t dpu_flips;
++    uint32_t dpu_ubwc_flips;
++    uint32_t dpu_ubwc_errors;
++    uint32_t dpu_ubwc_last_err;
+     uint32_t dpu_frames;
+     uint32_t ext_vblanks;
+     uint32_t ext_underruns;
+@@ -509,16 +594,17 @@ static inline int sheng_dp_altmode_decode(const uint8_t *data, uint32_t len,
+     }
+ 
+     memset(out, 0, sizeof(*out));
++    out->orientation = SHENG_DP_ORI_NONE;
+     if (op == SHENG_DP_ALTMODE_OP_NOTIFY_IND) {
+-        // SM8550/SM8650 usbc_notify is 32 bytes; accept >= 21 bytes so header + port/ori/mux/vid/svid/dpByte are valid.
+-        if (len < 21u) return SHENG_DP_ALT_IGNORED;
+-        out->port_idx = data[12];
+-        out->orientation = (data[13] <= 1u) ? data[13] : SHENG_DP_ORI_NONE;
+-        out->mux_ctrl = data[14];
+-        out->vid = sheng_dp_le16(data + 16u);
+-        const uint16_t body_svid = sheng_dp_le16(data + 18u);
++        // Accept any USBC_NOTIFY_IND >= 12 B so short non-DP / disconnect notices are decoded
++        // and still receive ALTMODE_PAN_ACK (skipping PAN_ACK stalls the ADSP PAN queue).
++        if (len >= 13u) out->port_idx = data[12];
++        if (len >= 14u) out->orientation = (data[13] <= 1u) ? data[13] : SHENG_DP_ORI_NONE;
++        if (len >= 15u) out->mux_ctrl = data[14];
++        if (len >= 18u) out->vid = sheng_dp_le16(data + 16u);
++        const uint16_t body_svid = (len >= 20u) ? sheng_dp_le16(data + 18u) : 0u;
+         out->svid = hdr_svid ? hdr_svid : body_svid;
+-        if (out->svid == SHENG_DP_SVID) {
++        if (out->svid == SHENG_DP_SVID && len >= 21u) {
+             const uint8_t dp_byte = data[20];
+             out->pin_assign = dp_byte & 0x3fu;
+             out->hpd_state = (dp_byte >> 6) & 1u;
+@@ -528,17 +614,21 @@ static inline int sheng_dp_altmode_decode(const uint8_t *data, uint32_t len,
+     }
+ 
+     if (op == SHENG_DP_ALTMODE_OP_SC8180X_IND) {
+-        if (len < 16u) return SHENG_DP_ALT_IGNORED;
+-        const uint32_t n = sheng_dp_le32(data + 12u);
+-        out->port_idx = (uint8_t)(n & 0xffu);
+-        const uint8_t ori = (uint8_t)((n >> 8) & 0xffu);
+-        out->orientation = (ori <= 1u) ? ori : SHENG_DP_ORI_NONE;
+-        out->mux_ctrl = (uint8_t)((n >> 16) & 0xffu);
+-        out->pin_assign = (uint8_t)((n >> 24) & 0x3fu);
+-        out->hpd_state = (uint8_t)((n >> 30) & 1u);
+-        out->hpd_irq = (uint8_t)((n >> 31) & 1u);
+-        out->svid = hdr_svid ? hdr_svid : ((out->mux_ctrl == SHENG_DP_MUX_DP4LN ||
+-                                            out->mux_ctrl == SHENG_DP_MUX_USB3_DP) ? SHENG_DP_SVID : 0u);
++        if (len >= 16u) {
++            const uint32_t n = sheng_dp_le32(data + 12u);
++            out->port_idx = (uint8_t)(n & 0xffu);
++            const uint8_t ori = (uint8_t)((n >> 8) & 0xffu);
++            out->orientation = (ori <= 1u) ? ori : SHENG_DP_ORI_NONE;
++            out->mux_ctrl = (uint8_t)((n >> 16) & 0xffu);
++            out->pin_assign = (uint8_t)((n >> 24) & 0x3fu);
++            out->hpd_state = (uint8_t)((n >> 30) & 1u);
++            out->hpd_irq = (uint8_t)((n >> 31) & 1u);
++            out->svid = hdr_svid ? hdr_svid : ((out->mux_ctrl == SHENG_DP_MUX_DP4LN ||
++                                                out->mux_ctrl == SHENG_DP_MUX_USB3_DP) ? SHENG_DP_SVID : 0u);
++        } else {
++            if (len >= 13u) out->port_idx = data[12];
++            out->svid = hdr_svid;
++        }
+         out->is_legacy = 1u;
+         return SHENG_DP_ALT_NOTIFY;
+     }
+@@ -1276,16 +1366,101 @@ static inline int sheng_dp_dpu_plan_mode(const struct ShengDpTiming *m,
+     return 1;
+ }
+ 
++static inline int sheng_dp_ubwc_covers(uint32_t total_bytes, uint32_t pixel_offset,
++                                       uint32_t pixel_pitch, uint32_t flag_pitch,
++                                       uint32_t width, uint32_t height)
++{
++    if (!width || !height) return 0;
++    if (!total_bytes || total_bytes > (64u << 20)) return 0;
++    if (pixel_offset < 4096u || pixel_offset >= total_bytes || (pixel_offset & 4095u) != 0u) return 0;
++    if (!pixel_pitch || pixel_pitch > 0xffffu || (pixel_pitch & 255u) != 0u) return 0;
++    if (!flag_pitch || flag_pitch > 0xffffu || (flag_pitch & 63u) != 0u) return 0;
++    if (width > pixel_pitch / 4u) return 0;
++    if (height > (total_bytes - pixel_offset) / pixel_pitch) return 0;
++    if ((width + 15u) / 16u > flag_pitch) return 0;
++    if ((height + 3u) / 4u > pixel_offset / flag_pitch) return 0;
++    return 1;
++}
++
++static inline uint32_t sheng_dp_ubwc_fetch_config(uint32_t hbb)
++{
++    const uint32_t hbb_enc = (hbb >= 13u && hbb <= 20u) ? (hbb - 13u) : 3u;
++    return SHENG_DPU_FETCH_CFG_RESET | (hbb_enc << 18);
++}
++
++static inline int sheng_dp_compute_sspp_frame(uint32_t sx, uint32_t out_x,
++                                              uint32_t sw, uint32_t sh,
++                                              uint32_t full_w, uint32_t full_h,
++                                              uint32_t iova, uint32_t stride,
++                                              int solid_black,
++                                              const struct ShengDpUbwc *ubwc,
++                                              uint32_t hbb,
++                                              uint32_t linear_fetch_cfg,
++                                              struct ShengDpSsppFrameRegs *out)
++{
++    if (!out || !sw || !sh || !full_w || !full_h) return 0;
++    if (sx > full_w || sw > full_w - sx || sh > full_h) return 0;
++    memset(out, 0, sizeof(*out));
++
++    const uint32_t slice_sz = (sh << 16) | sw;
++    const uint32_t img_sz   = (full_h << 16) | full_w;
++    out->src_size     = slice_sz;
++    out->src_img_size = img_sz;
++    out->src_xy       = sx;
++    out->out_size     = slice_sz;
++    out->out_xy       = out_x;
++    out->pe_req_size  = slice_sz;
++    out->const_color  = 0u;
++
++    if (!solid_black && ubwc && ubwc->active) {
++        if (!iova || !sheng_dp_ubwc_covers(ubwc->total_bytes, ubwc->pixel_offset,
++                                           ubwc->pixel_pitch, ubwc->flag_pitch,
++                                           full_w, full_h)) {
++            return 0;
++        }
++        out->src0_addr        = iova + ubwc->pixel_offset;
++        out->src1_addr        = 0u;
++        out->src2_addr        = iova;
++        out->src3_addr        = 0u;
++        out->ystride0         = ubwc->pixel_pitch;
++        out->ystride1         = ubwc->flag_pitch;
++        out->src_format       = SHENG_DPU_FMT_BGRA8888 | SHENG_DPU_FMT_UBWC_FETCH;
++        out->unpack_pattern   = SHENG_DPU_UNPACK_UBWC_WZYX;
++        out->op_mode          = SHENG_DPU_OP_BWC_EN | SHENG_DPU_OP_PE_OVERRIDE;
++        out->ubwc_static_ctrl = SHENG_DPU_UBWC_STATIC_RGB40;
++        out->fetch_config     = sheng_dp_ubwc_fetch_config(hbb);
++        out->ubwc_active      = 1u;
++        return 1;
++    }
++
++    const uint32_t base_fetch = linear_fetch_cfg ? (linear_fetch_cfg & ~(7u << 18)) : SHENG_DPU_FETCH_CFG_RESET;
++    out->src0_addr        = iova;
++    out->src1_addr        = 0u;
++    out->src2_addr        = 0u;
++    out->src3_addr        = 0u;
++    out->ystride0         = stride;
++    out->ystride1         = 0u;
++    out->src_format       = SHENG_DPU_FMT_BGRA8888;
++    out->unpack_pattern   = SHENG_DPU_UNPACK_BGRA;
++    out->op_mode          = solid_black ? (SHENG_DPU_OP_PE_OVERRIDE | SHENG_DPU_OP_SOLID_FILL) : SHENG_DPU_OP_PE_OVERRIDE;
++    out->ubwc_static_ctrl = 0u;
++    out->fetch_config     = base_fetch;
++    out->ubwc_active      = 0u;
++    return 1;
++}
++
+ static inline size_t sheng_dp_format_status(char *out, size_t cap,
+                                             const struct ShengDpStatusSnapshot *s)
+ {
+     if (!out || cap == 0u || !s) return 0u;
+     size_t pos = 0u;
+     int n = snprintf(out + pos, cap - pos,
+-                     "dp en=%u(lvl=%u) stage=%u alt=%u(%u) active=%u lanes=%u rev=%u hpd=%u pin=%u mux=%u svid=%#x\n",
++                     "dp en=%u(lvl=%u) stage=%u alt=%u(%u) active=%u lanes=%u rev=%u hpd=%u pin=%u mux=%u svid=%#x pan=%u/%u(r%u rx=%u ack=%u op=%#x:%u rc=%#x)\n",
+                      s->enabled, s->dp_level, s->stage, s->alt_valid, s->alt_count, s->dp_active,
+                      s->dp_active ? (s->four_lane ? 4u : 2u) : 0u,
+-                     s->reverse, s->hpd_state, s->pin_assign, s->mux_ctrl, s->svid);
++                     s->reverse, s->hpd_state, s->pin_assign, s->mux_ctrl, s->svid,
++                     s->pan_en_sent, s->pan_en_acked, s->pan_en_retries,
++                     s->pan_rx_count, s->pan_ack_sent, s->pan_last_op, s->pan_last_len, s->pan_last_res);
+     if (n < 0) { out[0] = '\0'; return 0u; }
+     pos = ((size_t)n < cap - pos) ? pos + (size_t)n : cap - 1u;
+ 
+@@ -1319,9 +1494,10 @@ static inline size_t sheng_dp_format_status(char *out, size_t cap,
+ 
+     if (pos + 1u < cap && (s->dpu_active || s->dpu_flips || s->ext_vblanks || s->ext_underruns)) {
+         n = snprintf(out + pos, cap - pos,
+-                     "dpu active=%u dual=%u flips=%u frames=%u vblanks=%u ur=%u\n",
+-                     s->dpu_active, s->dpu_dual, s->dpu_flips, s->dpu_frames,
+-                     s->ext_vblanks, s->ext_underruns);
++                     "dpu active=%u dual=%u ubwc=%u flips=%u uflips=%u uerr=%u(%#x) frames=%u vblanks=%u ur=%u\n",
++                     s->dpu_active, s->dpu_dual, s->dpu_ubwc_active,
++                     s->dpu_flips, s->dpu_ubwc_flips, s->dpu_ubwc_errors, s->dpu_ubwc_last_err,
++                     s->dpu_frames, s->ext_vblanks, s->ext_underruns);
+         if (n > 0) pos = ((size_t)n < cap - pos) ? pos + (size_t)n : cap - 1u;
+     }
+ 
+diff --git a/package/ShengDpu9Backend.cpp b/package/ShengDpu9Backend.cpp
+index e24d523e..d52c9b87 100644
+--- a/package/ShengDpu9Backend.cpp
++++ b/package/ShengDpu9Backend.cpp
+@@ -924,6 +924,12 @@ bool native_adreno_dpu_ubwc_ready(void) {
+     return native_dpu_ubwc_ready();
+ }
+ 
++uint32_t native_dpu_ubwc_hbb(void) {
++    return __atomic_load_n(&gDpu9.ubwcReady, __ATOMIC_ACQUIRE)
++        ? gDpu9.ubwc.highestBankBit
++        : sm8550_dpu9::kUbwcDefaultHbb;
++}
++
+ void native_dpu_set_scanout_slot(unsigned slot, uint64_t physical) {
+     if (slot < kScanoutMaxSlots) __atomic_store_n(&gScanoutSlotPa[slot], physical, __ATOMIC_RELEASE);
+ }
+diff --git a/package/ShengExternalDisplay.cpp b/package/ShengExternalDisplay.cpp
+index 5ad5fa29..c61fa5d3 100644
+--- a/package/ShengExternalDisplay.cpp
++++ b/package/ShengExternalDisplay.cpp
+@@ -62,10 +62,17 @@ OSObject *native_legacy_ioav_color(uint32_t standardType, uint32_t depth, uint32
+                                    bool, const OSDictionary *, const OSDictionary *,
+                                    const OSDictionary *, const OSSet *);
+ 
+-// Board DPU SMMU (ShengUfs), GPU fences (NativeAdreno), and INTF_0 VSync IRQ (ShengDisplayStandby)
++// Board DPU SMMU (ShengUfs), GPU fences (NativeAdreno), UBWC registry (ShengDpu9Backend), and INTF_0 VSync IRQ (ShengDisplayStandby)
+ uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) __attribute__((weak_import));
+ extern volatile uint32_t native_ufs_dpu_state __attribute__((weak_import));
+ bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) __attribute__((weak_import));
++bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
++void native_dpu_set_scanout_slot(unsigned slot, uint64_t physical) __attribute__((weak_import));
++bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa, IOMemoryDescriptor **out_comp,
++                                      uint32_t *out_total_bytes, uint32_t *out_pixel_offset,
++                                      uint32_t *out_pixel_pitch, uint32_t *out_flag_pitch) __attribute__((weak_import));
++bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa, const IOMemoryDescriptor *comp_desc,
++                                       bool cur_active) __attribute__((weak_import));
+ 
+ typedef void (*ShengExtVblankCb)(uint64_t absTime, uint64_t contTime, void *ctx);
+ void sheng_ext_vblank_register(ShengExtVblankCb cb, void *ctx) __attribute__((weak_import));
+@@ -199,8 +206,11 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
+     struct DirectSlot {
+         OSObject *surface;
+         IOMemoryDescriptor *memory;
++        IOMemoryDescriptor *compMemory;
+         uint32_t iova;
+         uint64_t used;
++        uint64_t anchorPhysical;
++        ShengDpUbwc ubwc;
+     };
+     struct SwapInfo {
+         uint32_t swapID;
+@@ -412,7 +422,12 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
+         for (unsigned k = 0; k < kExtDirectSlots; ++k) {
+             DirectSlot &s = directSlots[k];
+             if (s.surface) {
++                if (&native_dpu_set_scanout_slot) native_dpu_set_scanout_slot(kExtSmmuSlotBase + k, 0u);
+                 if (&native_ufs_dpu_map) native_ufs_dpu_map(kExtSmmuSlotBase + k, nullptr, 0);
++                if (s.compMemory) {
++                    s.compMemory->complete();
++                    s.compMemory->release();
++                }
+                 if (s.memory) {
+                     s.memory->complete();
+                     s.memory->release();
+@@ -430,25 +445,46 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
+             return -1;
+         }
+         ++directClock;
++        int pick = -1;
+         for (unsigned k = 0; k < kExtDirectSlots; ++k) {
+             if (directSlots[k].surface == surface && directSlots[k].memory == memory) {
+-                directSlots[k].used = directClock;
+-                return static_cast<int>(k);
++                const bool stale = (&native_dpu_ubwc_companion_matches &&
++                                    !native_dpu_ubwc_companion_matches(directSlots[k].anchorPhysical,
++                                                                       directSlots[k].compMemory,
++                                                                       directSlots[k].ubwc.active != 0u));
++                if (!stale) {
++                    directSlots[k].used = directClock;
++                    return static_cast<int>(k);
++                }
++                if (static_cast<int>(k) == shownSlot || static_cast<int>(k) == pendingSlot) {
++                    // Wait until the live/pending slot retires before remapping to/from its UBWC4 companion.
++                    directSlots[k].used = directClock;
++                    return static_cast<int>(k);
++                }
++                pick = static_cast<int>(k);
++                break;
+             }
+         }
+-        int pick = -1;
+-        for (unsigned k = 0; k < kExtDirectSlots; ++k) {
+-            if (static_cast<int>(k) == shownSlot || static_cast<int>(k) == pendingSlot) continue;
+-            if (pick < 0 || !directSlots[k].surface ||
+-                (directSlots[pick].surface && directSlots[k].used < directSlots[pick].used)) {
+-                pick = static_cast<int>(k);
++        if (pick < 0) {
++            for (unsigned k = 0; k < kExtDirectSlots; ++k) {
++                if (static_cast<int>(k) == shownSlot || static_cast<int>(k) == pendingSlot) continue;
++                if (pick < 0 || !directSlots[k].surface ||
++                    (directSlots[pick].surface && directSlots[k].used < directSlots[pick].used)) {
++                    pick = static_cast<int>(k);
++                }
+             }
+         }
+         if (pick < 0) return -1;
+ 
++        const unsigned smmuSlot = kExtSmmuSlotBase + static_cast<unsigned>(pick);
+         DirectSlot &slot = directSlots[pick];
+         if (slot.surface) {
+-            if (!native_ufs_dpu_map(kExtSmmuSlotBase + static_cast<unsigned>(pick), nullptr, 0)) return -1;
++            if (!native_ufs_dpu_map(smmuSlot, nullptr, 0)) return -1;
++            if (&native_dpu_set_scanout_slot) native_dpu_set_scanout_slot(smmuSlot, 0u);
++            if (slot.compMemory) {
++                slot.compMemory->complete();
++                OSSafeReleaseNULL(slot.compMemory);
++            }
+             slot.memory->complete();
+             OSSafeReleaseNULL(slot.memory);
+             OSSafeReleaseNULL(slot.surface);
+@@ -459,33 +495,65 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
+         if (!memLen || memLen > static_cast<IOByteCount>(kExtMaxPages) * 4096u) return -1;
+         if (memory->prepare() != kIOReturnSuccess) return -1;
+ 
++        IOByteCount seg0Len = 0;
++        const addr64_t anchorPa = memory->getPhysicalSegment(0, &seg0Len, kIOMemoryMapperNone);
++        IOMemoryDescriptor *compMem = nullptr;
++        ShengDpUbwc ubwc = {};
++        if (anchorPa && !(anchorPa & 0xfffu) &&
++            &native_dpu_ubwc_ready && native_dpu_ubwc_ready() &&
++            &native_dpu_retain_ubwc_companion) {
++            uint32_t uTotal = 0u, uOff = 0u, uPitch = 0u, uFlag = 0u;
++            if (native_dpu_retain_ubwc_companion(anchorPa, &compMem, &uTotal, &uOff, &uPitch, &uFlag)) {
++                IOMemoryDescriptor *checkMem = compMem ? compMem : memory;
++                if (sheng_dp_ubwc_covers(uTotal, uOff, uPitch, uFlag, activeWidth, activeHeight) &&
++                    checkMem->getLength() >= uTotal &&
++                    checkMem->getLength() <= static_cast<IOByteCount>(kExtMaxPages) * 4096u) {
++                    ubwc = {static_cast<uint8_t>(1u), uOff, uPitch, uFlag, uTotal};
++                } else if (compMem) {
++                    compMem->complete();
++                    compMem->release();
++                    compMem = nullptr;
++                }
++            }
++        }
++
++        IOMemoryDescriptor *mapMem = compMem ? compMem : memory;
++        const IOByteCount mapLen = mapMem->getLength();
+         unsigned count = 0;
+-        bool ok = true;
+-        for (IOByteCount off = 0; off < memLen && ok; ) {
++        bool ok = (mapLen > 0 && mapLen <= static_cast<IOByteCount>(kExtMaxPages) * 4096u);
++        for (IOByteCount off = 0; off < mapLen && ok; ) {
+             IOByteCount segLen = 0;
+-            const addr64_t pa = memory->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
++            const addr64_t pa = mapMem->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
+             if (!pa || (pa & 0xfffu) || !segLen || pa >= (1ULL << 36) ||
+-                (segLen < memLen - off && (segLen & 0xfffu))) {
++                (segLen < mapLen - off && (segLen & 0xfffu))) {
+                 ok = false;
+                 break;
+             }
+-            for (IOByteCount at = 0; at < segLen && off + at < memLen; at += 4096u) {
++            for (IOByteCount at = 0; at < segLen && off + at < mapLen; at += 4096u) {
+                 if (count >= kExtMaxPages) { ok = false; break; }
+                 pageList[count++] = pa + at;
+             }
+             off += segLen;
+         }
+-        const uint32_t iova = ok ? native_ufs_dpu_map(kExtSmmuSlotBase + static_cast<unsigned>(pick), pageList, count) : 0u;
++        const uint32_t iova = ok ? native_ufs_dpu_map(smmuSlot, pageList, count) : 0u;
+         if (!iova) {
++            if (compMem) {
++                compMem->complete();
++                compMem->release();
++            }
+             memory->complete();
+             return -1;
+         }
+         surface->retain();
+         memory->retain();
+-        slot.surface = surface;
+-        slot.memory  = memory;
+-        slot.iova    = iova;
+-        slot.used    = directClock;
++        slot.surface        = surface;
++        slot.memory         = memory;
++        slot.compMemory     = compMem;
++        slot.iova           = iova;
++        slot.used           = directClock;
++        slot.anchorPhysical = anchorPa;
++        slot.ubwc           = ubwc;
++        if (&native_dpu_set_scanout_slot) native_dpu_set_scanout_slot(smmuSlot, anchorPa);
+         return pick;
+     }
+ 
+@@ -883,16 +951,25 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
+         if (extIsBgra(fmt, planes)) {
+             const int slotIdx = mapDirectSlot(surface, memory);
+             if (slotIdx >= 0) {
+-                transferred = true;
+-                pendingSlot = slotIdx;
+-                latchRequest = request;
+-                latchStart = mach_absolute_time();
+-                latchFrameCount = sheng_dp_dpu_frame_count();
+-                sheng_dp_dpu_flip(directSlots[slotIdx].iova, static_cast<uint32_t>(srcStride),
+-                                  activeWidth, activeHeight, false);
+-                __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
+-                if (latchTimer) latchTimer->setTimeoutUS(2000);
+-                return;
++                const DirectSlot &ds = directSlots[slotIdx];
++                const ShengDpUbwc *u = ds.ubwc.active ? &ds.ubwc : nullptr;
++                const uint32_t effStride = u ? u->pixel_pitch : static_cast<uint32_t>(srcStride);
++                const uint32_t fcBefore = sheng_dp_dpu_frame_count();
++                if (sheng_dp_dpu_flip_ubwc(ds.iova, effStride, activeWidth, activeHeight, false, u)) {
++                    transferred = true;
++                    pendingSlot = slotIdx;
++                    latchRequest = request;
++                    latchStart = mach_absolute_time();
++                    latchFrameCount = fcBefore;
++                    __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
++                    if (latchTimer) latchTimer->setTimeoutUS(2000);
++                    return;
++                }
++                if (u != nullptr) {
++                    // Never fall back to linear CPU scratch copy for a compressed UBWC surface.
++                    finishTransfer(request);
++                    return;
++                }
+             }
+         }
+ 
+diff --git a/package/tests/battmgr_host.c b/package/tests/battmgr_host.c
+index dc274876..d52981b2 100644
+--- a/package/tests/battmgr_host.c
++++ b/package/tests/battmgr_host.c
+@@ -20,6 +20,7 @@ static void put32(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v
+ static int32_t battery[24], usb[8], board[256];
+ static uint32_t usb_set[8], usb_set_count, usb_set_result;
+ static uint32_t keyboard_set_count, keyboard_set_value, keyboard_set_result;
++static uint32_t ovp_set_count, ovp_set_value, ovp_set_result;
+ static uint32_t smart_chg_set_count, smart_chg_set_value, smart_chg_set_result;
+ static int smart_chg_nav_ok = 1, smart_chg_global_ok = 1;
+ static int smart_chg_mode_disable_clears = 1, smart_chg_zero_clears = 1;
+@@ -46,6 +47,10 @@ static uint32_t answer(const uint8_t *request, uint8_t *out)
+             keyboard_set_value = le32(request + 20);
+             keyboard_set_count++;
+             put32(out + 16, keyboard_set_value); put32(out + 20, keyboard_set_result);
++        } else if (property == SHENG_BATTMGR_DAM_OVPGATE) {
++            ovp_set_value = le32(request + 20);
++            ovp_set_count++;
++            put32(out + 16, ovp_set_value); put32(out + 20, ovp_set_result);
+         } else {
+             CHECK(property == SHENG_BATTMGR_SMART_CHG);  /* 0x2a (BmInputSuspend) must NEVER be written */
+             smart_chg_set_value = le32(request + 20);
+@@ -791,7 +796,7 @@ int main(void)
+         board_answers = 0;
+     }
+ 
+-    /* SharkyWoA bm_evaluate_sdp_cdp_icl() parity:
++    /* SDP/CDP ICL evaluation rules:
+      * 1) BmUsbAdapter=6/7/8 (PD/DRP/PPS) never sends OP_USB_SET(5) even when BmRealType=1 (SDP) and ICL is low.
+      * 2) BmRealType=3 (CDP) beats BmUsbAdapter=1 (SDP) and sets 1500 mA.
+      * 3) BmRealType=6 (PD) beats BmUsbAdapter=1 (SDP) and never sends OP_USB_SET(5). */
+@@ -826,6 +831,109 @@ int main(void)
+         board_answers = 0;
+     }
+ 
++    /* One-shot SC8581 OVPGATE unlatch pulse (OP_BOARD_SET 0xda: 1 -> 120 ms -> 0 -> refresh). */
++    {
++        usb[0] = 0; usb[6] = 0; usb[7] = 0;
++        ovp_set_count = 0; ovp_set_value = 99; ovp_set_result = 0;
++        sheng_battmgr_init(&b);
++        CHECK(!sheng_battmgr_ovp_waiting_step2(&b) && !sheng_battmgr_busy(&b));
++        sheng_battmgr_request_ovp_recover(&b);
++        CHECK(b.ovp_stage == 1u);
++        /* Step 1: write 0xda = 1 */
++        CHECK(sheng_battmgr_next(&b, request) == 24 &&
++              le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET &&
++              le32(request + 16) == SHENG_BATTMGR_DAM_OVPGATE &&
++              le32(request + 20) == 1u);
++        CHECK(sheng_battmgr_busy(&b) && sheng_battmgr_next(&b, reply) == 0);
++        /* Re-requesting while active is a no-op. */
++        sheng_battmgr_request_ovp_recover(&b);
++        answer(request, reply);
++        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
++        CHECK(ovp_set_count == 1 && ovp_set_value == 1u && b.ovp_sets == 1u && !b.ovp_result);
++        CHECK(!sheng_battmgr_busy(&b) && sheng_battmgr_ovp_waiting_step2(&b));
++        CHECK(sheng_battmgr_next(&b, request) == 0); /* waits for 120 ms timer */
++        /* Step 2: timer fires -> write 0xda = 0 -> triggers refresh */
++        sheng_battmgr_ovp_step2_ready(&b);
++        CHECK(!sheng_battmgr_ovp_waiting_step2(&b) && b.ovp_stage == 3u);
++        CHECK(sheng_battmgr_next(&b, request) == 24 &&
++              le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET &&
++              le32(request + 16) == SHENG_BATTMGR_DAM_OVPGATE &&
++              le32(request + 20) == 0u);
++        answer(request, reply);
++        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
++        CHECK(ovp_set_count == 2 && ovp_set_value == 0u && b.ovp_sets == 2u && b.ovp_stage == 0u);
++        CHECK(run_cycle(&b) == BmFields); /* post-unlatch refresh ran */
++        /* Unsolicited 0xda reply is ignored. */
++        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmIgnored);
++
++        /* Timeout on step 1 still advances to wait -> step 2 (0xda = 0) so gate is never left latched at 1. */
++        sheng_battmgr_request_ovp_recover(&b);
++        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 1u);
++        sheng_battmgr_timeout(&b);
++        CHECK(b.ovp_result == -60 && sheng_battmgr_ovp_waiting_step2(&b));
++        sheng_battmgr_ovp_step2_ready(&b);
++        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 0u);
++        sheng_battmgr_timeout(&b);
++        CHECK(b.ovp_result == -60 && b.ovp_stage == 0u && !sheng_battmgr_busy(&b));
++        CHECK(run_cycle(&b) == BmFields - 8);
++
++        /* Firmware error reply on step 1 still clears with 0xda = 0 and counts errors cleanly. */
++        ovp_set_result = 5;
++        const uint32_t err0 = b.errors;
++        sheng_battmgr_request_ovp_recover(&b);
++        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 1u);
++        answer(request, reply);
++        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
++        CHECK(b.ovp_result == 5 && b.errors == err0 + 1 && sheng_battmgr_ovp_waiting_step2(&b));
++        sheng_battmgr_ovp_step2_ready(&b);
++        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 0u);
++        answer(request, reply);
++        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
++        CHECK(b.ovp_result == 5 && b.errors == err0 + 2 && b.ovp_stage == 0u);
++        ovp_set_result = 0;
++        run_cycle(&b);
++
++        /* One-shot keyboard 0xe4 USBIN re-arm pulse (0 -> 120 ms -> 1 -> refresh), plus mid-wait cover detach. */
++        sheng_battmgr_init(&b);
++        sheng_battmgr_request_kbd_rearm(&b);
++        CHECK(b.ovp_stage == 0u); /* ignored while keyboard_acked != 1 */
++        sheng_battmgr_keyboard(&b, 1);
++        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 16) == SHENG_BATTMGR_KEYBOARD_PLUGIN && le32(request + 20) == 1u);
++        answer(request, reply);
++        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.keyboard_acked == 1);
++        run_cycle(&b);
++        sheng_battmgr_request_kbd_rearm(&b);
++        CHECK(b.ovp_stage == 4u);
++        CHECK(sheng_battmgr_next(&b, request) == 24 &&
++              le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET &&
++              le32(request + 16) == SHENG_BATTMGR_KEYBOARD_PLUGIN &&
++              le32(request + 20) == 0u);
++        answer(request, reply);
++        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && sheng_battmgr_ovp_waiting_step2(&b));
++        sheng_battmgr_ovp_step2_ready(&b);
++        CHECK(b.ovp_stage == 6u);
++        CHECK(sheng_battmgr_next(&b, request) == 24 &&
++              le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET &&
++              le32(request + 16) == SHENG_BATTMGR_KEYBOARD_PLUGIN &&
++              le32(request + 20) == 1u);
++        answer(request, reply);
++        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.ovp_stage == 0u && b.keyboard_acked == 1);
++        CHECK(run_cycle(&b) == BmFields - 8);
++
++        /* Cover detached during 120 ms wait skips restoring 0xe4=1 and stays detached cleanly. */
++        sheng_battmgr_request_kbd_rearm(&b);
++        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 0u);
++        answer(request, reply);
++        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && sheng_battmgr_ovp_waiting_step2(&b));
++        sheng_battmgr_keyboard(&b, 0);
++        sheng_battmgr_ovp_step2_ready(&b);
++        /* Next request must not re-send 0xe4=1; finishes stage 6 cleanly and moves to read cycle. */
++        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) != SHENG_BATTMGR_OP_BOARD_SET);
++        CHECK(b.ovp_stage == 0u && b.keyboard_acked == 0);
++        sheng_battmgr_timeout(&b);
++        run_cycle(&b);
++    }
++
+     printf("PASS battery manager: %u checks\n", checks);
+     return 0;
+ }
+diff --git a/package/tests/sheng_dp_core_host.c b/package/tests/sheng_dp_core_host.c
+index b8d29f8a..6f92e40e 100644
+--- a/package/tests/sheng_dp_core_host.c
++++ b/package/tests/sheng_dp_core_host.c
+@@ -119,10 +119,18 @@ static void test_altmode_wire(void)
+     CHECK(sheng_dp_altmode_decode(msg, sizeof(msg), &ev) == SHENG_DP_ALT_NOTIFY);
+     CHECK(sheng_dp_altmode_is_dp_active(&ev, &four_lane, &rev) == 0);
+ 
+-    // Truncated USBC_NOTIFY_IND rejected
+-    CHECK(sheng_dp_altmode_decode(msg, 20u, &ev) == SHENG_DP_ALT_IGNORED);
++    // Short USBC_NOTIFY_IND (>= 12 B) must still decode as NOTIFY so ALTMODE_PAN_ACK is sent; < 12 B is ignored.
++    CHECK(sheng_dp_altmode_decode(msg, 11u, &ev) == SHENG_DP_ALT_IGNORED);
++    CHECK(sheng_dp_altmode_decode(msg, 12u, &ev) == SHENG_DP_ALT_NOTIFY);
++    CHECK(ev.port_idx == 0u && ev.orientation == SHENG_DP_ORI_NONE && ev.svid == 0u && ev.hpd_state == 0u);
++    CHECK(sheng_dp_altmode_is_dp_active(&ev, &four_lane, &rev) == 0);
++    msg[12] = 0u; msg[13] = 1u; msg[14] = SHENG_DP_MUX_USB3_ONLY;
++    CHECK(sheng_dp_altmode_decode(msg, 15u, &ev) == SHENG_DP_ALT_NOTIFY);
++    CHECK(ev.orientation == SHENG_DP_ORI_REVERSE && ev.mux_ctrl == SHENG_DP_MUX_USB3_ONLY && ev.hpd_state == 0u);
++    CHECK(sheng_dp_altmode_decode(msg, 20u, &ev) == SHENG_DP_ALT_NOTIFY);
++    CHECK(ev.svid == 0xff01u && ev.hpd_state == 0u && sheng_dp_altmode_is_dp_active(&ev, &four_lane, &rev) == 0);
+ 
+-    // Legacy SC8180X notify fallback
++    // Legacy SC8180X notify fallback (full and short >= 12 B)
+     uint8_t leg[24];
+     memset(leg, 0, sizeof(leg));
+     sheng_dp_put32(leg + 0, 32780u);
+@@ -132,6 +140,8 @@ static void test_altmode_wire(void)
+     CHECK(sheng_dp_altmode_decode(leg, sizeof(leg), &ev) == SHENG_DP_ALT_NOTIFY);
+     CHECK(ev.is_legacy == 1u && ev.svid == 0xff01u && ev.orientation == 1u && ev.hpd_state == 1u);
+     CHECK(sheng_dp_altmode_is_dp_active(&ev, &four_lane, &rev) == 1 && four_lane == 1 && rev == 1);
++    CHECK(sheng_dp_altmode_decode(leg, 13u, &ev) == SHENG_DP_ALT_NOTIFY);
++    CHECK(ev.is_legacy == 1u && ev.orientation == SHENG_DP_ORI_NONE && ev.hpd_state == 0u);
+ }
+ 
+ static void test_mux_planners(void)
+@@ -446,6 +456,108 @@ static void test_phase3_dpu_pipeline_plan(void)
+     CHECK(sheng_dp_dpu_plan_mode(&bad, &plan) == 0);
+ }
+ 
++static void test_phase3_ubwc_sspp_encoding(void)
++{
++    // 1. Fetch config HBB encoding strictly matches ShengDpu9Backend encodeMainlineFetchConfig()
++    CHECK(sheng_dp_ubwc_fetch_config(14u) == (0x87u | (1u << 18)));
++    CHECK(sheng_dp_ubwc_fetch_config(15u) == (0x87u | (2u << 18)));
++    CHECK(sheng_dp_ubwc_fetch_config(16u) == (0x87u | (3u << 18)));
++    CHECK(sheng_dp_ubwc_fetch_config(0u)  == (0x87u | (3u << 18))); // fallback hbb=16
++
++    // 2. Coverage validation for 1920x1080, 2560x1440, 3840x2160 UBWC 4.0 surfaces
++    CHECK(sheng_dp_ubwc_covers(8392704u, 36864u, 7680u, 128u, 1920u, 1080u) == 1);
++    CHECK(sheng_dp_ubwc_covers(14839808u, 94208u, 10240u, 256u, 2560u, 1440u) == 1);
++    CHECK(sheng_dp_ubwc_covers(33316864u, 139264u, 15360u, 256u, 3840u, 2160u) == 1);
++    // Reject bad alignment, insufficient size, or > 64 MiB
++    CHECK(sheng_dp_ubwc_covers(8392704u, 36864u, 7680u + 64u, 128u, 1920u, 1080u) == 0); // pixel_pitch % 256 != 0
++    CHECK(sheng_dp_ubwc_covers(8392704u, 36864u, 7680u, 120u, 1920u, 1080u) == 0);       // flag_pitch % 64 != 0
++    CHECK(sheng_dp_ubwc_covers(8392704u, 4096u + 512u, 7680u, 128u, 1920u, 1080u) == 0); // offset % 4096 != 0
++    CHECK(sheng_dp_ubwc_covers(36864u + 7680u * 1079u, 36864u, 7680u, 128u, 1920u, 1080u) == 0); // short pixel plane
++    CHECK(sheng_dp_ubwc_covers(8392704u, 32768u, 7680u, 128u, 1920u, 1080u) == 0);       // 32768/128=256 < 270 flag rows
++    CHECK(sheng_dp_ubwc_covers((64u << 20) + 4096u, 139264u, 15360u, 256u, 3840u, 2160u) == 0);
++
++    // 3. Single-LM 1920x1080 UBWC 4.0 SSPP registers match internal ShengDpu9Backend bit-for-bit
++    struct ShengDpUbwc uFhd = {1u, 36864u, 7680u, 128u, 8392704u};
++    struct ShengDpSsppFrameRegs r;
++    CHECK(sheng_dp_compute_sspp_frame(0u, 0u, 1920u, 1080u, 1920u, 1080u,
++                                      0x40000000u, 7680u, 0, &uFhd, 15u, 0x87u, &r) == 1);
++    CHECK(r.ubwc_active == 1u);
++    CHECK(r.src_size == ((1080u << 16) | 1920u));
++    CHECK(r.src_img_size == ((1080u << 16) | 1920u));
++    CHECK(r.src_xy == 0u && r.out_xy == 0u);
++    CHECK(r.src0_addr == 0x40000000u + 36864u);
++    CHECK(r.src1_addr == 0u);
++    CHECK(r.src2_addr == 0x40000000u);
++    CHECK(r.src3_addr == 0u);
++    CHECK(r.ystride0 == 7680u && r.ystride1 == 128u);
++    CHECK(r.src_format == 0x800237ffu);
++    CHECK(r.unpack_pattern == 0x03010002u);
++    CHECK(r.ubwc_static_ctrl == (1u << 30));
++    CHECK(r.fetch_config == (0x87u | (2u << 18)));
++    CHECK(r.op_mode == (SHENG_DPU_OP_BWC_EN | SHENG_DPU_OP_PE_OVERRIDE));
++    CHECK(r.pe_req_size == ((1080u << 16) | 1920u));
++
++    // 4. Dual-LM 3840x2160 UBWC 4.0 split (DMA4 left + DMA5 right): both carry full SRC_IMG_SIZE and same plane bases
++    struct ShengDpUbwc u4k = {1u, 139264u, 15360u, 256u, 33316864u};
++    struct ShengDpSsppFrameRegs rL, rR;
++    CHECK(sheng_dp_compute_sspp_frame(0u, 0u, 1920u, 2160u, 3840u, 2160u,
++                                      0x50000000u, 15360u, 0, &u4k, 16u, 0x87u, &rL) == 1);
++    CHECK(sheng_dp_compute_sspp_frame(1920u, 1920u, 1920u, 2160u, 3840u, 2160u,
++                                      0x50000000u, 15360u, 0, &u4k, 16u, 0x87u, &rR) == 1);
++    CHECK(rL.src_size == ((2160u << 16) | 1920u) && rR.src_size == ((2160u << 16) | 1920u));
++    CHECK(rL.src_img_size == ((2160u << 16) | 3840u) && rR.src_img_size == ((2160u << 16) | 3840u));
++    CHECK(rL.src_xy == 0u && rL.out_xy == 0u);
++    CHECK(rR.src_xy == 1920u && rR.out_xy == 1920u);
++    CHECK(rL.src0_addr == 0x50000000u + 139264u && rR.src0_addr == 0x50000000u + 139264u);
++    CHECK(rL.src2_addr == 0x50000000u && rR.src2_addr == 0x50000000u);
++    CHECK(rL.fetch_config == (0x87u | (3u << 18)) && rR.fetch_config == (0x87u | (3u << 18)));
++
++    // 5. Reject zero IOVA or bad UBWC descriptor cleanly
++    CHECK(sheng_dp_compute_sspp_frame(0u, 0u, 1920u, 1080u, 1920u, 1080u,
++                                      0u, 7680u, 0, &uFhd, 16u, 0x87u, &r) == 0);
++    struct ShengDpUbwc uBad = uFhd;
++    uBad.pixel_pitch = 1024u;
++    CHECK(sheng_dp_compute_sspp_frame(0u, 0u, 1920u, 1080u, 1920u, 1080u,
++                                      0x40000000u, 7680u, 0, &uBad, 16u, 0x87u, &r) == 0);
++
++    // 6. Solid-black and linear transitions clear UBWC state and HBB bits
++    CHECK(sheng_dp_compute_sspp_frame(0u, 0u, 1920u, 1080u, 1920u, 1080u,
++                                      0x40000000u, 7680u, 1, &uFhd, 16u, 0x87u | (3u << 18), &r) == 1);
++    CHECK(r.ubwc_active == 0u && r.ubwc_static_ctrl == 0u && r.ystride1 == 0u && r.src2_addr == 0u);
++    CHECK(r.src_format == SHENG_DPU_FMT_BGRA8888 && r.unpack_pattern == SHENG_DPU_UNPACK_BGRA);
++    CHECK(r.op_mode == (SHENG_DPU_OP_PE_OVERRIDE | SHENG_DPU_OP_SOLID_FILL));
++    CHECK(r.fetch_config == 0x87u);
++
++    CHECK(sheng_dp_compute_sspp_frame(0u, 0u, 1920u, 1080u, 1920u, 1080u,
++                                      0x40000000u, 7680u, 0, NULL, 16u, 0x87u, &r) == 1);
++    CHECK(r.ubwc_active == 0u && r.src0_addr == 0x40000000u && r.ystride0 == 7680u);
++    CHECK(r.op_mode == SHENG_DPU_OP_PE_OVERRIDE && r.ubwc_static_ctrl == 0u && r.fetch_config == 0x87u);
++
++    // 7. Status formatter prints external UBWC and PAN handshake telemetry
++    struct ShengDpStatusSnapshot snap;
++    memset(&snap, 0, sizeof(snap));
++    snap.enabled = 1u;
++    snap.dp_level = 3u;
++    snap.pan_en_sent = 1u;
++    snap.pan_en_acked = 1u;
++    snap.pan_en_retries = 2u;
++    snap.pan_rx_count = 3u;
++    snap.pan_ack_sent = 2u;
++    snap.pan_last_op = 0x16u;
++    snap.pan_last_len = 32u;
++    snap.pan_last_res = 0u;
++    snap.dpu_active = 1u;
++    snap.dpu_dual = 1u;
++    snap.dpu_ubwc_active = 1u;
++    snap.dpu_flips = 42u;
++    snap.dpu_ubwc_flips = 40u;
++    snap.dpu_ubwc_errors = 0u;
++    char buf[512];
++    CHECK(sheng_dp_format_status(buf, sizeof(buf), &snap) > 0u);
++    CHECK(strstr(buf, "pan=1/1(r2 rx=3 ack=2 op=0x16:32 rc=0)") != NULL);
++    CHECK(strstr(buf, "dpu active=1 dual=1 ubwc=1 flips=42 uflips=40 uerr=0(0)") != NULL);
++}
++
+ int main(void)
+ {
+     test_altmode_wire();
+@@ -453,6 +565,7 @@ int main(void)
+     test_dpcd_and_edid();
+     test_phase2_link_math_and_training();
+     test_phase3_dpu_pipeline_plan();
++    test_phase3_ubwc_sspp_encoding();
+     printf("PASS sheng_dp_core_host (%d checks)\n", gChecks);
+     return 0;
+ }
+diff --git a/package/tests/sheng_dpu9_backend_host.cpp b/package/tests/sheng_dpu9_backend_host.cpp
+index 7eb5482e..32e4d9ec 100644
+--- a/package/tests/sheng_dpu9_backend_host.cpp
++++ b/package/tests/sheng_dpu9_backend_host.cpp
+@@ -48,6 +48,7 @@ int main() {
+     assert(gDpu9.topo.mixers == 2u && gDpu9.topo.sliceWidth() == 1524u);
+     assert(gDpu9.ubwc.highestBankBit == 15u);
+     assert(native_dpu_ubwc_ready() && native_adreno_dpu_ubwc_ready());
++    assert(native_dpu_ubwc_hbb() == 15u);
+     // Mainline msm_mdss_6x_setup_ubwc(): swizzle=6 | bank_spread=1<<3 | (hbb-13)=2<<4 | macrotile=1<<12
+     assert(mock.mdss[kMdssUbwcStaticReg] == (6u | (1u << 3) | (2u << 4) | (1u << 12)));
+     assert(mock.mdss[kMdssUbwcCtrl2Reg] == 2u);
+@@ -159,9 +160,13 @@ int main() {
+     assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcYstride1] == 0u);
+     assert((mock.mdp[v0 + sm8550_dpu9::kSsppSrcOpMode] & kMdpOpBwcEn) == 0u);
+ 
+-    // Registry + DPUQ slot hooks.
++    // Registry + DPUQ slot hooks (internal slots 0..3 and external DP slots 4..6).
+     native_dpu_set_scanout_slot(0u, 0x930000000ull);
++    native_dpu_set_scanout_slot(4u, 0x950000000ull);
++    native_dpu_set_scanout_slot(6u, 0x960000000ull);
+     assert(native_adreno_is_dpu_scanout_surface(0x930000000ull));
++    assert(native_adreno_is_dpu_scanout_surface(0x950000000ull));
++    assert(native_adreno_is_dpu_scanout_surface(0x960000000ull));
+     assert(!native_adreno_is_dpu_scanout_surface(0x940000000ull));
+     assert(native_adreno_note_ubwc_surface(0x930000000ull, 25067520u, 98304u, 12288u, 192u));
+     void *compOut = nullptr;
+@@ -181,7 +186,11 @@ int main() {
+     native_adreno_clear_ubwc_by_companion(&dummyComp);
+     assert(native_dpu_ubwc_companion_matches(0x931000000ull, &dummyComp, false));
+     native_dpu_set_scanout_slot(0u, 0u);
++    native_dpu_set_scanout_slot(4u, 0u);
++    native_dpu_set_scanout_slot(6u, 0u);
+     assert(!native_adreno_is_dpu_scanout_surface(0x930000000ull));
++    assert(!native_adreno_is_dpu_scanout_surface(0x950000000ull));
++    assert(!native_adreno_is_dpu_scanout_surface(0x960000000ull));
+ 
+     assert(ops->blank(ops->context, true));
+     assert(!ops->scanoutBusy(ops->context, layers[0].surface.first));
+@@ -193,6 +202,7 @@ int main() {
+     mock.hbb = 16u;
+     assert(ops->start(ops->context, 3048u, 2032u, 120u));
+     assert(native_dpu_ubwc_ready());
++    assert(native_dpu_ubwc_hbb() == 16u);
+     assert(mock.mdss[kMdssUbwcStaticReg] == 0x103eu);
+     assert(mock.mdss[kMdssUbwcCtrl2Reg] == 2u);
+     assert(mock.mdss[kMdssUbwcPredModeReg] == 1u);
+diff --git a/porting.toml b/porting.toml
+index ce800f20..330b2443 100644
+--- a/porting.toml
++++ b/porting.toml
+@@ -182,6 +182,13 @@ revision = "abfc6515f41bd86db9f3dd34ba9b4d2a3d6b6fef"
+ command = "python3 tomllib check on board.toml && python3 scripts/check-sensors-fastrpc-host.py"
+ result = "Expanded owned_memory_outside_reserved from 0xd0000000:0x11000 to 0xd0000000:0x70000 (16 KiB-aligned within the 76.94 MiB conventional low-DRAM gap 0xd0000000..0xd4d00000) to provide dedicated <4 GiB DMA windows for ShengFastRpc metadata (0xd0020000, 16 KiB) and listener heap (0xd0030000, 256 KiB)."
+ 
++[[area.evidence]]
++kind = "host"
++reference = "board.toml"
++revision = "2b4662bca3615c412d73f565cc78d0d57639986e"
++command = "python3 scripts/check-sheng-dp-host.py && python3 tomllib kernel_args length check (930 bytes < 1000)"
++result = "Enabled dp=3 in macos-27.3-26C5035r kernel_args (930 B < 1000 B) for USB-C DisplayPort Alt-Mode external display with DPU 9.0 UBWC 4.0 and INTF_0 VSync IRQ; host-verified only, awaiting on-device external monitor verification."
++
+ [[area]]
+ id = "firmware"
+ status = "implemented"
+@@ -637,6 +644,27 @@ revision = "b8f7588ab42aa3091fb82bbe8672723c96f06ebc"
+ command = "fastboot boot ci-51027095063/boot-8gb.img && ssh sysctl -n kern.unixnu_als_diag && ioreg -r -c ShengAlsHidService && log show WindowServer commitBrightness"
+ result = "Deferred CurrentLux publication until the first live QSH sample and verified end-to-end auto-brightness on sheng 8GB: als st=6 rx=21 err=0 smp=8 mlux=64000, als-hid in=8 tx=8 cp=7 lux=64 CurrentLux=64, WindowServer commitBrightness ambient lux=62 -> sdr=81.42 nits (DBV 1449..1452), smooth shading/brightening transitions confirmed live."
+ 
++[[area.evidence]]
++kind = "host"
++reference = "package/ShengExternalDisplay.cpp"
++revision = "2b4662bca3615c412d73f565cc78d0d57639986e"
++command = "python3 scripts/check-sheng-dp-host.py && python3 scripts/check-log-formats.py && clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined package/tests/sheng_dpu9_backend_host.cpp"
++result = "Implemented external DisplayPort DPU 9.0 UBWC 4.0 direct scanout on DMA4/DMA5 strictly aligned with internal ShengDpu9Backend: exported native_dpu_ubwc_hbb(), added pure-C UBWC coverage/SSPP encoder (SRC_IMG_SIZE, SRC0/SRC2 flag+pixel planes, YSTRIDE0/1, WZYX unpack, UBWC_STATIC_CTRL RGB 4.0, FETCH_CONFIG HBB, SW_PIX_EXT, W1C error observation/clear, clean linear reset on stop/transition) in ShengDpCore.h and ShengDp.cpp, wired UBWC companion lookup/staleness/lifetime and DPU scanout slot 4..6 registration in ShengExternalDisplay.cpp, and enabled dp=3 in macOS board.toml. All host ASan/UBSan tests PASS (sheng_dp_core_host 258 checks C11+C++17, sheng_dpu9_backend_host PASS, 160 IOLog checks PASS); awaiting on-device verification."
++
++[[area.evidence]]
++kind = "host"
++reference = "package/ShengDp.cpp"
++revision = "b80f7aafe27e569cfaceb6970198f8c3ed23dd96"
++command = "python3 scripts/check-sheng-dp-host.py && python3 scripts/check-battery-host.py && python3 scripts/check-log-formats.py"
++result = "Fixed USB-C AltMode PAN handshake ordering and decode resilience: schedule ALTMODE_PAN_EN at 200 ms after PMIC_RTR_ADSP_APPS opens (before UCSI PPM_RESET at 1500 ms) with bounded 1 s retry until ACK, decode short >=12 B USBC_NOTIFY_IND and legacy SC8180X notices so ALTMODE_PAN_ACK is never skipped, cache early AltMode events arriving before sheng_dp_probe(), re-trigger PAN enable on kern.unixnu_dp_ctrl=1 when unacked, and export pan= handshake counters in kern.unixnu_dp_status. Host ASan/UBSan tests PASS (268 C11+C++17 DP checks, 17248 battery checks, 162 IOLog checks); awaiting on-device single-cable USB-C monitor verification."
++
++[[area.evidence]]
++kind = "device"
++reference = "package/ShengDp.cpp"
++revision = "1084014faab8c203d7e0c249ec79afd9c81867d5"
++command = "fastboot boot ci-51066557474/boot-8gb.img && ssh sysctl -n kern.unixnu_dp_status && sysctl -n kern.unixnu_charger_diag"
++result = "Verified live on sheng 8GB: ALTMODE_PAN_EN acked on first try (pan=1/1 r0 op=0x15:16) and UCSI reached Ready (st=9 ver=110); single-cable powered USB-C DP monitor reported stat=0x202b0000 (PD Consumer, Partner=DFP, AltMode=0, QcomDwc3Xdci Disconnected/OnBus=No). Added guarded 1-shot UCSI SET_UOR(DFP) after 2 s when PD partner stays DFP with no USB host enumeration so ADSP initiates DP Alt-Mode SVDM discovery, plus pan rc= result telemetry."
++
+ [[area]]
+ id = "input"
+ status = "implemented"
+@@ -1420,6 +1448,27 @@ revision = "1b09355ba2d2ddff138573d483cca2ad27b5903f"
+ command = "python3 tomllib check on board.toml && python3 -m py_compile scripts/build-gop-legacy-display-27.py"
+ result = "Expanded owned_memory_outside_reserved to 0xd0000000:0x70000 and added ShengAlsHidService build rules in build-gop-legacy-display-27.py; USB stacks unchanged."
+ 
++[[area.evidence]]
++kind = "host"
++reference = "board.toml"
++revision = "2b4662bca3615c412d73f565cc78d0d57639986e"
++command = "python3 scripts/check-sheng-dp-host.py && python3 tomllib check on board.toml"
++result = "Enabled dp=3 in macos-27.3-26C5035r kernel_args (930 of 1000 bytes) for USB-C DisplayPort Alt-Mode (PMIC GLINK owner 32780, FSA4480/PS5169/QMP combo mux coordination); USB host/device stacks remain unchanged when no DP Alt-Mode sink is attached."
++
++[[area.evidence]]
++kind = "host"
++reference = "package/ShengBattery.cpp"
++revision = "b80f7aafe27e569cfaceb6970198f8c3ed23dd96"
++command = "python3 scripts/check-battery-host.py && python3 scripts/check-sheng-dp-host.py && python3 scripts/check-log-formats.py"
++result = "Deferred UCSI PPM_RESET default delay to 1500 ms (overridable via ucsi-delay) and ordered PMIC GLINK AltMode PAN enable at 200 ms with 1 s ACK retry and wake/control re-enable so ADSP Type-C PD/AltMode bring-up settles before UCSI reset; host contract and ASan/UBSan suites PASS."
++
++[[area.evidence]]
++kind = "device"
++reference = "package/ShengBattery.cpp"
++revision = "1084014faab8c203d7e0c249ec79afd9c81867d5"
++command = "python3 scripts/check-battery-host.py && python3 scripts/check-sheng-dp-host.py && python3 scripts/check-log-formats.py"
++result = "On live sheng 8GB with powered USB-C monitor, UCSI reported stat=0x202b0000 (PD Consumer, Partner=DFP) with QcomDwc3Xdci Disconnected/OnBus=No; added 2 s-delayed guarded UCSI SET_UOR(DFP) in ShengBattery.cpp (skipped when QcomDwc3Xdci is enumerated by a USB host such as a Mac) to enable DP Alt-Mode DR_SWAP."
++
+ [[area]]
+ id = "network"
+ status = "implemented"
+@@ -1811,6 +1860,20 @@ revision = "401699a241c86d0bc0443a1d3c841bd666fca9b6"
+ command = "python3 scripts/check-charge-thermal-host.py && python3 scripts/check-battery-host.py && python3 scripts/check-charger-auth-host.py && python3 scripts/check-thermal-policy-host.py && python3 scripts/check-thermal-level-host.py && python3 scripts/check-power-policy-host.py && python3 scripts/check-log-formats.py"
+ result = "Implemented PMK8550 ADC5_GEN3 board thermistor reader (ShengAdc5Gen3.h: quiet/cpu/wifi/charger0/usb 100k NTCs with adcmap7_100k), official Xiaomi sheng VIRTUAL-SENSOR, 12-step [MONITOR-BAT], incremental PID [SIC-BAT] across NORMAL/CHG-ONLY/TGAME profiles, pack JEITA & USB-C NTC safety backstops, ADSP OP_BATTERY_SET (0x31) prop 10/12 writes, 2 s AC-only sleep-aware thermal loop, dynamic charging refresh cadence, and skin/battery thermal bypass v2; all host ASan/UBSan suites PASS (227 charge-thermal + 16762 battery + 8441/44 power-policy + 160 literal IOLog checks)."
+ 
++[[area.evidence]]
++kind = "host"
++reference = "package/ShengBattmgr.c"
++revision = "b80f7aafe27e569cfaceb6970198f8c3ed23dd96"
++command = "python3 scripts/check-battery-host.py && python3 scripts/check-charge-thermal-host.py && python3 scripts/check-charger-auth-host.py"
++result = "Added one-shot two-step SC8581 OVPGATE unlatch state machine (OP_BOARD_SET 0xda: 1 -> 120 ms -> 0 -> refresh) in ShengBattmgr and ShengBattery triggered when the keyboard cover is attached while UsbOnline==0 and UsbVoltage<2000 mV (once after channel settle and once per new UCSI cable generation), preventing VBUS/WPCGATE lockout with powered USB-C monitors; 17248 battmgr checks (+25 ShengBattery contract checks) PASS."
++
++[[area.evidence]]
++kind = "device"
++reference = "package/ShengBattmgr.c"
++revision = "1084014faab8c203d7e0c249ec79afd9c81867d5"
++command = "python3 scripts/check-battery-host.py && python3 scripts/check-charge-thermal-host.py"
++result = "On live sheng 8GB with keyboard cover attached, 0xda OVPGATE unlatch raised monitor VBUS from 0 mV to 4981 mV while UsbOnline remained 0 until cover 0xe4 toggled 0 -> 1 (after which charging stayed active at 4985 mV / 1109 mA with cover re-attached). Added proactive unplug 0xda unlatch and bounded 1-shot 0xe4 re-arm (0 -> 120 ms -> 1) when UCSI connected with VBUS>=3.5 V and UsbOnline==0; all host tests PASS."
++
+ [[area]]
+ id = "packaging"
+ status = "implemented"
+@@ -2119,6 +2182,13 @@ revision = "abfc6515f41bd86db9f3dd34ba9b4d2a3d6b6fef"
+ command = "python3 tomllib check on board.toml"
+ result = "Expanded owned_memory_outside_reserved to 0xd0000000:0x70000 in board.toml for FastRPC low-DRAM buffers; packaging layout and CI defaults unchanged."
+ 
++[[area.evidence]]
++kind = "host"
++reference = "board.toml"
++revision = "2b4662bca3615c412d73f565cc78d0d57639986e"
++command = "python3 scripts/check-sheng-dp-host.py && python3 tomllib check on board.toml"
++result = "Enabled dp=3 in macos-27.3-26C5035r kernel_args (930 of 1000 bytes) for external DisplayPort UBWC 4.0 scanout; iPadOS overrides and packaging layout unchanged."
++
+ [[area]]
+ id = "diagnostics"
+ status = "implemented"
+@@ -2474,6 +2544,27 @@ revision = "b8f7588ab42aa3091fb82bbe8672723c96f06ebc"
+ command = "python3 scripts/check-qrtr-host.py && python3 scripts/check-qsh-als-host.py && python3 scripts/check-sensors-fastrpc-host.py && python3 scripts/check-log-formats.py"
+ result = "Extended read-only kern.unixnu_als_diag with als-ev, als-pkt, fastrpc-miss, and qrtr res (RESUME_TX count) using a heap-allocated 2304 B buffer; verified live on sheng 8GB (CI 51027095063) and all host suites PASS."
+ 
++[[area.evidence]]
++kind = "host"
++reference = "package/tests/sheng_dp_core_host.c"
++revision = "2b4662bca3615c412d73f565cc78d0d57639986e"
++command = "python3 scripts/check-sheng-dp-host.py && clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined package/tests/sheng_dpu9_backend_host.cpp"
++result = "Expanded sheng_dp_core_host.c (258 checks C11+C++17), sheng_dpu9_backend_host.cpp, and check-sheng-dp-host.py to cover external DP UBWC 4.0 SSPP encoding (single/dual-LM), HBB fetch config, coverage bounds, scanout slots 4..6, and dp_status UBWC telemetry (ubwc/uflips/uerr); all ASan/UBSan suites PASS."
++
++[[area.evidence]]
++kind = "host"
++reference = "package/BootDiagExport.c"
++revision = "b80f7aafe27e569cfaceb6970198f8c3ed23dd96"
++command = "python3 scripts/check-sheng-dp-host.py && python3 scripts/check-battery-host.py && python3 scripts/check-log-formats.py"
++result = "Extended read-only kern.unixnu_charger_diag with live usb-ucsi telemetry from weak_import native_usb_stats[54] and expanded host tests (sheng_dp_core_host.c 268 checks for short AltMode notices and pan= telemetry; battmgr_host.c 17248 checks for 0xda OVPGATE unlatch normal/timeout/error paths); all ASan/UBSan suites PASS."
++
++[[area.evidence]]
++kind = "host"
++reference = "package/tests/battmgr_host.c"
++revision = "1084014faab8c203d7e0c249ec79afd9c81867d5"
++command = "python3 scripts/check-battery-host.py && python3 scripts/check-sheng-dp-host.py && python3 scripts/check-log-formats.py"
++result = "Expanded battmgr_host.c with one-shot keyboard 0xe4 re-arm and mid-wait detach regressions, and updated sheng_dp_core_host.c for pan rc= telemetry; all ASan/UBSan suites PASS."
++
+ [[area]]
+ id = "arm64e-os"
+ status = "planned"
+diff --git a/scripts/check-sheng-dp-host.py b/scripts/check-sheng-dp-host.py
+index 219b757b..7322ce10 100644
+--- a/scripts/check-sheng-dp-host.py
++++ b/scripts/check-sheng-dp-host.py
+@@ -94,7 +94,13 @@
+     'sheng_dp_dpu_plan_mode',
+     'sheng_dp_dpu_start',
+     'sheng_dp_dpu_flip',
++    'sheng_dp_dpu_flip_ubwc',
+     'sheng_dp_dpu_stop',
++    'sheng_dp_compute_sspp_frame',
++    'dpDpuResetUbwcPipe',
++    'dpDpuObserveUbwcErrors',
++    'native_dpu_ubwc_ready',
++    'native_dpu_ubwc_hbb',
+     'sheng_dp_dpu_is_active',
+     'sheng_dp_is_active',
+     'sheng_dp_sleep_quiesce',
+@@ -148,9 +154,18 @@
+     'sheng_display_standby_wait_awake',
+     'sheng_system_sleeping',
+     'dispClockReady',
++    'native_dpu_ubwc_ready',
++    'native_dpu_set_scanout_slot',
++    'native_dpu_retain_ubwc_companion',
++    'native_dpu_ubwc_companion_matches',
++    'sheng_dp_ubwc_covers',
++    'sheng_dp_dpu_flip_ubwc',
+ ):
+     if marker not in ext_src:
+         raise SystemExit(f'FAIL: ShengExternalDisplay.cpp missing {marker!r}')
++board_toml = (ROOT / 'board.toml').read_text()
++if '"dp=3"' not in board_toml:
++    raise SystemExit('FAIL: board.toml macOS kernel_args missing "dp=3"')
+ cancel_fn = ext_src[ext_src.index('bool cancelSwapsAfterTimeout()'):ext_src.index('IOReturn collectCompletionReports(')]
+ if 'return false;' not in cancel_fn or 'return true;' in cancel_fn:
+     raise SystemExit('FAIL: ShengExternalDisplay::cancelSwapsAfterTimeout() (macOS are_timings_enabled) must return false')
