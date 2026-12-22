@@ -1,18 +1,27 @@
 name: CMP macOS kernel (upstream new baseline)
 
-# One-shot comparison build: upstream device ad4d376 + core e4092bb on macos-26
-# (Apple clang + Xcode SDK), kernel only, artifact uploaded for section-size
-# comparison against the NAS Linux CLT build of the same pins + local patches.
+# Clean Apple Clang baseline build of native 16 KiB macOS 27.3 (26C5035r)
+# matching UniXNU @ 6281515 + UniXNU-sheng @ 70a7880 with this tablet's
+# minimal identity overrides only:
+#   - GPT partition label: "userdata" -> "macos" (device/drivers/ShengUfs/RootLayout.h)
+#   - Owner Data volume UUID: 5F328FD5-CD58-4C1B-97E3-CB2FC3075516
+#   - Owner root-policies.bin (d2981800...) + trusted-key.bin (52285331...)
+# Keeps upstream Apple Clang defaults; NO Linux/extreme-opt patches, NO cmp-patches.
 
 on:
   workflow_dispatch:
     inputs:
       device_ref:
         type: string
-        default: ad4d376082d9eb7237431e14a345ae436729ea3d
+        default: 70a78800ec3b7a0231007179ac9b112768b72d94
       core_ref:
         type: string
-        default: e4092bbb646f4e45859112a062261f4e18fdecae
+        default: 62815157e9bd44a910fa8c727ad0f631d834796f
+      policy_mode:
+        description: "Root policy inputs: owner (inputs/root-policies.bin d2981800) or upstream (UniXNU-sheng 896b3246)"
+        type: choice
+        options: ["owner", "upstream"]
+        default: "owner"
 
 permissions:
   contents: read
@@ -26,6 +35,11 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: 1
       GITHUB_TOKEN: ${{ github.token }}
     steps:
+      - name: Check out build inputs
+        uses: actions/checkout@v4
+        with:
+          path: build
+
       - name: Check out device sources
         uses: actions/checkout@v4
         with:
@@ -33,6 +47,7 @@ jobs:
           ref: ${{ inputs.device_ref }}
           path: device
           submodules: recursive
+
       - name: Check out core sources
         uses: actions/checkout@v4
         with:
@@ -40,9 +55,11 @@ jobs:
           ref: ${{ inputs.core_ref }}
           path: UniXNU
           submodules: recursive
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
+
       - name: Select Xcode
         run: |
           XCODE_DEV=""
@@ -60,84 +77,163 @@ jobs:
           echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun clang --version
+
       - name: Install build tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd glslang shaderc spirv-tools blacktop/tap/ipsw
-          rustup toolchain install 1.98.0 --profile minimal --component rust-src || true
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw
           BISON_PREFIX=$(brew --prefix bison)
-          { echo "$HOME/.cargo/bin"; echo "$BISON_PREFIX/bin"; } >> "$GITHUB_PATH"
-          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
-          mkdir -p "$TOOLCHAIN_DIR"
-          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"; done
-          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
-          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
-          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
-          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
-      - name: Check out NativeMetal sources
-        uses: actions/checkout@v4
-        with:
-          repository: UniXNU/NativeMetal
-          ref: main
-          path: NativeMetal
-      - name: Check out firmware sources
-        uses: actions/checkout@v4
-        with:
-          repository: UniXNU/uefi-sheng
-          ref: 4e782bdcb040f3e5b1754b7f11f28a75e1a98871
-          path: uefi-sheng
-          submodules: false
-      - name: Check out this repository (for cmp-patches)
-        uses: actions/checkout@v4
-        with:
-          path: cmp-repo
-      - name: Inject merged XNU patches (upstream context fixes)
+          # Keep Homebrew llvm/lld OFF PATH so Xcode Apple Clang compiles XNU/macOS cleanly.
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src || true
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                   mformat mcopy ipsw unifdef zstd; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: Apply minimal tablet identity (macos label, Data UUID, policy key)
+        env:
+          POLICY_MODE: ${{ inputs.policy_mode }}
         run: |
-          cp cmp-repo/cmp-patches/zzyf-sheng-amp-merged.patch device/patches/xnu-12377/zzyf-sheng-amp.patch
-          cp cmp-repo/cmp-patches/zzzz-sheng-ipados27-bringup-merged.patch device/patches/xnu-12377/zzzz-sheng-ipados27-bringup.patch
-          cp cmp-repo/cmp-patches/sheng-startup-failure-log-merged.patch device/patches/xnu-12377/sheng-startup-failure-log.patch
-          cp cmp-repo/cmp-patches/native-non-cprotect-compat-fixed.patch UniXNU/patches/xnu-12377/native-non-cprotect-compat.patch
-      - name: Prepare and build kernel
+          python3 - <<'PYTHON'
+          import hashlib
+          import json
+          import os
+          import struct
+          from pathlib import Path
+
+          device = Path('device')
+          inputs = Path('build/inputs')
+
+          # 1. Select GPT partition label "macos" instead of upstream "userdata"
+          layout = device / 'drivers/ShengUfs/RootLayout.h'
+          text = layout.read_text(encoding='utf-8')
+          old_label = 'static const char wanted[] = "userdata";'
+          new_label = 'static const char wanted[] = "macos";'
+          if text.count(old_label) != 1:
+              raise SystemExit(f'{layout}: expected 1 {old_label!r}, found {text.count(old_label)}')
+          layout.write_text(text.replace(old_label, new_label, 1), encoding='utf-8')
+          print(f'{layout}: switched GPT label to "macos"')
+
+          # 2. Verify native 16 KiB pages and set owner Data volume UUID
+          cfg = device / 'configs/sheng_macos_defconfig'
+          cfg_text = cfg.read_text(encoding='utf-8')
+          if 'CONFIG_XNU_ARM64_16K_PAGES=y' not in cfg_text:
+              raise SystemExit(f'{cfg}: missing CONFIG_XNU_ARM64_16K_PAGES=y')
+          old_uuid = 'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="79157BD4-6A8C-45D6-A0EB-11FEA89BDE46"'
+          new_uuid = 'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="5F328FD5-CD58-4C1B-97E3-CB2FC3075516"'
+          if cfg_text.count(old_uuid) != 1:
+              raise SystemExit(f'{cfg}: expected 1 baseline UUID, found {cfg_text.count(old_uuid)}')
+          cfg.write_text(cfg_text.replace(old_uuid, new_uuid, 1), encoding='utf-8')
+          print(f'{cfg}: confirmed 16K pages and set Data UUID 5F328FD5-CD58-4C1B-97E3-CB2FC3075516')
+
+          # 3. Install owner root policy headers and trusted key (default) or keep upstream
+          mode = os.environ['POLICY_MODE']
+          if mode == 'owner':
+              bundle = (inputs / 'root-policies.bin').read_bytes()
+              key = (inputs / 'trusted-key.bin').read_bytes()
+              if struct.unpack_from('<8sQQQ', bundle) != (b'VROOTB01', 1, 3, len(bundle)):
+                  raise SystemExit('Expected exactly three verified root headers in root-policies.bin')
+              digest = hashlib.sha256(key).digest()
+              if len(key) != 395 or key[:8] != b'VROOTKEY':
+                  raise SystemExit('Invalid trusted-key.bin')
+              policies = device / 'scripts/policies/macos-27.3-26C5035r'
+              for index, name in enumerate(('OS', 'SystemOS', 'App')):
+                  directory = policies / name
+                  evidence = directory / 'verification.json'
+                  record = json.loads(evidence.read_text(encoding='utf-8'))
+                  offset, size = struct.unpack_from('<QQ', bundle, 32 + 16 * index)
+                  header = bundle[offset:offset + size]
+                  if size != 544 or header[56:88].hex() != record['image_sha256'] or header[120:152] != digest:
+                      raise SystemExit(f'{name}: signed header mismatch')
+                  payload = bytes.fromhex('3031300d060960864801650304020105000420') + hashlib.sha256(header[:160]).digest()
+                  expected = b'\0\1' + b'\xff' * (384 - len(payload) - 3) + b'\0' + payload
+                  sig = pow(int.from_bytes(header[160:], 'big'), int.from_bytes(key[392:], 'big'),
+                            int.from_bytes(key[8:392], 'big')).to_bytes(384, 'big')
+                  if sig != expected:
+                      raise SystemExit(f'{name}: invalid RSA-3072 signature')
+                  (directory / 'manifest.header.bin').write_bytes(header)
+                  (directory / 'trusted-key.bin').write_bytes(key)
+                  record['trusted_key_sha256'] = digest.hex()
+                  evidence.write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
+              print(f'Installed owner root-policies.bin sha256={hashlib.sha256(bundle).hexdigest()} key_sha256={digest.hex()}')
+          else:
+              print('Keeping upstream UniXNU-sheng root policy headers and trusted key')
+          PYTHON
+          echo "--- git diff (device) ---"
+          git -C device diff --stat
+          git -C device/drivers/ShengUfs diff RootLayout.h
+          echo "--- device/core pins ---"
+          echo "core=$(git -C UniXNU rev-parse HEAD)"
+          echo "device=$(git -C device rev-parse HEAD)"
+
+      - name: Prepare and build clean baseline kernel
         working-directory: UniXNU
         env:
           UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
         run: |
           ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
           ./unixnu fetch --os macos-27
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          for d in $(find . -type d -name fakeroot); do mkdir -p "$d/usr/include"; cp -R "$SDK/usr/include/c++" "$d/usr/include/" || true; done
-          UNIXNU_LAB_PASSWORD=cmp-local-only python3 ../device/scripts/prepare-macos-install.py --reuse-policies
-          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/../NativeMetal" >> "$GITHUB_ENV"
-      - name: Stage libc++ headers into fakeroot (late)
-        run: |
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          for d in $(find . -type d -name fakeroot); do mkdir -p "$d/usr/include"; cp -R "$SDK/usr/include/c++" "$d/usr/include/" || true; echo "staged c++ into $d"; ls "$d/usr/include/c++/v1/cstddef"; done
-      - name: Build images (upstream package flow)
-        working-directory: device
-        env:
-          UNIXNU_ALLOW_MISSING_FIRMWARE: "1"
-        run: |
-          scripts/package.sh --os macos-27 --page-size 16k --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng
-      - name: Measure sections
+          python3 ../device/scripts/extract-files.py --device ../device
+          python3 ../device/drivers/Ath12kWifi/tools/fetch-sources.py
+          ./unixnu build kernel --os macos-27
+
+      - name: Measure sections and verify outputs
         if: always()
+        env:
+          POLICY_MODE: ${{ inputs.policy_mode }}
         run: |
-          K=$(find UniXNU/out -name kernel.macho | head -n 1)
-          echo "kernel=$K"
-          if [ -n "$K" ]; then
-            ls -l "$K"; shasum -a 256 "$K"
-            xcrun otool -l "$K" | grep -A4 -E "segname (__PRELINK_TEXT|__PRELINK_INFO|__TEXT|__DATA|__LINKEDIT)" || true
-            xcrun nm -gU "$K" > kernel-symbols.txt || true
-            wc -l kernel-symbols.txt || true
+          mkdir -p artifacts
+          TARGET="UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          K="$TARGET/kernel/kernel.macho"
+          if [ ! -f "$K" ]; then
+            K=$(find UniXNU/out -name kernel.macho | head -n 1 || true)
           fi
-      - name: Upload kernel artifact
+          echo "kernel=${K:-MISSING}"
+          if [ -n "$K" ] && [ -f "$K" ]; then
+            cp "$K" artifacts/kernel.macho
+            [ -f "$TARGET/kernel/kernel.json" ] && cp "$TARGET/kernel/kernel.json" artifacts/
+            VROOT="$TARGET/tree/build/sheng-source-storage/root-policies.bin"
+            if [ -f "$VROOT" ]; then
+              cp "$VROOT" artifacts/kernel.macho.vroot
+              if [ "$POLICY_MODE" = "owner" ]; then
+                cmp build/inputs/root-policies.bin "$VROOT" && echo "PASS: root-policies.bin matches owner inputs"
+              fi
+            fi
+            {
+              echo "core_ref=$(git -C UniXNU rev-parse HEAD)"
+              echo "device_ref=$(git -C device rev-parse HEAD)"
+              echo "policy_mode=$POLICY_MODE"
+              xcodebuild -version
+              xcrun --sdk iphoneos --show-sdk-version
+              xcrun clang --version
+              echo "---"
+              ls -la artifacts/kernel.macho
+              shasum -a 256 artifacts/kernel.macho
+              [ -f artifacts/kernel.macho.vroot ] && shasum -a 256 artifacts/kernel.macho.vroot
+              echo "--- size -m ---"
+              xcrun size -m "$K" || true
+              echo "--- key segments ---"
+              xcrun otool -l "$K" | grep -A4 -E "segname (__PRELINK_TEXT|__PRELINK_INFO|__TEXT|__DATA|__DATA_CONST|__LINKEDIT|__BOOTDATA)" || true
+            } | tee artifacts/sections.txt
+            xcrun otool -l "$K" > artifacts/otool-load-commands.txt || true
+            xcrun nm -gU "$K" > artifacts/kernel-symbols.txt || true
+            wc -l artifacts/kernel-symbols.txt || true
+            (cd artifacts && shasum -a 256 kernel.macho $( [ -f kernel.macho.vroot ] && echo kernel.macho.vroot )) > artifacts/SHA256SUMS.txt
+          fi
+
+      - name: Upload baseline kernel artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-macos-cmp-${{ github.run_id }}
+          name: kernel-macos-apple-clang-6281515-70a7880-${{ github.run_id }}
           path: |
-            UniXNU/out/**/kernel.macho
-            kernel-symbols.txt
+            artifacts/*
             UniXNU/out/**/logs/*.log
           if-no-files-found: warn
           retention-days: 14
