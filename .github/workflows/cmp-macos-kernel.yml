@@ -1,4 +1,4 @@
-name: CMP macOS kernel (upstream new baseline)
+name: GPU undervolt macOS kernel (6281515 + 70a7880)
 
 # Clean Apple Clang baseline build of native 16 KiB macOS 27.3 (26C5035r)
 # matching UniXNU @ 6281515 + UniXNU-sheng @ 70a7880 with this tablet's
@@ -172,6 +172,12 @@ jobs:
           echo "core=$(git -C UniXNU rev-parse HEAD)"
           echo "device=$(git -C device rev-parse HEAD)"
 
+      - name: Apply boot-arg-gated GPU undervolt patch (guv=0..5)
+        run: |
+          git -C device apply --check ../build/gpu-uv/gpu-uv-70a7880.patch
+          git -C device apply ../build/gpu-uv/gpu-uv-70a7880.patch
+          git -C device diff --stat
+
       - name: Prepare and build clean baseline kernel
         working-directory: UniXNU
         env:
@@ -231,7 +237,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-macos-apple-clang-6281515-70a7880-${{ github.run_id }}
+          name: kernel-macos-gpu-uv-6281515-70a7880-${{ github.run_id }}
           path: |
             artifacts/*
             UniXNU/out/**/logs/*.log
