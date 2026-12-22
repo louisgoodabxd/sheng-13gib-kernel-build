@@ -1,0 +1,71 @@
+--- a/QcomDwc3.cpp
++++ b/QcomDwc3.cpp
+@@ -561,7 +561,7 @@
+         // dwc3_core_setup_global_control keeps the power down scale the hardware resets to when there is no suspend clock.
+         const uint32_t gctl = read(0x110);
+         fields[1] = gctl >> 19;
+-        write(0x110, (gctl & ~(3u << 12)) | 2u << 12);
++        write(0x110, (gctl & ~(3u << 12)) | (2u << 12) | 1u);
+         // dwc3_gadget_setup_nump: RAM2 bytes less 24 for the event overhead and 16 per setup, in 1 KiB packets, at most 16.
+         const uint32_t hw0 = read(0x140), hw6 = read(0x158), hw7 = read(0x15c);
+         const uint32_t mdwidth = ((hw0 >> 8) & 0xffu) | ((hw6 >> 8) & 3u) << 8;
+@@ -637,8 +637,16 @@
+     if (!mapRegion(window, kAppleWindow, 0x1000)) {stage(-8); return false;}
+     const uint32_t id = window.va[0x120 / 4];
+     native_usb_stats[1] = id;
++    const uint32_t signature = id & 0xffff0000u;
++    const bool recognized = signature == 0x55330000u || signature == 0x33310000u || signature == 0x33320000u;
++    if (recognized) {
++        // The stock Sheng DT requests snps,disable-clk-gating.
++        volatile uint32_t &gctl = window.va[0x110 / 4];
++        gctl = gctl | 1u;  // GCTL.DSBLCLKGTNG
++        barrier();
++    }
+     window.map->release();
+-    if ((id & 0xffff0000u) != 0x55330000u && (id & 0xffff0000u) != 0x33310000u && (id & 0xffff0000u) != 0x33320000u) {stage(-9); return false;}
++    if (!recognized) {stage(-9); return false;}
+     stage(9);
+     return true;
+ }
+@@ -711,15 +719,15 @@
+     IOSleep(100);
+     *gctl = *gctl & ~(1u << 11);
+     barrier();
+-    *gctl = (*gctl & ~(3u << 12)) | (role == kRoleHost ? 1u : 2u) << 12;
+-    barrier();
+-    // snps,dis_u2_susphy_quirk, snps,dis_enblslpm_quirk, as in the device reset.
+-    gGlobals.va[0x200 / 4] = gGlobals.va[0x200 / 4] & ~(1u << 6 | 1u << 8);
+-    gGlobals.va[0x2c0 / 4] = gGlobals.va[0x2c0 / 4] & ~(1u << 17);
++    // dwc3_set_prtcap clears both PHY suspend bits before changing the port role.
++    gGlobals.va[0x200 / 4] &= ~(1u << 6 | 1u << 8);
++    gGlobals.va[0x2c0 / 4] &= ~(1u << 17);
++    barrier();
++    if (!repeater(false, role == kRoleHost)) IOLog("qcom-dwc3: repeater mode write failed: %d\n", role);
++    *gctl = (*gctl & ~(3u << 12)) | ((role == kRoleHost ? 1u : 2u) << 12) | 1u;
+     barrier();
+     gCoreRole = role;
+     gDeviceStackAllowed = role == kRoleDevice;
+-    repeater(false, role == kRoleHost);
+ }
+ // qmp_combo_typec_switch_set and ps5169: the lanes follow the plug. The GPIO means something once a cable is in.
+ void followOrientation() {
+@@ -777,8 +785,19 @@
+ }
+ void hostStats() {
+     if (gCoreRole != kRoleHost) return;
++    native_usb_stats[17] = gGlobals.va[0x110 / 4];
+     const uint32_t cap = gXhciRegs.va[0];
+     const volatile uint32_t *op = gXhciRegs.va + (cap & 0xffu) / 4;
++    // Sample a newly latched transaction fault. 0x400 alone is not a fault.
++    static uint32_t previousFault;
++    const volatile uint32_t *cb = gSmmu.va + (gSmmuPages + gSmmuBank) * 1024;
++    const uint32_t fsr = cb[0x58 / 4];
++    const uint32_t faults = fsr & 0xc00001feu;
++    if (faults && fsr != previousFault) {
++        IOLog("qcom-dwc3: xHCI DMA fsr=%x far=%08x:%08x syndrome=%x\n",
++              fsr, cb[0x64 / 4], cb[0x60 / 4], cb[0x68 / 4]);
++    }
++    previousFault = fsr;
+     native_usb_stats[47] = op[0]; native_usb_stats[48] = op[1];
+     native_usb_stats[49] = op[0x400 / 4]; native_usb_stats[50] = op[0x410 / 4];
+     native_usb_stats[51] = gXhciRegs.va[1];

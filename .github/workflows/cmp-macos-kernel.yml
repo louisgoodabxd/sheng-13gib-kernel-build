@@ -1,4 +1,4 @@
-name: GPU undervolt macOS kernel (6281515 + 70a7880)
+name: Latest sheng macOS kernel (484b8a6 + 2b4662b + USB + GPU-UV)
 
 # Clean Apple Clang baseline build of native 16 KiB macOS 27.3 (26C5035r)
 # matching UniXNU @ 6281515 + UniXNU-sheng @ 70a7880 with this tablet's
@@ -13,10 +13,10 @@ on:
     inputs:
       device_ref:
         type: string
-        default: 70a78800ec3b7a0231007179ac9b112768b72d94
+        default: 2b4662bca3615c412d73f565cc78d0d57639986e
       core_ref:
         type: string
-        default: 62815157e9bd44a910fa8c727ad0f631d834796f
+        default: 484b8a6c688ff05271750ee98a81ebfb4a422453
       policy_mode:
         description: "Root policy inputs: owner (inputs/root-policies.bin d2981800) or upstream (UniXNU-sheng 896b3246)"
         type: choice
@@ -178,6 +178,33 @@ jobs:
           git -C device apply ../build/gpu-uv/gpu-uv-70a7880.patch
           git -C device diff --stat
 
+      - name: Apply mandatory USB role-switch fix (QcomDwc3 @ 7c13943)
+        run: |
+          git -C device/drivers/QcomDwc3 apply --check ../build/usb/sheng-usb-role-switch-7c13943.patch
+          git -C device/drivers/QcomDwc3 apply ../build/usb/sheng-usb-role-switch-7c13943.patch
+          git -C device/drivers/QcomDwc3 diff --stat
+
+      - name: Mandatory device patch completeness gate
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          checks = [
+              (Path('device/drivers/ShengUfs/RootLayout.h'), 'wanted[] = "macos";'),
+              (Path('device/configs/sheng_macos_defconfig'), 'CONFIG_XNU_ARM64_16K_PAGES=y'),
+              (Path('device/configs/sheng_macos_defconfig'), '5F328FD5-CD58-4C1B-97E3-CB2FC3075516'),
+              (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'GCTL.DSBLCLKGTNG'),
+              (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'repeater mode write failed'),
+              (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'xHCI DMA fsr='),
+              (Path('device/package/GpuPowerProbe.cpp'), 'applyGpuUndervolt'),
+              (Path('device/package/GpuPowerProbe.cpp'), 'sheng-gpu-uv'),
+              (Path('device/package/GpuPowerProbe.cpp'), 'guv-l1'),
+          ]
+          for p, needle in checks:
+              t = p.read_text(encoding='utf-8')
+              assert needle in t, f'GATE FAIL: missing {needle!r} in {p}'
+          print(f'GATE PASS: {len(checks)}/{len(checks)} mandatory checks verified')
+          PY
+
       - name: Prepare and build clean baseline kernel
         working-directory: UniXNU
         env:
@@ -237,7 +264,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-macos-gpu-uv-6281515-70a7880-${{ github.run_id }}
+          name: kernel-macos-latest-usb-guv-484b8a6-2b4662b-${{ github.run_id }}
           path: |
             artifacts/*
             UniXNU/out/**/logs/*.log
