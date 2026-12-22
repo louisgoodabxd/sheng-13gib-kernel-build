@@ -1,8 +1,8 @@
 diff --git a/QcomDwc3.cpp b/QcomDwc3.cpp
-index 5631879..4bcab7e 100644
+index 5631879..f9d102d 100644
 --- a/QcomDwc3.cpp
 +++ b/QcomDwc3.cpp
-@@ -33,7 +33,7 @@ bool sm8550_gcc_update32(volatile uint32_t *, uint32_t, uint32_t);
+@@ -33,9 +33,24 @@ bool sm8550_gcc_update32(volatile uint32_t *, uint32_t, uint32_t);
  // [51] HCSPARAMS1,
  // [40] UCSI state | version << 16, [41] UCSI connector status, [42] CCI, [43] changes | errors << 16,
  // [36] bit mask of the SuperSpeed link states seen (GDBGLTSSM bits 25:22), [37] GDBGLTSSM, [38] GUSB3PIPECTL, [39] cable test steps.
@@ -10,20 +10,6 @@ index 5631879..4bcab7e 100644
 +volatile uint32_t native_usb_stats[64];
  }
  namespace {
- // The DWC3 global, device and OTG registers in the window Apple's class addresses: base + 0xc000.
-@@ -630,7 +630,7 @@ bool bringUp() {
-     stage(7);
-     phyInit();
-     IOSleep(2);
--    gSuperSpeed = superSpeedInit();
-+    gSuperSpeed = (hostQuirks() & kQuirkNoSs) ? false : superSpeedInit();
-     if (!gSuperSpeed) selectUtmiClock();
-     stage(8);
-     Region window = {};
-@@ -659,6 +659,21 @@ enum Role {kRoleNone, kRoleDevice, kRoleHost};
- IOLock *gRoleLock;
- int gRoleWanted, gRoleApplied, gCoreRole = kRoleDevice;
- bool gForceHost;
 +unsigned gHostQuirks;
 +enum : unsigned {
 +    kQuirkHostTiming = 1u << 0,
@@ -39,9 +25,18 @@ index 5631879..4bcab7e 100644
 +    if (!parsed) { PE_parse_boot_argn("usb-host-quirks", &gHostQuirks, sizeof gHostQuirks); parsed = true; }
 +    return gHostQuirks;
 +}
- Region gGlobals, gXhciRegs;
- QcomDwc3Nub *gDeviceNub, *gHostNub;
- QcomDwc3Xhci *gHost;
+ // The DWC3 global, device and OTG registers in the window Apple's class addresses: base + 0xc000.
+ constexpr uint64_t kCore = 0x0a600000, kAppleWindow = kCore + 0xc000, kQscratch = kCore + 0xf8800, kGcc = 0x100000, kTcsr = 0x1fd5000,
+     kPhy = 0x088e3000, kSmmu = 0x15000000, kRsc = 0x17a20000, kCmdDb = 0x81c60000;
+@@ -630,7 +645,7 @@ bool bringUp() {
+     stage(7);
+     phyInit();
+     IOSleep(2);
+-    gSuperSpeed = superSpeedInit();
++    gSuperSpeed = (hostQuirks() & kQuirkNoSs) ? false : superSpeedInit();
+     if (!gSuperSpeed) selectUtmiClock();
+     stage(8);
+     Region window = {};
 @@ -675,8 +690,9 @@ void cableChanged() {
      int role = gVbusOn > 0 ? kRoleDevice : kRoleNone;
      if (gUcsi.status_valid) {
