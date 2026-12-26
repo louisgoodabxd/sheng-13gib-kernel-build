@@ -122,6 +122,15 @@ jobs:
               raise SystemExit(f'{layout}: expected 1 {old!r}, found {text.count(old)}')
           layout.write_text(text.replace(old, new, 1), encoding='utf-8')
           print(f'{layout}: switched GPT label to "{label}"')
+
+          # perf-strip drops ubsan_minimal from VM_DEV; pair it with the DEBUG
+          # minimal runtime exactly like the macOS profile config does.
+          cfg_path = Path('device/configs/sheng_ipados27_defconfig')
+          cfg_lines = [l for l in cfg_path.read_text(encoding='utf-8').splitlines()
+                       if not l.startswith('CONFIG_XNU_UBSAN_MINIMAL_RUNTIME=')]
+          cfg_lines.append('CONFIG_XNU_UBSAN_MINIMAL_RUNTIME="DEBUG"')
+          cfg_path.write_text('\n'.join(cfg_lines) + '\n', encoding='utf-8')
+          print(f'{cfg_path}: CONFIG_XNU_UBSAN_MINIMAL_RUNTIME="DEBUG"')
           PYTHON
           git -C device apply --check ../build/ipados27-baseline-patches/sheng-ipados27-macos-guards.patch
           git -C device apply ../build/ipados27-baseline-patches/sheng-ipados27-macos-guards.patch
@@ -164,6 +173,7 @@ jobs:
               (Path('device/configs/sheng_ipados27_defconfig'), 'CONFIG_XNU_ARM64_16K_PAGES=y'),
               (Path('device/configs/sheng_ipados27_defconfig'), 'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="2A5E9027-D9E1-40F9-983C-41BD3F1994F5"'),
               (Path('device/configs/sheng_ipados27_defconfig'), 'CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"'),
+              (Path('device/configs/sheng_ipados27_defconfig'), 'CONFIG_XNU_UBSAN_MINIMAL_RUNTIME="DEBUG"'),
               # macOS-only symbols undefined on iPadOS 27 main link (runs 51945831282 /
               # 51953905129): ALS HID (native_als_hid_stats, sheng_als_hid_active,
               # sheng_als_hid_report_lux) + ShengExternalDisplay (__GLOBAL__sub_I_...,
