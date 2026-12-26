@@ -9,6 +9,10 @@ name: iPadOS 27 baseline sheng kernel (ipados label)
 #     (ALS HID + ShengExternalDisplay) missing on iPadOS 27 in UniXNU-sheng@82b9ecf
 #     (functional hunks only, extracted from sheng-ipados27-opt.patch; all -O/LTO
 #     optimisation hunks of the opt patches are deliberately excluded)
+#   - Upstream macos-perf-strip-dev-overhead.patch enabled for the iPadOS profile
+#     (same strip the macOS profile ships; without it the latest DEVELOPMENT
+#     kernel's __DATA_CONST overlaps retained segments at prelink emit, run
+#     51956568881). NOT the extreme strip, NOT hybrid -O3/LTO tiers.
 # No other patches: no gpu-uv, no opt patches, upstream defconfig as-is.
 
 on:
@@ -123,6 +127,20 @@ jobs:
           git -C device apply ../build/ipados27-baseline-patches/sheng-ipados27-macos-guards.patch
           git -C device diff --stat
           git -C device/drivers/ShengUfs diff RootLayout.h
+          # Enable upstream perf-strip-dev-overhead for iPadOS prelink fit (no extreme/hybrid).
+          git -C UniXNU apply --check --include='profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-perf-strip-dev-overhead.patch' --include='profiles/os/ipados-27.0.1-24A446/patches/xnu/series' ../build/ipados27-opt-patches/unixnu-ipados27-opt.patch
+          git -C UniXNU apply --include='profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-perf-strip-dev-overhead.patch' --include='profiles/os/ipados-27.0.1-24A446/patches/xnu/series' ../build/ipados27-opt-patches/unixnu-ipados27-opt.patch
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          p = Path('UniXNU/profiles/os/ipados-27.0.1-24A446/patches/xnu/series')
+          lines = [l for l in p.read_text(encoding='utf-8').splitlines()
+                   if 'macos-perf-strip-dev-overhead-extreme.patch' not in l
+                   and 'ipados-hybrid-hot-o3.patch' not in l]
+          assert any('macos-perf-strip-dev-overhead.patch' in l for l in lines)
+          p.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+          print('ipados series: perf-strip-dev-overhead enabled, extreme/hybrid excluded')
+          PYTHON
+          git -C UniXNU diff --stat
 
       - name: Mandatory baseline & multi-boot completeness gate
         env:
@@ -137,6 +155,10 @@ jobs:
           cfg = Path('device/configs/sheng_ipados27_defconfig').read_text(encoding='utf-8')
           for forbidden in ('-flto', 'CONFIG_XNU_BUILD_LTO=y', '-march=', '-O3', '-O2'):
               assert forbidden not in cfg, f'GATE FAIL: unexpected opt/LTO token {forbidden!r} in baseline defconfig'
+          series = Path('UniXNU/profiles/os/ipados-27.0.1-24A446/patches/xnu/series').read_text(encoding='utf-8')
+          assert 'macos-perf-strip-dev-overhead.patch' in series, 'GATE FAIL: perf-strip not enabled for ipados'
+          assert 'perf-strip-dev-overhead-extreme' not in series, 'GATE FAIL: extreme strip must stay excluded'
+          assert 'ipados-hybrid-hot-o3' not in series, 'GATE FAIL: hybrid hot patch must stay excluded'
           checks = [
               (Path('device/drivers/ShengUfs/RootLayout.h'), f'wanted[] = "{label}";'),
               (Path('device/configs/sheng_ipados27_defconfig'), 'CONFIG_XNU_ARM64_16K_PAGES=y'),
