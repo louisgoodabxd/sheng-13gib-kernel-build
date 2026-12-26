@@ -1,0 +1,215 @@
+name: iOS 27 baseline myron kernel (ipados-27.0.1-24A446 profile, phase 1)
+# Pure Apple Clang baseline build for Redmi K90 Pro Max / Poco F8 Ultra (myron, SM8850)
+# targeting iOS/iPadOS 27.0.1 (24A446) on macos-26. Template: ipados27-sheng-baseline.yml.
+# Selected combination (verified 2026-12-26 against live GitHub state):
+#   core:   UniXNU/UniXNU @ 6a8a3639b16b2bae452034e3701b03d8d9a4b111
+#           (device repo tested pin from its package.yml unixnu_ref default;
+#            ancestor of ef97191 main tip, 10 commits behind)
+#   device: superlkonger-wq/UniXNU-myron @ 8024ac1adea49ea4fba0404836f076d309ca0f14
+#           (schema v2, os_profile ipados-27.0.1-24A446, arm64e / XNU 12377.121.6;
+#            only myron device repo with native 27 defconfig + board + prelink policy.
+#            Other myron/songyuan repos target iPadOS 17.7.11 / Darwin 23 or older.)
+#   defconfig: myron_ipados27_4k_defconfig (board.toml [kernel] defconfig, unchanged;
+#           SM8850 has no TGran16 per board ID_AA64MMFR0 evidence, hence native 4K.
+#           The 16K sibling defconfig is NOT the board default and is not used.)
+# Baseline rules: defconfig as-is (no -O/-march/LTO, no gpu-uv, no opt patches; gate asserts).
+# Phase-1 defconfig defines no Data UUID / owner-root config; nothing is injected.
+# Board has no [userdata] / RootLayout (Phase 1 RAM-only fastboot boot); no GPT label change.
+# No guards / perf-strip pre-applied; further fixes require CI log evidence.
+on:
+  workflow_dispatch:
+    inputs:
+      core_ref:
+        description: "UniXNU/UniXNU ref to build (device-tested pin)"
+        type: string
+        default: 6a8a3639b16b2bae452034e3701b03d8d9a4b111
+      device_ref:
+        description: "superlkonger-wq/UniXNU-myron ref to build"
+        type: string
+        default: 8024ac1adea49ea4fba0404836f076d309ca0f14
+      defconfig:
+        description: "Device defconfig (board.toml [kernel] defconfig, unchanged)"
+        type: string
+        default: myron_ipados27_4k_defconfig
+      os_profile:
+        description: "OS profile directory under UniXNU/profiles/os"
+        type: string
+        default: ipados-27.0.1-24A446
+permissions:
+  contents: read
+concurrency:
+  group: ios27-myron-baseline
+  cancel-in-progress: false
+jobs:
+  kernel:
+    runs-on: macos-26
+    timeout-minutes: 180
+    env:
+      UNIXNU_IPSW_JOBS: 16
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      GITHUB_TOKEN: ${{ github.token }}
+      UNIXNU_DEVICE: ${{ github.workspace }}/device
+    steps:
+      - name: Check out build inputs
+        uses: actions/checkout@v4
+        with:
+          path: build
+      - name: Check out device sources
+        uses: actions/checkout@v4
+        with:
+          repository: superlkonger-wq/UniXNU-myron
+          ref: ${{ inputs.device_ref }}
+          path: device
+          submodules: recursive
+      - name: Check out core sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.core_ref }}
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Select Xcode 26
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun clang --version
+      - name: Install build tools (Homebrew llvm never enters PATH)
+        run: |
+          brew install llvm lld mtools dtc cmake ninja pkgconf bison rustup unifdef zstd openssl@3 blacktop/tap/ipsw
+          echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "UniXNU core: $(git -C UniXNU rev-parse HEAD)"
+          echo "UniXNU-myron device: $(git -C device rev-parse HEAD)"
+      - name: Mandatory pure-baseline gate (assert only, no modifications)
+        env:
+          DEFCONFIG: ${{ inputs.defconfig }}
+          OS_PROFILE: ${{ inputs.os_profile }}
+        run: |
+          python3 - <<'PY'
+          import os, tomllib
+          from pathlib import Path
+          defconfig = os.environ["DEFCONFIG"].strip()
+          os_profile = os.environ["OS_PROFILE"].strip()
+          cfg_path = Path("device/configs") / defconfig
+          assert cfg_path.is_file(), f"GATE FAIL: defconfig not found: {cfg_path}"
+          cfg = cfg_path.read_text(encoding="utf-8")
+          for forbidden in ("-flto", "CONFIG_XNU_BUILD_LTO=y", "-march=", "-O3", "-O2"):
+              assert forbidden not in cfg, f"GATE FAIL: unexpected opt/LTO token {forbidden!r} in {cfg_path}"
+          for patch in sorted(Path("device/patches").rglob("*.patch")):
+              txt = patch.read_text(encoding="utf-8", errors="ignore")
+              for forbidden in ("-flto", "-march=", "-O3", "-O2"):
+                  assert forbidden not in txt, f"GATE FAIL: opt token {forbidden!r} in device patch {patch}"
+          board = tomllib.loads(Path("device/board.toml").read_text(encoding="utf-8"))
+          assert board["board"]["os_profile"] == os_profile, "GATE FAIL: board os_profile != input os_profile"
+          assert board["kernel"]["defconfig"] == defconfig, "GATE FAIL: board defconfig != input defconfig (must stay as-is)"
+          assert board["kernel"]["prelink"]["regression_policy"] == "device:policies/prelink-regression-phase1.json"
+          policy_path = Path("device/policies/prelink-regression-phase1.json")
+          assert policy_path.is_file(), f"GATE FAIL: missing device policy {policy_path}"
+          profile = tomllib.loads(Path(f"UniXNU/profiles/os/{os_profile}/profile.toml").read_text(encoding="utf-8"))
+          import json
+          policy = json.loads(policy_path.read_text(encoding="utf-8"))
+          assert policy["kernelcache_sha256"] == profile["kernel"]["prelink"]["kernelcache_sha256"], "GATE FAIL: device policy kernelcache != profile kernelcache"
+          assert "required_original_branches" in policy, "GATE FAIL: policy lacks required_original_branches"
+          assert "userdata" not in board, "GATE NOTE: board has [userdata] (unexpected for phase1)"
+          print(f"GATE PASS: defconfig={defconfig} os_profile={os_profile} kernelcache={policy['kernelcache_sha256'][:12]} board_page={board['arch']['page_size']}")
+          PY
+      - name: Build baseline iOS 27 kernel (device defconfig as-is)
+        working-directory: UniXNU
+        env:
+          DEFCONFIG: ${{ inputs.defconfig }}
+          OS_PROFILE: ${{ inputs.os_profile }}
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig "$DEFCONFIG" --device ../device --os "$OS_PROFILE"
+          ./unixnu build kernel --device ../device --os "$OS_PROFILE" --jobs "$(sysctl -n hw.ncpu)"
+      - name: Verify prelink policy and measure sections (real asserts, fails if kernel missing)
+        if: always()
+        env:
+          DEFCONFIG: ${{ inputs.defconfig }}
+          OS_PROFILE: ${{ inputs.os_profile }}
+        run: |
+          mkdir -p artifacts
+          STEM="${DEFCONFIG%_defconfig}"
+          TARGET="UniXNU/out/myron/$OS_PROFILE/$STEM"
+          K="$TARGET/kernel/kernel.macho"
+          if [ ! -f "$K" ]; then
+            K=$(find UniXNU/out -name kernel.macho | head -n 1 || true)
+          fi
+          echo "kernel=${K:-MISSING} target=$TARGET"
+          test -n "$K" && test -f "$K" || { echo "VERIFY FAIL: kernel.macho missing (build did not produce it)"; exit 1; }
+          cp "$K" artifacts/kernel.macho
+          for f in kernel.json kernel.map.json; do
+            test -f "$TARGET/kernel/$f" && cp "$TARGET/kernel/$f" "artifacts/$f" || { echo "VERIFY FAIL: missing $f"; exit 1; }
+          done
+          test -f "$TARGET/logs/prelink.log" && cp "$TARGET/logs/prelink.log" artifacts/prelink.log || { echo "VERIFY FAIL: missing prelink.log"; exit 1; }
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          def cnt(d): return sum(cnt(v) for v in d.values()) if isinstance(d, dict) else 1
+          km = Path("artifacts/kernel.macho")
+          kj = json.loads(Path("artifacts/kernel.json").read_text())
+          pol = json.loads(Path("device/policies/prelink-regression-phase1.json").read_text())
+          actual = hashlib.sha256(km.read_bytes()).hexdigest()
+          assert kj.get("candidate_sha256") == actual, "VERIFY FAIL: candidate_sha256 mismatch"
+          miss, stub = cnt(kj.get("missing") or {}), cnt(kj.get("stubbed") or {})
+          pmiss, pstub = cnt(pol.get("missing") or {}), cnt(pol.get("stubbed") or {})
+          print(f"candidate_sha256 OK ({actual}) missing={miss}/{pmiss} stubbed={stub}/{pstub}")
+          assert miss <= pmiss, "VERIFY FAIL: missing exceeds policy"
+          assert stub <= pstub, "VERIFY FAIL: stubbed exceeds policy"
+          assert "required_original_branches" in pol, "VERIFY FAIL: policy lacks required_original_branches"
+          txt = json.dumps(kj)
+          for branch in pol.get("required_original_branches", []):
+              assert branch in txt, f"VERIFY FAIL: missing required branch {branch}"
+          print("PRELINK POLICY PASS")
+          PY
+          {
+            echo "core_ref=$(git -C UniXNU rev-parse HEAD)"
+            echo "device_ref=$(git -C device rev-parse HEAD)"
+            echo "os_profile=$OS_PROFILE defconfig=$DEFCONFIG"
+            echo "mode=baseline-phase1-no-lto-no-opt-patches"
+            for m in drivers/ArmCpu drivers/ArmDTPlatform drivers/SoftwareAES drivers/AppleKeyStoreState drivers/GopFramebuffer drivers/DarwinBoot kits/VerifiedRoot kits/XnuPrelink; do
+              echo "$m=$(git -C UniXNU/$m rev-parse HEAD 2>/dev/null || echo MISSING)"
+            done
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-version
+            xcrun clang --version
+            echo "---"
+            ls -la artifacts/kernel.macho
+            shasum -a 256 artifacts/kernel.macho
+            echo "--- size -m ---"
+            xcrun size -m "$K" || true
+            echo "--- key segments ---"
+            xcrun otool -l "$K" | grep -A4 -E "segname (__PRELINK_TEXT|__PRELINK_INFO|__TEXT|__DATA|__DATA_CONST|__LINKEDIT|__BOOTDATA)" || true
+          } | tee artifacts/sections.txt
+          xcrun otool -l "$K" > artifacts/otool-load-commands.txt || true
+          xcrun nm -gU "$K" > artifacts/kernel-symbols.txt || true
+          wc -l artifacts/kernel-symbols.txt || true
+          (cd artifacts && shasum -a 256 kernel.macho kernel.json kernel.map.json prelink.log sections.txt) > artifacts/SHA256SUMS.txt
+          cat artifacts/SHA256SUMS.txt
+      - name: Upload iOS 27 baseline myron kernel artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios27-myron-baseline-${{ github.run_id }}
+          path: |
+            artifacts/*
+            UniXNU/out/**/logs/*.log
+          if-no-files-found: warn
+          retention-days: 14
