@@ -1,4 +1,4 @@
-name: iPadOS 27 baseline sheng kernel (ipados label + gpu-uv)
+name: iPadOS 27 baseline sheng kernel (ipados label)
 
 # Clean Apple Clang baseline build of iPadOS 27.0.1 (24A446) on macos-26
 # with multi-boot tablet adaptations ONLY (NO extreme-opt, NO LTO, NO -O overrides):
@@ -7,7 +7,9 @@ name: iPadOS 27 baseline sheng kernel (ipados label + gpu-uv)
 #     (73090c0a..., matches the 2026-12-04 iPadOS userdata-root.img.zst)
 #   - Minimal #if defined(XNU_TARGET_OS_OSX) guards for macOS-only weak_import symbols
 #     (ALS HID + ShengExternalDisplay) missing on iPadOS 27 in UniXNU-sheng@82b9ecf
-#   - Optional boot-arg-gated gpu-uv patch (guv=0..5, default off)
+#     (functional hunks only, extracted from sheng-ipados27-opt.patch; all -O/LTO
+#     optimisation hunks of the opt patches are deliberately excluded)
+# No other patches: no gpu-uv, no opt patches, upstream defconfig as-is.
 
 on:
   workflow_dispatch:
@@ -24,10 +26,6 @@ on:
         description: "GPT partition label in ShengUfs/RootLayout.h (multi-boot isolation)"
         type: string
         default: ipados
-      enable_gpu_uv:
-        description: "Apply boot-arg-gated GPU undervolt patch (guv=0..5, default off)"
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -126,17 +124,9 @@ jobs:
           git -C device diff --stat
           git -C device/drivers/ShengUfs diff RootLayout.h
 
-      - name: Apply boot-arg-gated GPU undervolt patch (guv=0..5)
-        if: ${{ inputs.enable_gpu_uv }}
-        run: |
-          git -C device apply --check ../build/gpu-uv/gpu-uv-70a7880.patch
-          git -C device apply ../build/gpu-uv/gpu-uv-70a7880.patch
-          git -C device diff --stat package/GpuPowerProbe.cpp
-
       - name: Mandatory baseline & multi-boot completeness gate
         env:
           PART_LABEL: ${{ inputs.part_label }}
-          ENABLE_GPU_UV: ${{ inputs.enable_gpu_uv }}
         run: |
           python3 - <<'PYTHON'
           import hashlib
@@ -152,22 +142,19 @@ jobs:
               (Path('device/configs/sheng_ipados27_defconfig'), 'CONFIG_XNU_ARM64_16K_PAGES=y'),
               (Path('device/configs/sheng_ipados27_defconfig'), 'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="2A5E9027-D9E1-40F9-983C-41BD3F1994F5"'),
               (Path('device/configs/sheng_ipados27_defconfig'), 'CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"'),
-              # Only ALS HID symbols were undefined on iPadOS 27 in run 51945831282
-              # (native_als_hid_stats, sheng_als_hid_active, sheng_als_hid_report_lux);
-              # ShengDp/LegacyDisplay weak_imports link cleanly as-is, so no guards there.
+              # macOS-only symbols undefined on iPadOS 27 main link (runs 51945831282 /
+              # 51953905129): ALS HID (native_als_hid_stats, sheng_als_hid_active,
+              # sheng_als_hid_report_lux) + ShengExternalDisplay (__GLOBAL__sub_I_...,
+              # sheng_ext_display_stats, sheng_external_display_allocate).
               (Path('device/package/BootDiagExport.c'), 'XNU_TARGET_OS_OSX'),
               (Path('device/package/ShengAls.c'), 'XNU_TARGET_OS_OSX'),
+              (Path('device/package/LegacyDisplayProbe.cpp'), 'XNU_TARGET_OS_OSX'),
+              (Path('device/package/ShengDp.cpp'), 'XNU_TARGET_OS_OSX'),
               (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'GCTL.DSBLCLKGTNG'),
               (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'usb-host-quirks'),
               (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'isochronousInterrupt'),
               (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'qcom_dwc3_format_diag'),
           ]
-          if os.environ.get('ENABLE_GPU_UV') == 'true':
-              checks += [
-                  (Path('device/package/GpuPowerProbe.cpp'), 'applyGpuUndervolt'),
-                  (Path('device/package/GpuPowerProbe.cpp'), 'sheng-gpu-uv'),
-                  (Path('device/package/GpuPowerProbe.cpp'), 'guv-l1'),
-              ]
           for p, needle in checks:
               t = p.read_text(encoding='utf-8')
               assert needle in t, f'GATE FAIL: missing {needle!r} in {p}'
@@ -199,7 +186,6 @@ jobs:
         if: always()
         env:
           PART_LABEL: ${{ inputs.part_label }}
-          ENABLE_GPU_UV: ${{ inputs.enable_gpu_uv }}
         run: |
           mkdir -p artifacts
           TARGET="UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27"
@@ -244,8 +230,7 @@ jobs:
               echo "xnuprelink_ref=$(git -C UniXNU/kits/XnuPrelink rev-parse HEAD || true)"
               echo "part_label=$PART_LABEL"
               echo "data_uuid=2A5E9027-D9E1-40F9-983C-41BD3F1994F5"
-              echo "enable_gpu_uv=$ENABLE_GPU_UV"
-              echo "mode=baseline-no-lto"
+              echo "mode=baseline-no-lto-no-patches"
               xcodebuild -version
               xcrun --sdk iphoneos --show-sdk-version
               xcrun clang --version
