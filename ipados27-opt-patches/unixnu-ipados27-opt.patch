@@ -221,7 +221,7 @@ index 32f13e7..d5b0311 100644
  index 9edf8c5..f08e61e 100644
  --- a/osfmk/kern/zalloc.c
 diff --git a/profiles/os/macos-27.3-26C5035r/patches/xnu/series b/profiles/os/macos-27.3-26C5035r/patches/xnu/series
-index 34ae56a..7a6bac6 100644
+index 5427a91..81ff174 100644
 --- a/profiles/os/macos-27.3-26C5035r/patches/xnu/series
 +++ b/profiles/os/macos-27.3-26C5035r/patches/xnu/series
 @@ -9,6 +9,7 @@ arch:../../../patches/xnu-12377/darwin26-shared-region.patch
@@ -425,10 +425,10 @@ index f0cb6f8..877ae7a 100644
      out = tree / 'build/sheng-source-drivers'
      out.mkdir(parents=True, exist_ok=True)
 diff --git a/scripts/build-sheng-source-storage.py b/scripts/build-sheng-source-storage.py
-index 10dee17..137dc77 100644
+index d4e2b65..7f4de55 100644
 --- a/scripts/build-sheng-source-storage.py
 +++ b/scripts/build-sheng-source-storage.py
-@@ -235,6 +235,8 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
+@@ -287,6 +287,8 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
          record = (bsd if source.name in bsd_sources else c) if source.suffix == '.c' else cpp
          output = out / (source.stem + '.o')
          command = build.compile_command(record, source, output, includes, flags)
@@ -580,10 +580,10 @@ index 985e5bb..8e11bbe 100644
      """Refuse a relocatable object whose architecture or deployment differs from the kernel target."""
      magic, cpu, subtype, kind, count = struct.unpack_from('<5I', data)
 diff --git a/scripts/unixnu/kernel.py b/scripts/unixnu/kernel.py
-index 17329db..9f3087b 100644
+index 43e7a3d..5ff98c3 100644
 --- a/scripts/unixnu/kernel.py
 +++ b/scripts/unixnu/kernel.py
-@@ -281,6 +281,34 @@ def build(ctx, modules):
+@@ -297,6 +297,34 @@ def build(ctx, modules):
          if previous_mode != page_mode:
              log(f'kernel: page size mode changed ({previous_mode} -> {page_mode}); cleaning {obj_dir}')
              shutil.rmtree(obj_dir)
@@ -618,7 +618,7 @@ index 17329db..9f3087b 100644
      record = obj_dir / 'osfmk/DEVELOPMENT/startup.o.json'
      framework = ctx.tree / '.cache/fakeroot/System/Library/Frameworks/Kernel.framework/Versions/A'
      headers_ready = any((framework / directory / 'kern/clock.h').is_file()
-@@ -295,7 +323,11 @@ def build(ctx, modules):
+@@ -311,7 +339,11 @@ def build(ctx, modules):
          try:
              run(['bash', script], cwd=ctx.tree, env=subprocess_env, log_file=ctx.logs / 'kernel-bootstrap.log')
          except Error:
@@ -631,7 +631,7 @@ index 17329db..9f3087b 100644
                  (framework / directory / 'kern/clock.h').is_file()
                  for directory in ('Headers', 'PrivateHeaders')
              ):
-@@ -310,6 +342,8 @@ def build(ctx, modules):
+@@ -326,6 +358,8 @@ def build(ctx, modules):
      adreno_abi = adreno_abi_sha256(ctx) if config.get('XNU_NATIVE_ADRENO') and config.get('XNU_BUILD_ARCHIVES') else None
      build_archives(ctx, env)
      run(['bash', script], cwd=ctx.tree, env=env, log_file=ctx.logs / 'kernel.log')

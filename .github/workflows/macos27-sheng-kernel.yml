@@ -1,0 +1,366 @@
+name: macOS 27.3 sheng kernel (latest + tablet identity + gpu-uv + O2)
+
+# Clean Apple Clang build of native 16 KiB macOS 27.3 (26C5035r) on macos-26
+# with this tablet's minimal identity overrides:
+#   - GPT partition label: "userdata" -> "macos" (device/drivers/ShengUfs/RootLayout.h)
+#   - Owner Data volume UUID: 5F328FD5-CD58-4C1B-97E3-CB2FC3075516
+#   - Owner root-policies.bin (d2981800...) + trusted-key.bin (52285331...)
+# Upstream UniXNU-sheng (82b9ecf+) already includes PR #283 (xHCI hooks/diag),
+# DPU 9.0 UBWC 4.0 DP out, QcomDwc3 61dec8a (usb-host-quirks/UCSI/PS5169),
+# touch wake fixes, and chip/GPU naming.
+# Optional additive patches: gpu-uv (boot-arg gated guv=0..5, default off) and
+# safe -O2 hotpath optimizations.
+
+on:
+  workflow_dispatch:
+    inputs:
+      core_ref:
+        description: "UniXNU/UniXNU ref to build"
+        type: string
+        default: ef97191f9624513d043f72de91f778d8e3f4f3d3
+      device_ref:
+        description: "UniXNU/UniXNU-sheng ref to build"
+        type: string
+        default: 82b9ecf61bb4509fd69581cc8e160cc4a2e81272
+      policy_mode:
+        description: "Root policy inputs: owner (inputs/root-policies.bin d2981800) or upstream"
+        type: choice
+        options: ["owner", "upstream"]
+        default: "owner"
+      enable_gpu_uv:
+        description: "Apply boot-arg-gated GPU undervolt patch (guv=0..5, default off)"
+        type: boolean
+        default: true
+      enable_o2_hotpath:
+        description: "Apply safe -O2 hotpath optimizations (XNU hot objs, storage, GPU submit)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos27-sheng-kernel
+  cancel-in-progress: false
+
+jobs:
+  kernel:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      UNIXNU_IPSW_JOBS: 16
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out build inputs
+        uses: actions/checkout@v4
+        with:
+          path: build
+
+      - name: Check out device sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: ${{ inputs.device_ref }}
+          path: device
+          submodules: recursive
+
+      - name: Check out core sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.core_ref }}
+          path: UniXNU
+          submodules: recursive
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun clang --version
+
+      - name: Install build tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw
+          BISON_PREFIX=$(brew --prefix bison)
+          # Keep Homebrew llvm/lld OFF PATH so Xcode Apple Clang compiles XNU/macOS cleanly.
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src || true
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                   mformat mcopy ipsw unifdef zstd; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: Apply minimal tablet identity (macos label, Data UUID, policy key)
+        env:
+          POLICY_MODE: ${{ inputs.policy_mode }}
+        run: |
+          python3 - <<'PYTHON'
+          import hashlib
+          import json
+          import os
+          import struct
+          from pathlib import Path
+
+          device = Path('device')
+          inputs = Path('build/inputs')
+
+          # 1. Select GPT partition label "macos" instead of upstream "userdata"
+          layout = device / 'drivers/ShengUfs/RootLayout.h'
+          text = layout.read_text(encoding='utf-8')
+          old_label = 'static const char wanted[] = "userdata";'
+          new_label = 'static const char wanted[] = "macos";'
+          if text.count(old_label) != 1:
+              raise SystemExit(f'{layout}: expected 1 {old_label!r}, found {text.count(old_label)}')
+          layout.write_text(text.replace(old_label, new_label, 1), encoding='utf-8')
+          print(f'{layout}: switched GPT label to "macos"')
+
+          # 2. Verify native 16 KiB pages and set owner Data volume UUID
+          cfg = device / 'configs/sheng_macos_defconfig'
+          cfg_text = cfg.read_text(encoding='utf-8')
+          if 'CONFIG_XNU_ARM64_16K_PAGES=y' not in cfg_text:
+              raise SystemExit(f'{cfg}: missing CONFIG_XNU_ARM64_16K_PAGES=y')
+          old_uuid = 'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="79157BD4-6A8C-45D6-A0EB-11FEA89BDE46"'
+          new_uuid = 'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="5F328FD5-CD58-4C1B-97E3-CB2FC3075516"'
+          if cfg_text.count(old_uuid) != 1:
+              raise SystemExit(f'{cfg}: expected 1 baseline UUID, found {cfg_text.count(old_uuid)}')
+          cfg.write_text(cfg_text.replace(old_uuid, new_uuid, 1), encoding='utf-8')
+          print(f'{cfg}: confirmed 16K pages and set Data UUID 5F328FD5-CD58-4C1B-97E3-CB2FC3075516')
+
+          # 3. Install owner root policy headers and trusted key (default) or keep upstream
+          mode = os.environ['POLICY_MODE']
+          if mode == 'owner':
+              bundle = (inputs / 'root-policies.bin').read_bytes()
+              key = (inputs / 'trusted-key.bin').read_bytes()
+              if struct.unpack_from('<8sQQQ', bundle) != (b'VROOTB01', 1, 3, len(bundle)):
+                  raise SystemExit('Expected exactly three verified root headers in root-policies.bin')
+              digest = hashlib.sha256(key).digest()
+              if len(key) != 395 or key[:8] != b'VROOTKEY':
+                  raise SystemExit('Invalid trusted-key.bin')
+              policies = device / 'scripts/policies/macos-27.3-26C5035r'
+              for index, name in enumerate(('OS', 'SystemOS', 'App')):
+                  directory = policies / name
+                  evidence = directory / 'verification.json'
+                  record = json.loads(evidence.read_text(encoding='utf-8'))
+                  offset, size = struct.unpack_from('<QQ', bundle, 32 + 16 * index)
+                  header = bundle[offset:offset + size]
+                  if size != 544 or header[56:88].hex() != record['image_sha256'] or header[120:152] != digest:
+                      raise SystemExit(f'{name}: signed header mismatch')
+                  payload = bytes.fromhex('3031300d060960864801650304020105000420') + hashlib.sha256(header[:160]).digest()
+                  expected = b'\0\1' + b'\xff' * (384 - len(payload) - 3) + b'\0' + payload
+                  sig = pow(int.from_bytes(header[160:], 'big'), int.from_bytes(key[392:], 'big'),
+                            int.from_bytes(key[8:392], 'big')).to_bytes(384, 'big')
+                  if sig != expected:
+                      raise SystemExit(f'{name}: invalid RSA-3072 signature')
+                  (directory / 'manifest.header.bin').write_bytes(header)
+                  (directory / 'trusted-key.bin').write_bytes(key)
+                  record['trusted_key_sha256'] = digest.hex()
+                  evidence.write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
+              print(f'Installed owner root-policies.bin sha256={hashlib.sha256(bundle).hexdigest()} key_sha256={digest.hex()}')
+          else:
+              print('Keeping upstream UniXNU-sheng root policy headers and trusted key')
+          PYTHON
+          echo "core=$(git -C UniXNU rev-parse HEAD)"
+          echo "device=$(git -C device rev-parse HEAD)"
+          git -C device diff --stat
+          git -C device/drivers/ShengUfs diff RootLayout.h
+
+      - name: Apply boot-arg-gated GPU undervolt patch (guv=0..5)
+        if: ${{ inputs.enable_gpu_uv }}
+        run: |
+          git -C device apply --check ../build/gpu-uv/gpu-uv-70a7880.patch
+          git -C device apply ../build/gpu-uv/gpu-uv-70a7880.patch
+          git -C device diff --stat package/GpuPowerProbe.cpp
+
+      - name: Apply safe -O2 hotpath optimizations (XNU hot objs, storage, GPU submit)
+        if: ${{ inputs.enable_o2_hotpath }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          def rep(p, old, new, label):
+              t = p.read_text(encoding='utf-8')
+              c = t.count(old)
+              if c != 1:
+                  raise SystemExit(f'{p}: expected 1 match for {label}, got {c}')
+              p.write_text(t.replace(old, new, 1), encoding='utf-8')
+              print(f'O2-opt: patched {p} ({label})')
+
+          xnu = Path('UniXNU/scripts/build-xnu-4k-baseline.sh')
+          rep(xnu,
+              'EXTRA_MAKE_ARGS+=("ubc_subr.o_CFLAGS_ADD=-DXNU_NATIVE_CS_HASH_CACHE=$CS_HASH_CACHE_MODE")',
+              'EXTRA_MAKE_ARGS+=("ubc_subr.o_CFLAGS_ADD=-DXNU_NATIVE_CS_HASH_CACHE=$CS_HASH_CACHE_MODE -O2")',
+              'ubc_subr.o -O2')
+          rep(xnu,
+              'EXTRA_MAKE_ARGS+=("zalloc.o_CFLAGS_ADD=-DXNU_ZONE_PGZ_ALIGNMENT_PROBE=$ZONE_PGZ_PROBE")',
+              'EXTRA_MAKE_ARGS+=("zalloc.o_CFLAGS_ADD=-DXNU_ZONE_PGZ_ALIGNMENT_PROBE=$ZONE_PGZ_PROBE -O2")',
+              'zalloc.o -O2')
+          rep(xnu,
+              '  EXTRA_MAKE_ARGS+=("copyio.o_CFLAGS_ADD=-march=armv8.1-a")',
+              '  EXTRA_MAKE_ARGS+=("copyio.o_CFLAGS_ADD=-march=armv8.1-a -O2")',
+              'copyio.o -O2')
+          rep(xnu,
+              'EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_BOOT_PROGRESS=$BOOT_PROGRESS"',
+              'EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_BOOT_PROGRESS=$BOOT_PROGRESS"\n'
+              'for _hot_obj in vm_fault.o pmap.o sched_prim.o ipc_kmsg.o; do\n'
+              '  EXTRA_MAKE_ARGS+=("${_hot_obj}_CFLAGS_ADD=-O2")\n'
+              'done',
+              'vm_fault/pmap/sched_prim/ipc_kmsg -O2')
+
+          rep(Path('UniXNU/scripts/build-sheng-source-storage.py'),
+              "    flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',\n"
+              "             '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1']",
+              "    flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',\n"
+              "             '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1',\n"
+              "             '-O2', '-fno-vectorize', '-fno-slp-vectorize']",
+              'sheng-source-storage -O2')
+
+          rep(Path('UniXNU/scripts/build-adreno740-accelerator.py'),
+              "        '-I', str(ROOT / '.cache/xnu-work/osfmk')]",
+              "        '-O2', '-fno-vectorize', '-fno-slp-vectorize', '-mgeneral-regs-only',\n"
+              "        '-I', str(ROOT / '.cache/xnu-work/osfmk')]",
+              'adreno740-accelerator -O2')
+          PY
+
+      - name: Mandatory device patch completeness gate
+        env:
+          ENABLE_GPU_UV: ${{ inputs.enable_gpu_uv }}
+          ENABLE_O2: ${{ inputs.enable_o2_hotpath }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          checks = [
+              (Path('device/drivers/ShengUfs/RootLayout.h'), 'wanted[] = "macos";'),
+              (Path('device/configs/sheng_macos_defconfig'), 'CONFIG_XNU_ARM64_16K_PAGES=y'),
+              (Path('device/configs/sheng_macos_defconfig'), '5F328FD5-CD58-4C1B-97E3-CB2FC3075516'),
+              (Path('device/scripts/usb-xhci-26C5035r.json'), 'isochronousInterrupt'),
+              (Path('device/scripts/build-gop-legacy-display-27.py'), 'QCOM_DWC3_HAS_XHCI_INTR_HOOKS'),
+              (Path('device/package/BootDiagExport.c'), 'qcom_dwc3_format_diag'),
+              (Path('device/package/BootDiagExport.c'), 'usb-ucsi:'),
+              (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'GCTL.DSBLCLKGTNG'),
+              (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'usb-host-quirks'),
+              (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'isochronousInterrupt'),
+              (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'qcom_dwc3_format_diag'),
+              (Path('device/package/ShengDp.cpp'), 'sheng_battery_pan_reenable'),
+              (Path('device/package/ShengDpu9Backend.cpp'), 'native_dpu_ubwc_hbb'),
+              (Path('device/package/ShengDpu9Backend.cpp'), 'native_dpu_query_ubwc_surface'),
+              (Path('device/package/ShengExternalDisplay.cpp'), 'native_dpu_retain_ubwc_companion'),
+              (Path('device/package/ShengBattery.cpp'), 'SET_UOR'),
+              (Path('device/board.toml'), 'dp=3'),
+          ]
+          if os.environ.get('ENABLE_GPU_UV') == 'true':
+              checks += [
+                  (Path('device/package/GpuPowerProbe.cpp'), 'applyGpuUndervolt'),
+                  (Path('device/package/GpuPowerProbe.cpp'), 'sheng-gpu-uv'),
+                  (Path('device/package/GpuPowerProbe.cpp'), 'guv-l1'),
+              ]
+          if os.environ.get('ENABLE_O2') == 'true':
+              checks += [
+                  (Path('UniXNU/scripts/build-xnu-4k-baseline.sh'), 'vm_fault.o pmap.o sched_prim.o ipc_kmsg.o'),
+                  (Path('UniXNU/scripts/build-sheng-source-storage.py'), "'-O2', '-fno-vectorize'"),
+                  (Path('UniXNU/scripts/build-adreno740-accelerator.py'), "'-O2', '-fno-vectorize'"),
+              ]
+          for p, needle in checks:
+              t = p.read_text(encoding='utf-8')
+              assert needle in t, f'GATE FAIL: missing {needle!r} in {p}'
+          print(f'GATE PASS: {len(checks)}/{len(checks)} mandatory checks verified')
+          PY
+
+      - name: Prepare and build macOS 27.3 kernel
+        working-directory: UniXNU
+        env:
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+        run: |
+          ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
+          ./unixnu fetch --os macos-27
+          python3 ../device/scripts/extract-files.py --device ../device
+          python3 ../device/drivers/Ath12kWifi/tools/fetch-sources.py
+          ./unixnu build kernel --os macos-27
+
+      - name: Measure sections and verify outputs
+        if: always()
+        env:
+          POLICY_MODE: ${{ inputs.policy_mode }}
+          ENABLE_GPU_UV: ${{ inputs.enable_gpu_uv }}
+          ENABLE_O2: ${{ inputs.enable_o2_hotpath }}
+        run: |
+          mkdir -p artifacts
+          TARGET="UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          K="$TARGET/kernel/kernel.macho"
+          if [ ! -f "$K" ]; then
+            K=$(find UniXNU/out -name kernel.macho | head -n 1 || true)
+          fi
+          echo "kernel=${K:-MISSING}"
+          if [ -n "$K" ] && [ -f "$K" ]; then
+            cp "$K" artifacts/kernel.macho
+            for f in kernel.json kernel.map.json; do
+              [ -f "$TARGET/kernel/$f" ] && cp "$TARGET/kernel/$f" "artifacts/$f"
+            done
+            [ -f "$TARGET/logs/prelink.log" ] && cp "$TARGET/logs/prelink.log" artifacts/prelink.log
+            VROOT="$TARGET/tree/build/sheng-source-storage/root-policies.bin"
+            if [ -f "$VROOT" ]; then
+              cp "$VROOT" artifacts/kernel.macho.vroot
+              if [ "$POLICY_MODE" = "owner" ]; then
+                cmp build/inputs/root-policies.bin "$VROOT" && echo "PASS: root-policies.bin matches owner inputs"
+              fi
+            fi
+            {
+              echo "core_ref=$(git -C UniXNU rev-parse HEAD)"
+              echo "device_ref=$(git -C device rev-parse HEAD)"
+              echo "qcomdwc3_ref=$(git -C device/drivers/QcomDwc3 rev-parse HEAD || true)"
+              echo "armdtplatform_ref=$(git -C UniXNU/drivers/ArmDTPlatform rev-parse HEAD || true)"
+              echo "gopframebuffer_ref=$(git -C UniXNU/drivers/GopFramebuffer rev-parse HEAD || true)"
+              echo "xnuprelink_ref=$(git -C UniXNU/kits/XnuPrelink rev-parse HEAD || true)"
+              echo "policy_mode=$POLICY_MODE"
+              echo "enable_gpu_uv=$ENABLE_GPU_UV"
+              echo "enable_o2_hotpath=$ENABLE_O2"
+              xcodebuild -version
+              xcrun --sdk iphoneos --show-sdk-version
+              xcrun clang --version
+              echo "---"
+              ls -la artifacts/kernel.macho
+              shasum -a 256 artifacts/kernel.macho
+              [ -f artifacts/kernel.macho.vroot ] && shasum -a 256 artifacts/kernel.macho.vroot
+              echo "--- size -m ---"
+              xcrun size -m "$K" || true
+              echo "--- key segments ---"
+              xcrun otool -l "$K" | grep -A4 -E "segname (__PRELINK_TEXT|__PRELINK_INFO|__TEXT|__DATA|__DATA_CONST|__LINKEDIT|__BOOTDATA)" || true
+            } | tee artifacts/sections.txt
+            xcrun otool -l "$K" > artifacts/otool-load-commands.txt || true
+            xcrun nm -gU "$K" > artifacts/kernel-symbols.txt || true
+            wc -l artifacts/kernel-symbols.txt || true
+            (cd artifacts && shasum -a 256 kernel.macho $( [ -f kernel.macho.vroot ] && echo kernel.macho.vroot ) $( [ -f kernel.json ] && echo kernel.json )) > artifacts/SHA256SUMS.txt
+          fi
+
+      - name: Upload macOS kernel artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos27-sheng-kernel-${{ github.run_id }}
+          path: |
+            artifacts/*
+            UniXNU/out/**/logs/*.log
+          if-no-files-found: warn
+          retention-days: 14

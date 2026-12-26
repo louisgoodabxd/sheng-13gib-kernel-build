@@ -1,0 +1,356 @@
+--- a/package/GpuPowerProbe.cpp
++++ b/package/GpuPowerProbe.cpp
+@@ -301,6 +301,12 @@
+ uint8_t *gCmdDb;
+ ShengGmuVoteInputs gVoteInputs;
+ AdrenoHfiStartupConfig gStartup;
++bool gGpuUvActive = false;
++unsigned gGpuUvMode = 0;
++unsigned gGpuActiveTop = 8;
++uint32_t gGpuActiveMHz[9] = {0, 220, 295, 348, 401, 475, 550, 615, 680};
++unsigned gGpuActiveBw[9] = {0, 1, 2, 2, 2, 2, 3, 4, 5};
++char gGpuUvInfo[512];
+ OSSharedPtr<IOMemoryMap> gCmdDbMap, gGmuMaps[3];
+ 
+ extern "C" {
+@@ -1874,6 +1880,10 @@
+     accelerator->setProperty("NativeSandboxGrantProcess", "*");
+     accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+     accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
++    if (gGpuUvInfo[0]) accelerator->setProperty("sheng-gpu-uv", gGpuUvInfo);
++    accelerator->setProperty("sheng-gpu-uv-active", static_cast<unsigned long long>(gGpuUvActive ? 1u : 0u), 32);
++    accelerator->setProperty("sheng-gpu-uv-mode", static_cast<unsigned long long>(gGpuUvMode), 32);
++    accelerator->setProperty("sheng-gpu-dcvs-top", static_cast<unsigned long long>(gGpuUvActive ? gGpuActiveTop : 8u), 32);
+     gMetalStage = 4;
+     IOService *attachParent = native_adreno_published_service ? native_adreno_published_service() : nullptr;
+     if (!attachParent) attachParent = IOService::getPlatform();
+@@ -2609,7 +2619,13 @@
+ }
+ bool gpuVote(unsigned level) {
+     unsigned bw = 1;
+-    level = ShengGmuPerfVote ? ShengGmuPerfVote(level, &bw) : level;
++    if (gGpuUvActive) {
++        if (level < 1u) level = 1u;
++        if (level > gGpuActiveTop) level = gGpuActiveTop;
++        bw = gGpuActiveBw[level];
++    } else {
++        level = ShengGmuPerfVote ? ShengGmuPerfVote(level, &bw) : level;
++    }
+     const uint32_t vote[3] = {1, level, bw};
+     uint32_t out[16], error = 0;
+     size_t count = 0;
+@@ -2690,7 +2706,11 @@
+     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x1f841), (sel & ~0xffu) | 1u << 5);
+     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x1f840), 1);
+     io.barrier(io.cookie);
+-    unsigned cur = native_gpu_perf_vote[0] ? native_gpu_perf_vote[0] : kGpuTop;
++    const unsigned activeTop = gGpuUvActive ? gGpuActiveTop : kGpuTop;
++    const uint32_t *activeMHz = gGpuUvActive ? gGpuActiveMHz : kGpuMHz;
++    unsigned cur = native_gpu_perf_vote[0] ? native_gpu_perf_vote[0] : activeTop;
++    if (cur < 1u) cur = 1u;
++    if (cur > activeTop) cur = activeTop;
+     native_gpu_dcvs[0] = 1; native_gpu_dcvs[1] = cur;
+     uint64_t lastBusy = gpuBusyTicks(), lastT = mach_absolute_time(), idleSince = lastT;
+     uint64_t runNs = 0, winBusy = 0, winNs = 0, atLevel[kGpuTop + 1] = {};
+@@ -2789,11 +2809,11 @@
+         if (busyNs) {
+             ++seenBusy;
+             if (busyNs * 100 < ns) ++seenFaint;
+-            if (busyNs / 1000 > longestUs) {longestUs = (uint32_t)(busyNs / 1000); longestMHz = kGpuMHz[cur];}
++            if (busyNs / 1000 > longestUs) {longestUs = (uint32_t)(busyNs / 1000); longestMHz = activeMHz[cur];}
+         } else if (active) {
+             ++seenRing;
+         }
+-        spanBusy[spanAt] = busyNs; spanNs[spanAt] = ns; spanWork[spanAt] = busyNs * kGpuMHz[cur];
++        spanBusy[spanAt] = busyNs; spanNs[spanAt] = ns; spanWork[spanAt] = busyNs * activeMHz[cur];
+         spanAt = (spanAt + 1) % span;
+         spanActive = (spanActive << 1 | (active ? 1u : 0u)) & ((1u << span) - 1);
+         uint64_t sumBusy = 0, sumNs = 0, sumWork = 0;
+@@ -2863,7 +2883,48 @@
+             sumBusy, sumNs, need, peak, runNs, quietNs, dispAgeNs,
+             t < touchEnd, t < wakeEnd, gpuMc
+         };
+-        const ShengGpuDcvsDecision dec = sheng_gpu_dcvs_decide(&cfg, &dcvsIn, &dcvsState);
++        ShengGpuDcvsDecision dec = {cur, 0u, false, false, false, false};
++        if (gGpuUvActive && activeTop == 2u) {
++            const bool dispBound2 = cfg.display_wake && active && dispAgeNs <= cfg.display_bound_ns;
++            if (gpuMc != SHENG_GPU_THERMAL_NONE) {
++                if (gpuMc >= cfg.max_mc) dcvsState.cooling = true;
++                else if (gpuMc <= cfg.max_mc - cfg.hyst_mc) dcvsState.cooling = false;
++            } else {
++                dcvsState.cooling = false;
++            }
++            if (thermLevel >= 3u || panelOff || dcvsState.cooling) {
++                dec.want = 1u;
++                dec.reason = 3u;
++                dec.cooling_sample = dcvsState.cooling;
++                dcvsState.down = 0u;
++            } else if (sumNs && (sumBusy * 100ull >= sumNs * 50ull || runNs >= 50000000ull || dispBound2)) {
++                dec.want = 2u;
++                dec.reason = 1u;
++                dec.display_boosted = dispBound2 && (sumBusy * 100ull < sumNs * 50ull) && cur < 2u;
++                dcvsState.down = 0u;
++            } else if (cfg.allow_boost && t < touchEnd) {
++                dec.want = 2u;
++                dec.reason = 5u;
++                dcvsState.down = 0u;
++            } else if (spanActive) {
++                if (cur == 2u && sumNs && sumBusy * 100ull <= sumNs * 30ull) {
++                    if (++dcvsState.down >= 4u + hold) {
++                        dec.want = 1u;
++                        dec.reason = 3u;
++                        dcvsState.down = 0u;
++                    }
++                } else {
++                    dcvsState.down = 0u;
++                }
++            } else if (quietNs >= cfg.idle_ns) {
++                dec.want = 1u;
++                dec.reason = 4u;
++                dec.rested = true;
++                dcvsState.down = 0u;
++            }
++        } else {
++            dec = sheng_gpu_dcvs_decide(&cfg, &dcvsIn, &dcvsState);
++        }
+         if (dec.display_boosted) __atomic_fetch_add(&native_gpu_dcvs_extra[2], 1u, __ATOMIC_RELAXED);
+         if (dec.warm_capped) __atomic_fetch_add(&native_gpu_dcvs_extra[3], 1u, __ATOMIC_RELAXED);
+         if (dec.cooling_sample) __atomic_fetch_add(&native_gpu_dcvs_extra[4], 1u, __ATOMIC_RELAXED);
+@@ -2895,7 +2956,13 @@
+             if (wantPause && !pausedNow) ifpcPauseForLoad();
+             else if (!wantPause && pausedNow) ifpcResumeFromLoad();
+         }
+-        eligible = sheng_gpu_dcvs_eligible(&cfg, dcvsState.cooling, gpuMc, cur);
++        if (gGpuUvActive && activeTop == 2u) {
++            const int32_t resumeMc = cfg.max_mc - cfg.hyst_mc;
++            eligible = cfg.display_wake && !dcvsState.cooling &&
++                       (gpuMc == SHENG_GPU_THERMAL_NONE || gpuMc < resumeMc) && cur < 2u;
++        } else {
++            eligible = sheng_gpu_dcvs_eligible(&cfg, dcvsState.cooling, gpuMc, cur);
++        }
+         if (tracePerf || cur != cfg.floor || active || ringPending || (cfg.allow_boost && (t < touchEnd || t < wakeEnd)) ||
+             (sleepMs > 16 && busyNs >= 160000ull)) {
+             floorIdleSince = t;
+@@ -3032,8 +3099,14 @@
+     // also the DDR floor while the GPU is on (no GPU DCVS changes either afterwards).
+     unsigned perf = 1, bw = 1;
+     PE_parse_boot_argn("gpu-perf", &perf, sizeof(perf));
+-    perf = ShengGmuPerfVote ? ShengGmuPerfVote(perf, &bw) : 1;
+-    if (!ShengGmuPerfVote) bw = 1;
++    if (gGpuUvActive) {
++        if (perf < 1u) perf = 1u;
++        if (perf > gGpuActiveTop) perf = gGpuActiveTop;
++        bw = gGpuActiveBw[perf];
++    } else {
++        perf = ShengGmuPerfVote ? ShengGmuPerfVote(perf, &bw) : 1;
++        if (!ShengGmuPerfVote) bw = 1;
++    }
+     native_gpu_perf_vote[0] = perf; native_gpu_perf_vote[1] = bw;
+     const uint32_t vote[3] = {1, perf, bw};
+     uint32_t out[16], error = 0;
+@@ -3158,6 +3231,197 @@
+     if (mode() >= 8 && status == ShengGmuSuccess) gpuOn();
+     (void)r;
+ }
++static uint16_t uvLe16(const uint8_t *p) {
++    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
++}
++static bool uvRailOk(const uint8_t *p, size_t bytes) {
++    if (!p || !bytes || (bytes & 1u) || bytes > 512u || uvLe16(p) != 0u) return false;
++    bool padding = false;
++    uint16_t last = 0u;
++    for (size_t i = 2u; i < bytes; i += 2u) {
++        const uint16_t v = uvLe16(p + i);
++        if (!v) padding = true;
++        else if (padding || v < last) return false;
++        last = v;
++    }
++    return true;
++}
++static bool uvResolveArc(const uint32_t *levels, size_t count,
++                         const uint8_t *primary, size_t pbytes,
++                         const uint8_t *secondary, size_t sbytes,
++                         uint32_t *votes) {
++    if (!levels || !votes || count < 2u || count > 16u || levels[0] != 0u ||
++        !uvRailOk(primary, pbytes) || !uvRailOk(secondary, sbytes)) return false;
++    uint32_t tmp[16] = {};
++    for (size_t i = 0u; i < count; ++i) {
++        if (levels[i] > 65535u || (i && levels[i] < levels[i - 1u])) return false;
++        size_t p = 0u, s = 0u;
++        while (p < pbytes / 2u && uvLe16(primary + 2u * p) < levels[i]) ++p;
++        if (p == pbytes / 2u) return false;
++        for (size_t j = 0u; j < sbytes / 2u; ++j) {
++            const uint16_t v = uvLe16(secondary + 2u * j);
++            if (v >= levels[i]) { s = j; break; }
++            if (v) s = j;
++        }
++        tmp[i] = (static_cast<uint32_t>(uvLe16(primary + 2u * p)) << 16) |
++                 (static_cast<uint32_t>(s) << 8) | static_cast<uint32_t>(p);
++    }
++    for (size_t i = 0u; i < count; ++i) votes[i] = tmp[i];
++    return true;
++}
++#define UV_APPEND(...) do { \
++    if (pos + 1u < sizeof(gGpuUvInfo)) { \
++        const int _uv_n = snprintf(gGpuUvInfo + pos, sizeof(gGpuUvInfo) - pos, __VA_ARGS__); \
++        if (_uv_n > 0) pos = (static_cast<size_t>(_uv_n) >= sizeof(gGpuUvInfo) - pos) ? (sizeof(gGpuUvInfo) - 1u) : (pos + static_cast<size_t>(_uv_n)); \
++    } \
++} while (0)
++static void uvAppendRail(size_t *posPtr, const char *name, const uint8_t *p, size_t bytes) {
++    size_t pos = *posPtr;
++    UV_APPEND(" %s=[", name);
++    if (!p || !bytes || (bytes & 1u)) {
++        UV_APPEND("bad]");
++        *posPtr = pos;
++        return;
++    }
++    for (size_t i = 0u; i < bytes / 2u; ++i) {
++        const uint16_t v = uvLe16(p + 2u * i);
++        if (i && !v) break;
++        UV_APPEND(i ? ",%x" : "%x", v);
++    }
++    UV_APPEND("]");
++    *posPtr = pos;
++}
++// Boot-arg-gated GPU undervolt (`guv=0..5`, default 0 = stock untouched):
++//   0: stock baseline + read-only aop-cmd-db rail dump (IORegistry "sheng-gpu-uv" + IOLog)
++//   1: mild 8-level UV    (220..680 MHz: 34,34,38,3c,40,50,80,90; ACD off)
++//   2: medium 8-level UV  (220..680 MHz: 34,34,34,38,3c,40,50,80; ACD off)
++//   3: aggressive 8-level (220..680 MHz: 34,34,34,34,38,40,40,50; ACD off)
++//   4: ultra 8-level      (220..680 MHz: 10,10,10,10,10,10,3c,3c; ACD off)
++//   5: KonaBess-Next 2-tier (default: 595.2 MHz @ 0x10 RETENTION bw=1, 692.0 MHz @ 0x3c LOW_SVS_D0 bw=5; ACD off)
++//      Optional overrides for guv=5: guv-f1/guv-f2 (kHz), guv-l1/guv-l2 (ARC level), guv-b1/guv-b2 (bw idx 1..5).
++static void applyGpuUndervolt() {
++    static const char kArgGuv[] GP_RO_CONST = "guv";
++    static const char kArgF1[] GP_RO_CONST = "guv-f1";
++    static const char kArgF2[] GP_RO_CONST = "guv-f2";
++    static const char kArgL1[] GP_RO_CONST = "guv-l1";
++    static const char kArgL2[] GP_RO_CONST = "guv-l2";
++    static const char kArgB1[] GP_RO_CONST = "guv-b1";
++    static const char kArgB2[] GP_RO_CONST = "guv-b2";
++    static const uint32_t kStockHz[9] GP_RO_CONST = {
++        0u, 220000000u, 295000000u, 348000000u, 401000000u,
++        475000000u, 550000000u, 615000000u, 680000000u
++    };
++    static const unsigned kStockBw[9] GP_RO_CONST = {0u, 1u, 2u, 2u, 2u, 2u, 3u, 4u, 5u};
++    static const uint32_t kPresets[4][9] GP_RO_CONST = {
++        {0u, 0x34u, 0x34u, 0x38u, 0x3cu, 0x40u, 0x50u, 0x80u, 0x90u},
++        {0u, 0x34u, 0x34u, 0x34u, 0x38u, 0x3cu, 0x40u, 0x50u, 0x80u},
++        {0u, 0x34u, 0x34u, 0x34u, 0x34u, 0x38u, 0x40u, 0x40u, 0x50u},
++        {0u, 0x10u, 0x10u, 0x10u, 0x10u, 0x10u, 0x10u, 0x3cu, 0x3cu},
++    };
++    gGpuUvActive = false;
++    gGpuUvMode = bootArg(kArgGuv, 0u);
++    gGpuUvInfo[0] = 0;
++    const uint8_t *secData = gVoteInputs.gmxc_present ? gVoteInputs.gmxc.data : gVoteInputs.mx.data;
++    const size_t secBytes = gVoteInputs.gmxc_present ? gVoteInputs.gmxc.bytes : gVoteInputs.mx.bytes;
++    const char *secName = gVoteInputs.gmxc_present ? "gmxc" : "mx";
++    unsigned err = 0u;
++    uint32_t reqLvl[16] = {};
++    uint64_t reqHz[16] = {};
++    unsigned reqBw[16] = {};
++    unsigned count = 0u;
++    if (gGpuUvMode >= 1u && gGpuUvMode <= 4u) {
++        count = 9u;
++        for (unsigned i = 0u; i < count; ++i) {
++            reqHz[i] = kStockHz[i];
++            reqLvl[i] = kPresets[gGpuUvMode - 1u][i];
++            reqBw[i] = kStockBw[i];
++        }
++    } else if (gGpuUvMode == 5u) {
++        const unsigned f1 = bootArg(kArgF1, 595200u);
++        const unsigned f2 = bootArg(kArgF2, 692000u);
++        const unsigned l1 = bootArg(kArgL1, 0x10u);
++        const unsigned l2 = bootArg(kArgL2, 0x3cu);
++        const unsigned b1 = bootArg(kArgB1, 1u);
++        const unsigned b2 = bootArg(kArgB2, 5u);
++        if (f1 < 100000u || f1 > 1000000u || f2 <= f1 || f2 > 1000000u) err = 1u;
++        else if (l1 < 1u || l1 > 512u || l2 < l1 || l2 > 512u) err = 2u;
++        else if (b1 < 1u || b1 >= gStartup.bandwidth_count || b2 < 1u || b2 >= gStartup.bandwidth_count) err = 3u;
++        else {
++            count = 3u;
++            reqHz[1] = static_cast<uint64_t>(f1) * 1000ull;
++            reqHz[2] = static_cast<uint64_t>(f2) * 1000ull;
++            reqLvl[1] = l1;
++            reqLvl[2] = l2;
++            reqBw[1] = b1;
++            reqBw[2] = b2;
++        }
++    } else if (gGpuUvMode != 0u) {
++        err = 4u;
++    }
++    if (count && !err) {
++        uint32_t votes[16] = {};
++        for (unsigned i = 1u; i < count; ++i) {
++            if (reqHz[i] == 0u || (reqHz[i] % 1000ull) != 0u || reqHz[i] <= reqHz[i - 1u] ||
++                reqBw[i] < 1u || reqBw[i] >= gStartup.bandwidth_count) {
++                err = 5u;
++                break;
++            }
++        }
++        if (!err && !uvResolveArc(reqLvl, count, gVoteInputs.gfx.data, gVoteInputs.gfx.bytes, secData, secBytes, votes)) {
++            err = 6u;
++        }
++        if (!err) {
++            gStartup.gpu_count = count;
++            for (unsigned i = 0u; i < 16u; ++i) {
++                if (i < count) {
++                    gStartup.gpu[i].hz = reqHz[i];
++                    gStartup.gpu[i].vote = votes[i];
++                } else {
++                    gStartup.gpu[i].hz = 0u;
++                    gStartup.gpu[i].vote = 0u;
++                }
++            }
++            // Strictly disable ACD in undervolt modes (matches KonaBess-Next profile & AdrenoHfiStartupValidate).
++            gStartup.acd_version = 0u;
++            gStartup.acd_enable_mask = 0u;
++            gStartup.acd_stride = 0u;
++            gStartup.acd_count = 0u;
++            memset(gStartup.acd_data, 0, sizeof(gStartup.acd_data));
++            gGpuActiveTop = count - 1u;
++            for (unsigned i = 0u; i < 9u; ++i) {
++                if (i < count) {
++                    gGpuActiveMHz[i] = static_cast<uint32_t>(reqHz[i] / 1000000ull);
++                    gGpuActiveBw[i] = reqBw[i];
++                } else {
++                    gGpuActiveMHz[i] = 0u;
++                    gGpuActiveBw[i] = 1u;
++                }
++            }
++            gGpuUvActive = true;
++        }
++    }
++    size_t pos = 0u;
++    UV_APPEND("m=%u on=%u err=%u n=%u acd=%x bw=%u sec=%s",
++              gGpuUvMode, gGpuUvActive ? 1u : 0u, err, gStartup.gpu_count,
++              gStartup.acd_enable_mask, gStartup.bandwidth_count, secName);
++    uvAppendRail(&pos, "gfx", gVoteInputs.gfx.data, gVoteInputs.gfx.bytes);
++    uvAppendRail(&pos, secName, secData, secBytes);
++    UV_APPEND(" t=[");
++    for (unsigned i = 1u; i < gStartup.gpu_count; ++i) {
++        const uint32_t v = gStartup.gpu[i].vote;
++        const unsigned act = v >> 16;
++        const unsigned si = (v >> 8) & 0xffu;
++        const unsigned pi = v & 0xffu;
++        const unsigned req = gGpuUvActive ? reqLvl[i] : 0u;
++        const unsigned bw = gGpuUvActive ? gGpuActiveBw[i] : kStockBw[i < 9u ? i : 8u];
++        UV_APPEND(i > 1u ? ",%llu:%x>%x/%u/%u/b%u" : "%llu:%x>%x/%u/%u/b%u",
++                  static_cast<unsigned long long>(gStartup.gpu[i].hz / 1000000ull),
++                  req, act, si, pi, bw);
++    }
++    UV_APPEND("]");
++    IOLog("[gpu-uv] %s\n", gGpuUvInfo);
++}
++#undef UV_APPEND
+ void gmuPrerequisites(const gpb_result &r) {
+     char row[64];
+     gpb_io io{nullptr, rd, wr, delayUs};
+@@ -3220,6 +3484,7 @@
+                 gVoteInputs.enable_ifpc = ifpcWanted ? 1u : 0u;
+                 native_gpu_ifpc[0] = ifpcWanted ? 1u : 0u;
+                 build = ShengGmuBuildStartup(&gVoteInputs, &gStartup);
++                if (build == AdrenoHfiStartupSuccess) applyGpuUndervolt();
+             }
+         } else parse = 8;
+     }

@@ -35,12 +35,12 @@ index 76a9fef..cb42333 100644
  // IOKit's busy services while the registry is not quiet: the network configuration names interfaces only once IOKit is quiet (or after its
  // 240 s limit), and the TimeSync clock manager waits for quiet too, so a service whose matching never ends holds up the network, TimeSync
 diff --git a/package/ShengDp.cpp b/package/ShengDp.cpp
-index 32fe8a2..b325c44 100644
+index bdf987d..284d6a7 100644
 --- a/package/ShengDp.cpp
 +++ b/package/ShengDp.cpp
-@@ -1654,6 +1654,9 @@ size_t sheng_dp_format_report(char *out, size_t capacity) {
-         if (&sheng_ext_underrun_count) snap.ext_underruns = sheng_ext_underrun_count();
-     }
+@@ -1889,6 +1889,9 @@ size_t sheng_dp_format_report(char *out, size_t capacity) {
+     snap.pan_last_len = __atomic_load_n(&gPanLastLen, __ATOMIC_ACQUIRE);
+     snap.pan_last_res = __atomic_load_n(&gPanLastRes, __ATOMIC_ACQUIRE);
      size_t pos = sheng_dp_format_status(out, capacity, &snap);
 +#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 +    // sheng_ext_display_stats is provided by ShengExternalDisplay, compiled only for macOS;
@@ -48,7 +48,7 @@ index 32fe8a2..b325c44 100644
      if (&sheng_ext_display_stats && pos + 1u < capacity) {
          uint32_t e[12] = {};
          sheng_ext_display_stats(e);
-@@ -1664,6 +1667,7 @@ size_t sheng_dp_format_report(char *out, size_t capacity) {
+@@ -1899,6 +1902,7 @@ size_t sheng_dp_format_report(char *out, size_t capacity) {
              if (n > 0) pos = (static_cast<size_t>(n) < capacity - pos) ? pos + static_cast<size_t>(n) : capacity - 1u;
          }
      }
@@ -115,7 +115,7 @@ index 5e96575..df1fd66 100644
          policy_command.append(arg)
      j += 1
 diff --git a/scripts/build-gop-legacy-display-27.py b/scripts/build-gop-legacy-display-27.py
-index 5b52c0b..a6f8532 100644
+index fdd8b9b..118391d 100644
 --- a/scripts/build-gop-legacy-display-27.py
 +++ b/scripts/build-gop-legacy-display-27.py
 @@ -26,6 +26,8 @@ if PAGE_SIZE not in (4096, 16384):
@@ -127,7 +127,7 @@ index 5b52c0b..a6f8532 100644
  if ARCH != 'arm64e' or IOS_VERSION.split('.')[0] != '27' or (BUILD, MACOS) not in (('24A446', False), ('26C5035r', True)):
      raise SystemExit('This Legacy display builder supports arm64e iPadOS 27 (24A446) and macOS 27.3 (26C5035r).')
  ROOT = Path(__file__).resolve().parents[1]
-@@ -315,6 +317,10 @@ def compile_cpp(src, dst, extra=()):
+@@ -296,6 +298,10 @@ def compile_cpp(src, dst, extra=()):
              i += 1
          elif value == '-Xclang' and args[i + 1].startswith('-W'):
              i += 1
@@ -138,7 +138,7 @@ index 5b52c0b..a6f8532 100644
          elif not value.startswith('-W'):
              cmd.append(value)
          i += 1
-@@ -337,6 +343,10 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
+@@ -318,6 +324,10 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
              i += 1
          elif value == '-Xclang' and args[i + 1].startswith('-W'):
              i += 1
@@ -149,7 +149,7 @@ index 5b52c0b..a6f8532 100644
          elif not value.startswith('-W'):
              cmd.append(value)
          i += 1
-@@ -360,6 +370,10 @@ def compile_cpp_asm(src, dst, extra=()):
+@@ -341,6 +351,10 @@ def compile_cpp_asm(src, dst, extra=()):
              i += 1
          elif value == '-Xclang' and args[i + 1].startswith('-W'):
              i += 1
@@ -160,7 +160,7 @@ index 5b52c0b..a6f8532 100644
          elif not value.startswith('-W'):
              cmd.append(value)
          i += 1
-@@ -578,7 +592,7 @@ for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', (
+@@ -678,7 +692,7 @@ for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', (
                      ('BluetoothProbe', ('-I', str(BLUETOOTH / 'include'), '-I', str(ROOT / 'kits/Sm8550Platform'))),
                      ('AdspProbe', ()), ('ShengFastRpc', ('-Oz',)), ('AudioProbe', audio_extra),
                      ('BacklightProbe', ()), ('DisplayTimingProbe', ()), ('ShengDisplayStandby', ()), ('ShengPanelPower', ()),
@@ -169,7 +169,7 @@ index 5b52c0b..a6f8532 100644
                      ('BatteryProbe', ()), ('KeyboardProbe', ()),
                      *((('QcomDevAuth', ()),) if USE_UPSTREAM_QCOM_DEVAUTH else ()),
                      ('ShengPowerPolicy', ()), ('ShengSleep', ()), ('ShengLed', ()), ('FingerprintProbe', ('-Oz',)),
-@@ -598,8 +612,8 @@ for stem, extra in [('WifiNet', ('-I', str(WIFI / 'include'))), ('AppleARMBackli
+@@ -698,8 +712,8 @@ for stem, extra in [('WifiNet', ('-I', str(WIFI / 'include'))), ('AppleARMBackli
  if USE_NATIVE_IOA2_AUDIO:
      IOA2_OUT = board_dir / 'native-ioa2-audio'
      IOA2_OUT.mkdir(parents=True, exist_ok=True)
@@ -180,7 +180,7 @@ index 5b52c0b..a6f8532 100644
      patch_cmd = ['python3', IOA2 / 'scripts/patch_ioa2_asm.py',
                   '--in', IOA2_OUT / 'NativeIOA2Audio.raw.s', '--out', IOA2_OUT / 'NativeIOA2Audio.s']
      kc_env = os.environ.get('UNIXNU_KERNELCACHE_DECOMPRESSED')
-@@ -749,7 +763,7 @@ for i in range(xhci_abi.get('base_slots', 168), len(xhci_slots)):
+@@ -854,7 +868,7 @@ for i in range(xhci_abi.get('base_slots', 168), len(xhci_slots)):
  xhci_header += f'}};\nstatic_assert(sizeof(AppleUSBXHCI)=={xhci_abi["instance_size"]},"Original controller instance size");\n'
  (USB_OUT / 'OriginalUsbXhciABI.h').write_text(xhci_header)
  usb_flags = ('-I', str(USB_OUT), '-I', str(USB), '-I', str(KITS))
@@ -189,7 +189,7 @@ index 5b52c0b..a6f8532 100644
  compile_cpp(KITS / 'UsbProbe.cpp', USB_OUT / 'UsbProbe.o', usb_flags)
  usb_raw = (USB_OUT / 'QcomDwc3.o').read_bytes()
  usb_found = object_symbols(usb_raw)
-@@ -826,7 +840,10 @@ iris_flags = ('-I', str(IRIS / 'include'), '-I', str(IRIS / 'kernel'), '-I', str
+@@ -931,7 +945,10 @@ iris_flags = ('-I', str(IRIS / 'include'), '-I', str(IRIS / 'kernel'), '-I', str
                '-I', str(IRIS / 'deps/linux/drivers/media/platform/qcom/iris'), '-I', str(ROOT / 'kits/Sm8550Platform'), '-I', str(ROOT / 'kits/ArmSmmu4K'))
  for src in (KITS / 'VideoProbe.cpp', KITS / 'VideoToolboxProbe.cpp', IRIS / 'kernel/IrisMedia.cpp', IRIS / 'kernel/VtHost.cpp',
              IRIS / 'kernel/VtParavirt.cpp'):
@@ -201,7 +201,7 @@ index 5b52c0b..a6f8532 100644
  run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_VtParavirt.cpp',
       IRIS_OUT / 'VtParavirt.o', IRIS_OUT / 'VtParavirt.late.o'])
  input_objects += [IRIS_OUT / 'VideoProbe.o', IRIS_OUT / 'VideoToolboxProbe.o', IRIS_OUT / 'IrisMedia.o', IRIS_OUT / 'VtHost.o',
-@@ -883,7 +900,7 @@ if MACOS:
+@@ -988,7 +1005,7 @@ if MACOS:
      compile_cpp(KITS / 'ShengEthernet.cpp', ETH_OUT / 'ShengEthernet.o',
                  ('-I', str(ETH_OUT / 'include'), '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Headers',
                   f'-DSHENG_ETHERNET_CONTROLLER_SIZE={eth_abi["instance_size"]}',
@@ -210,7 +210,7 @@ index 5b52c0b..a6f8532 100644
      eth_raw = (ETH_OUT / 'ShengEthernet.o').read_bytes()
      eth_found = object_symbols(eth_raw)
      eth_pure = int(eth_abi['pure_target'], 16)
-@@ -953,7 +970,7 @@ if MACOS:
+@@ -1058,7 +1075,7 @@ if MACOS:
      aes_abi = json.loads(Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json').read_text())
      require(aes_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'AES fixture of the same collection')
      require(int(aes_abi['instance_size'], 16) == 0x120, 'IOAESAccelerator instance size of OriginalAESABI.h')
@@ -219,7 +219,7 @@ index 5b52c0b..a6f8532 100644
      aes_raw = (AES_OUT / 'NativeAES.o').read_bytes()
      aes_found = object_symbols(aes_raw)
      aes_slots = [(int(t, 16), int(d, 16)) for t, d in aes_abi['slots']]
-@@ -1004,7 +1021,7 @@ if MACOS:
+@@ -1109,7 +1126,7 @@ if MACOS:
      # Shares OriginalLegacyFramebufferABI.h and original-bindings.o with NativeLegacyDisplay; verify exact PAC vtable match.
      ext_obj = OUT / 'ShengExternalDisplay.o'
      compile_cpp(KITS / 'ShengExternalDisplay.cpp', ext_obj,
