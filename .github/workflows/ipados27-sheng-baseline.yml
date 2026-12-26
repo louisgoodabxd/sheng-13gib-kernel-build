@@ -1,0 +1,275 @@
+name: iPadOS 27 baseline sheng kernel (ipados label + gpu-uv)
+
+# Clean Apple Clang baseline build of iPadOS 27.0.1 (24A446) on macos-26
+# with multi-boot tablet adaptations ONLY (NO extreme-opt, NO LTO, NO -O overrides):
+#   - GPT partition label: "userdata" -> inputs.part_label (default "ipados")
+#   - Upstream Data UUID (2A5E9027-D9E1-40F9-983C-41BD3F1994F5) & signed policies
+#     (73090c0a..., matches the 2026-12-04 iPadOS userdata-root.img.zst)
+#   - Minimal #if defined(XNU_TARGET_OS_OSX) guards for macOS-only weak_import symbols
+#     (ALS HID + ShengExternalDisplay) missing on iPadOS 27 in UniXNU-sheng@82b9ecf
+#   - Optional boot-arg-gated gpu-uv patch (guv=0..5, default off)
+
+on:
+  workflow_dispatch:
+    inputs:
+      core_ref:
+        description: "UniXNU/UniXNU ref to build"
+        type: string
+        default: ef97191f9624513d043f72de91f778d8e3f4f3d3
+      device_ref:
+        description: "UniXNU/UniXNU-sheng ref to build"
+        type: string
+        default: 82b9ecf61bb4509fd69581cc8e160cc4a2e81272
+      part_label:
+        description: "GPT partition label in ShengUfs/RootLayout.h (multi-boot isolation)"
+        type: string
+        default: ipados
+      enable_gpu_uv:
+        description: "Apply boot-arg-gated GPU undervolt patch (guv=0..5, default off)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ipados27-sheng-baseline
+  cancel-in-progress: false
+
+jobs:
+  kernel:
+    runs-on: macos-26
+    timeout-minutes: 180
+    env:
+      UNIXNU_IPSW_JOBS: 16
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      GITHUB_TOKEN: ${{ github.token }}
+      UNIXNU_DEVICE: ${{ github.workspace }}/device
+    steps:
+      - name: Check out build inputs and patches
+        uses: actions/checkout@v4
+        with:
+          path: build
+
+      - name: Check out device sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: ${{ inputs.device_ref }}
+          path: device
+          submodules: recursive
+
+      - name: Check out core sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.core_ref }}
+          path: UniXNU
+          submodules: recursive
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Select Xcode 26
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun clang --version
+
+      - name: Install build tools (Homebrew llvm never enters PATH)
+        run: |
+          brew install llvm lld mtools dtc cmake ninja pkgconf bison rustup unifdef zstd openssl@3 blacktop/tap/ipsw
+          echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "UniXNU: $(git -C UniXNU rev-parse HEAD)"
+          echo "UniXNU-sheng: $(git -C device rev-parse HEAD)"
+
+      - name: Apply multi-boot GPT label and iPadOS macOS-only symbol guards
+        env:
+          PART_LABEL: ${{ inputs.part_label }}
+        run: |
+          python3 - <<'PYTHON'
+          import os
+          import re
+          from pathlib import Path
+
+          label = os.environ['PART_LABEL'].strip()
+          if not re.fullmatch(r'[a-z0-9_-]{1,35}', label):
+              raise SystemExit(f'Invalid part_label {label!r}')
+
+          layout = Path('device/drivers/ShengUfs/RootLayout.h')
+          text = layout.read_text(encoding='utf-8')
+          old = 'static const char wanted[] = "userdata";'
+          new = f'static const char wanted[] = "{label}";'
+          if text.count(old) != 1:
+              raise SystemExit(f'{layout}: expected 1 {old!r}, found {text.count(old)}')
+          layout.write_text(text.replace(old, new, 1), encoding='utf-8')
+          print(f'{layout}: switched GPT label to "{label}"')
+          PYTHON
+          git -C device apply --check ../build/ipados27-baseline-patches/sheng-ipados27-macos-guards.patch
+          git -C device apply ../build/ipados27-baseline-patches/sheng-ipados27-macos-guards.patch
+          git -C device diff --stat
+          git -C device/drivers/ShengUfs diff RootLayout.h
+
+      - name: Apply boot-arg-gated GPU undervolt patch (guv=0..5)
+        if: ${{ inputs.enable_gpu_uv }}
+        run: |
+          git -C device apply --check ../build/gpu-uv/gpu-uv-70a7880.patch
+          git -C device apply ../build/gpu-uv/gpu-uv-70a7880.patch
+          git -C device diff --stat package/GpuPowerProbe.cpp
+
+      - name: Mandatory baseline & multi-boot completeness gate
+        env:
+          PART_LABEL: ${{ inputs.part_label }}
+          ENABLE_GPU_UV: ${{ inputs.enable_gpu_uv }}
+        run: |
+          python3 - <<'PYTHON'
+          import hashlib
+          import os
+          from pathlib import Path
+
+          label = os.environ['PART_LABEL'].strip()
+          cfg = Path('device/configs/sheng_ipados27_defconfig').read_text(encoding='utf-8')
+          for forbidden in ('-flto', 'CONFIG_XNU_BUILD_LTO=y', '-march=', '-O3', '-O2'):
+              assert forbidden not in cfg, f'GATE FAIL: unexpected opt/LTO token {forbidden!r} in baseline defconfig'
+          checks = [
+              (Path('device/drivers/ShengUfs/RootLayout.h'), f'wanted[] = "{label}";'),
+              (Path('device/configs/sheng_ipados27_defconfig'), 'CONFIG_XNU_ARM64_16K_PAGES=y'),
+              (Path('device/configs/sheng_ipados27_defconfig'), 'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="2A5E9027-D9E1-40F9-983C-41BD3F1994F5"'),
+              (Path('device/configs/sheng_ipados27_defconfig'), 'CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"'),
+              # Only ALS HID symbols were undefined on iPadOS 27 in run 51945831282
+              # (native_als_hid_stats, sheng_als_hid_active, sheng_als_hid_report_lux);
+              # ShengDp/LegacyDisplay weak_imports link cleanly as-is, so no guards there.
+              (Path('device/package/BootDiagExport.c'), 'XNU_TARGET_OS_OSX'),
+              (Path('device/package/ShengAls.c'), 'XNU_TARGET_OS_OSX'),
+              (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'GCTL.DSBLCLKGTNG'),
+              (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'usb-host-quirks'),
+              (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'isochronousInterrupt'),
+              (Path('device/drivers/QcomDwc3/QcomDwc3.cpp'), 'qcom_dwc3_format_diag'),
+          ]
+          if os.environ.get('ENABLE_GPU_UV') == 'true':
+              checks += [
+                  (Path('device/package/GpuPowerProbe.cpp'), 'applyGpuUndervolt'),
+                  (Path('device/package/GpuPowerProbe.cpp'), 'sheng-gpu-uv'),
+                  (Path('device/package/GpuPowerProbe.cpp'), 'guv-l1'),
+              ]
+          for p, needle in checks:
+              t = p.read_text(encoding='utf-8')
+              assert needle in t, f'GATE FAIL: missing {needle!r} in {p}'
+
+          want_key = '73090c0a8fb76a83742486247e32ab2f77dc781723c8f798a7c1e73836c45945'
+          for name in ('OS', 'SystemOS'):
+              key_path = Path(f'device/scripts/policies/ipados-27.0.1-24A446/{name}/trusted-key.bin')
+              actual = hashlib.sha256(key_path.read_bytes()).hexdigest()
+              assert actual == want_key, f'GATE FAIL: {name} trusted-key sha256={actual} != {want_key}'
+          print(f'GATE PASS: {len(checks)}/{len(checks)} checks + OS/SystemOS trusted keys verified')
+          PYTHON
+
+      - name: Fetch pinned device firmware
+        working-directory: device
+        run: |
+          set -euo pipefail
+          python3 scripts/extract-files.py
+          python3 scripts/extract-files.py --check
+          python3 drivers/Ath12kWifi/tools/fetch-sources.py
+
+      - name: Build baseline iPadOS 27 kernel
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig sheng_ipados27_defconfig --device ../device --os ipados-27.0.1-24A446
+          ./unixnu build kernel --device ../device --os ipados-27.0.1-24A446 --jobs "$(sysctl -n hw.ncpu)"
+
+      - name: Verify prelink policy and measure sections
+        if: always()
+        env:
+          PART_LABEL: ${{ inputs.part_label }}
+          ENABLE_GPU_UV: ${{ inputs.enable_gpu_uv }}
+        run: |
+          mkdir -p artifacts
+          TARGET="UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27"
+          K="$TARGET/kernel/kernel.macho"
+          if [ ! -f "$K" ]; then
+            K=$(find UniXNU/out -name kernel.macho | head -n 1 || true)
+          fi
+          echo "kernel=${K:-MISSING}"
+          if [ -n "$K" ] && [ -f "$K" ]; then
+            cp "$K" artifacts/kernel.macho
+            for f in kernel.json kernel.map.json; do
+              [ -f "$TARGET/kernel/$f" ] && cp "$TARGET/kernel/$f" "artifacts/$f"
+            done
+            [ -f "$TARGET/logs/prelink.log" ] && cp "$TARGET/logs/prelink.log" artifacts/prelink.log
+            python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+
+          def cnt(d): return sum(cnt(v) for v in d.values()) if isinstance(d, dict) else 1
+          km = Path('artifacts/kernel.macho')
+          kj = json.loads(Path('artifacts/kernel.json').read_text())
+          pol = json.loads(Path('UniXNU/scripts/policies/ipados-27.0.1-24A446/prelink-regression.json').read_text())
+          actual = hashlib.sha256(km.read_bytes()).hexdigest()
+          miss = cnt(kj.get('missing') or {})
+          stub = cnt(kj.get('stubbed') or {})
+          print(f'candidate_sha256 match: {kj.get("candidate_sha256") == actual} ({actual})')
+          print(f'prelink missing={miss}/{cnt(pol.get("missing") or {})} stubbed={stub}/{cnt(pol.get("stubbed") or {})}')
+          assert kj.get('candidate_sha256') == actual
+          assert miss <= cnt(pol.get('missing') or {})
+          assert stub <= cnt(pol.get('stubbed') or {})
+          txt = json.dumps(kj)
+          for branch in pol.get('required_original_branches', []):
+              assert branch in txt, f'missing required branch {branch}'
+          print('PRELINK POLICY PASS')
+          PY
+            {
+              echo "core_ref=$(git -C UniXNU rev-parse HEAD)"
+              echo "device_ref=$(git -C device rev-parse HEAD)"
+              echo "qcomdwc3_ref=$(git -C device/drivers/QcomDwc3 rev-parse HEAD || true)"
+              echo "armdtplatform_ref=$(git -C UniXNU/drivers/ArmDTPlatform rev-parse HEAD || true)"
+              echo "gopframebuffer_ref=$(git -C UniXNU/drivers/GopFramebuffer rev-parse HEAD || true)"
+              echo "xnuprelink_ref=$(git -C UniXNU/kits/XnuPrelink rev-parse HEAD || true)"
+              echo "part_label=$PART_LABEL"
+              echo "data_uuid=2A5E9027-D9E1-40F9-983C-41BD3F1994F5"
+              echo "enable_gpu_uv=$ENABLE_GPU_UV"
+              echo "mode=baseline-no-lto"
+              xcodebuild -version
+              xcrun --sdk iphoneos --show-sdk-version
+              xcrun clang --version
+              echo "---"
+              ls -la artifacts/kernel.macho
+              shasum -a 256 artifacts/kernel.macho
+              echo "--- size -m ---"
+              xcrun size -m "$K" || true
+              echo "--- key segments ---"
+              xcrun otool -l "$K" | grep -A4 -E "segname (__PRELINK_TEXT|__PRELINK_INFO|__TEXT|__DATA|__DATA_CONST|__LINKEDIT|__BOOTDATA)" || true
+            } | tee artifacts/sections.txt
+            xcrun otool -l "$K" > artifacts/otool-load-commands.txt || true
+            xcrun nm -gU "$K" > artifacts/kernel-symbols.txt || true
+            wc -l artifacts/kernel-symbols.txt || true
+            (cd artifacts && shasum -a 256 kernel.macho $( [ -f kernel.json ] && echo kernel.json )) > artifacts/SHA256SUMS.txt
+          fi
+
+      - name: Upload iPadOS 27 baseline kernel artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipados27-sheng-baseline-${{ github.run_id }}
+          path: |
+            artifacts/*
+            UniXNU/out/**/logs/*.log
+          if-no-files-found: warn
+          retention-days: 14
