@@ -36,6 +36,20 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
+      - name: Pre-download macOS arm64 host tools (Python 3.13, CMake, Ninja)
+        run: |
+          set -euo pipefail
+          mkdir -p idroid-tools/bin
+          curl -fSL -o idroid-tools/python313.tar.gz \
+            "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-aarch64-apple-darwin-install_only.tar.gz"
+          curl -fSL -o idroid-tools/cmake.tar.gz \
+            "https://github.com/Kitware/CMake/releases/download/v4.5.2/cmake-4.5.2-macos-universal.tar.gz"
+          curl -fSL -o idroid-tools/ninja-mac.zip \
+            "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-mac.zip"
+          unzip -o -q idroid-tools/ninja-mac.zip -d idroid-tools/bin
+          chmod +x idroid-tools/bin/ninja
+          ls -lh idroid-tools idroid-tools/bin
+
       - name: Build latest UniXNU kernel inside iDroid macOS guest
         id: idroid
         uses: owngoal-dev/xcodebuild-linux-action-arm64@main
@@ -47,7 +61,17 @@ jobs:
           timeout: "7200"
           command: |
             set -euo pipefail
-            mkdir -p /work/workspace/idroid-logs
+            mkdir -p /work/workspace/idroid-logs /work/tools
+
+            # Unpack pre-downloaded macOS arm64 host tools (Python 3.13, CMake, Ninja)
+            if [ ! -x /work/tools/python/bin/python3 ]; then
+              tar -xzf /work/workspace/idroid-tools/python313.tar.gz -C /work/tools
+            fi
+            if [ ! -x /work/tools/cmake/CMake.app/Contents/bin/cmake ]; then
+              mkdir -p /work/tools/cmake
+              tar -xzf /work/workspace/idroid-tools/cmake.tar.gz --strip-components=1 -C /work/tools/cmake
+            fi
+            export PATH="/work/tools/python/bin:/work/tools/cmake/CMake.app/Contents/bin:/work/workspace/idroid-tools/bin:$PATH"
 
             {
               echo "=== HOST/GUEST PROBE ==="
@@ -58,16 +82,13 @@ jobs:
               echo "PATH=$PATH"
               echo "DEVELOPER_DIR=${DEVELOPER_DIR:-<unset>}"
               xcode-select -p || true
-              ls -la /Applications || true
               xcodebuild -version || true
-              xcrun -f clang || true
-              xcrun -f ld || true
-              xcrun -f mig || true
-              xcrun -f iig || true
-              for t in clang ld mig iig python3 git curl tar gzip zstd compression_tool lzfse make cmake ninja patch awk sed mtools; do
+              for t in clang ld mig iig unifdef python3 git curl tar gzip zstd compression_tool lzfse make cmake ninja patch awk sed mtools; do
                 printf "%-18s: %s\n" "$t" "$(command -v "$t" || echo MISSING)"
               done
               python3 --version || true
+              cmake --version | head -n 1 || true
+              ninja --version || true
               git --version || true
               sysctl -n hw.ncpu hw.memsize || true
               df -h / /work/workspace || true
