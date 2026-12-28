@@ -1,0 +1,101 @@
+name: iDroid ARM64 Linux kernel build test
+
+on:
+  push:
+    branches:
+      - idroid-kernel-test
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: idroid-kernel-test-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - name: Check out UniXNU (main @ 45d3308c)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 45d3308c932cc32ee3b604900ed4e347a4ba59d1
+          path: UniXNU
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Check out UniXNU-sheng (main @ 68e4e530)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: 68e4e530477c6629341bcb4603cd3306bd337d9f
+          path: UniXNU-sheng
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Build latest UniXNU kernel inside iDroid macOS guest
+        id: idroid
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@main
+        with:
+          free-disk-space: "true"
+          mount-workspace: "true"
+          enable-network: "true"
+          prepare-swiftpm: "false"
+          timeout: "7200"
+          command: |
+            set -euo pipefail
+            mkdir -p /work/workspace/idroid-logs
+
+            {
+              echo "=== HOST/GUEST PROBE ==="
+              date -u
+              uname -a
+              sw_vers || true
+              echo "PWD=$PWD"
+              echo "PATH=$PATH"
+              echo "DEVELOPER_DIR=${DEVELOPER_DIR:-<unset>}"
+              xcode-select -p || true
+              ls -la /Applications || true
+              xcodebuild -version || true
+              xcrun -f clang || true
+              xcrun -f ld || true
+              xcrun -f mig || true
+              xcrun -f iig || true
+              for t in clang ld mig iig python3 git curl tar gzip zstd compression_tool lzfse make cmake ninja patch awk sed mtools; do
+                printf "%-18s: %s\n" "$t" "$(command -v "$t" || echo MISSING)"
+              done
+              python3 --version || true
+              git --version || true
+              sysctl -n hw.ncpu hw.memsize || true
+              df -h / /work/workspace || true
+            } 2>&1 | tee /work/workspace/idroid-logs/probe.log
+
+            cd /work/workspace/UniXNU
+            JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+            echo "=== BUILDING WITH JOBS=$JOBS ===" | tee -a /work/workspace/idroid-logs/build.log
+
+            ./unixnu defconfig sheng_macos_defconfig -D ../UniXNU-sheng --os macos-27 2>&1 | tee -a /work/workspace/idroid-logs/build.log
+            ./unixnu fetch --os macos-27 2>&1 | tee -a /work/workspace/idroid-logs/build.log
+            ./unixnu status --json --os macos-27 2>&1 | tee /work/workspace/idroid-logs/status.json
+            ./unixnu build kernel --os macos-27 -j "$JOBS" 2>&1 | tee -a /work/workspace/idroid-logs/build.log
+
+            echo "=== ARTIFACT CHECK ===" | tee /work/workspace/idroid-logs/result.txt
+            find out -name 'kernel.macho' -exec ls -lh {} \; -exec shasum -a 256 {} \; 2>&1 | tee -a /work/workspace/idroid-logs/result.txt
+
+      - name: Unmount workspace
+        if: always() && steps.idroid.outputs.cleanup != ''
+        run: bash "${{ steps.idroid.outputs.cleanup }}"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: idroid-kernel-logs
+          if-no-files-found: ignore
+          retention-days: 7
+          path: |
+            idroid-logs/**
+            UniXNU/out/**/logs/*.log
