@@ -36,10 +36,10 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
-      - name: Pre-download macOS arm64 host tools (Python 3.13, CMake, Ninja)
+      - name: Pre-download macOS arm64 host tools (Python, CMake, Ninja, Homebrew bottles)
         run: |
           set -euo pipefail
-          mkdir -p idroid-tools/bin
+          mkdir -p idroid-tools/bin idroid-tools/bottles
           curl -fSL -o idroid-tools/python313.tar.gz \
             "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-aarch64-apple-darwin-install_only.tar.gz"
           curl -fSL -o idroid-tools/cmake.tar.gz \
@@ -48,7 +48,17 @@ jobs:
             "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-mac.zip"
           unzip -o -q idroid-tools/ninja-mac.zip -d idroid-tools/bin
           chmod +x idroid-tools/bin/ninja
-          ls -lh idroid-tools idroid-tools/bin
+          fetch_bottle() {
+            local pkg="$1" sha="$2" dest="$3"
+            token="$(curl -fsSL "https://ghcr.io/token?scope=repository:homebrew/core/${pkg}:pull&service=ghcr.io" | jq -r .token)"
+            curl -fSL --retry 3 -H "Authorization: Bearer ${token}" \
+              -o "${dest}" "https://ghcr.io/v2/homebrew/core/${pkg}/blobs/sha256:${sha}"
+          }
+          # arm64_tahoe bottles (llvm-objcopy / mtools / zstd; iDroid guest runs as root so brew install is not usable)
+          fetch_bottle llvm bdba0ce4eb63401af74e1c6eb57003f2fd5999b9cb9976ec2cb8d7ade49edd62 idroid-tools/bottles/llvm.tar.gz
+          fetch_bottle mtools 295c8b94a223fe208e81aaad018938fe0fad842caa7e72a0ed929ad7ecc850b2 idroid-tools/bottles/mtools.tar.gz
+          fetch_bottle zstd 406c93bb4ed7d09e857ba4d00e30fb72c2f6e7d610bd5e888a498b9269c957c4 idroid-tools/bottles/zstd.tar.gz
+          ls -lh idroid-tools idroid-tools/bin idroid-tools/bottles
 
       - name: Build latest UniXNU kernel inside iDroid macOS guest
         id: idroid
@@ -73,33 +83,15 @@ jobs:
             fi
             export PATH="/work/tools/python/bin:/work/tools/cmake/CMake.app/Contents/bin:/work/workspace/idroid-tools/bin:$PATH"
 
-            # Match upstream macos.yml "Install host tools": llvm-objcopy for archive builders (keg-only).
-            export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1
-            ensure_homebrew() {
-              if [ -x /opt/homebrew/bin/brew ]; then
-                eval "$(/opt/homebrew/bin/brew shellenv)"
-                return 0
-              fi
-              if [ -x /usr/local/bin/brew ]; then
-                eval "$(/usr/local/bin/brew shellenv)"
-                return 0
-              fi
-              echo "=== Installing Homebrew (NONINTERACTIVE) ==="
-              NONINTERACTIVE=1 CI=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-              if [ -x /opt/homebrew/bin/brew ]; then
-                eval "$(/opt/homebrew/bin/brew shellenv)"
-              elif [ -x /usr/local/bin/brew ]; then
-                eval "$(/usr/local/bin/brew shellenv)"
-              else
-                echo "Homebrew install did not produce brew" >&2
-                return 1
-              fi
-            }
+            # Upstream macos.yml uses keg-only Homebrew llvm; extract pre-fetched bottles (guest is root, brew refuses).
+            CELLAR=/work/tools/cellar
             if ! command -v llvm-objcopy >/dev/null 2>&1; then
-              ensure_homebrew
-              echo "=== brew install llvm mtools zstd (kernel host tools) ===" | tee /work/workspace/idroid-logs/brew.log
-              brew install llvm mtools zstd 2>&1 | tee -a /work/workspace/idroid-logs/brew.log
-              export PATH="$(brew --prefix llvm)/bin:$PATH"
+              mkdir -p "$CELLAR"
+              for pkg in llvm mtools zstd; do
+                echo "=== extract bottle: $pkg ===" | tee -a /work/workspace/idroid-logs/bottles.log
+                tar -xzf "/work/workspace/idroid-tools/bottles/${pkg}.tar.gz" -C "$CELLAR" 2>&1 | tee -a /work/workspace/idroid-logs/bottles.log
+              done
+              export PATH="$(ls -d "$CELLAR"/llvm/*/bin | head -n1):$(ls -d "$CELLAR"/mtools/*/bin | head -n1):$(ls -d "$CELLAR"/zstd/*/bin | head -n1):$PATH"
             fi
 
             {
