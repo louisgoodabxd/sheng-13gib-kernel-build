@@ -43,6 +43,10 @@ on:
         description: "Apply safe -O2 hotpath optimizations (XNU hot objs, storage, GPU submit)"
         type: boolean
         default: true
+      enable_usb_irq_fix:
+        description: "Apply QcomDwc3 secondary-poll throttle + sticky IMAN.IP + iso gate + U3 cooldown fix"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -256,6 +260,16 @@ jobs:
           git -C device diff --stat
           git -C device/drivers/ShengUfs diff RootLayout.h
 
+      - name: Apply QcomDwc3 USB mouse IRQ/poll fix and run host ASan/UBSan test
+        if: ${{ inputs.enable_usb_irq_fix }}
+        run: |
+          cp build/usb-irq-fix/QcomXhciPoll.h device/drivers/QcomDwc3/QcomXhciPoll.h
+          git -C device/drivers/QcomDwc3 apply --check --whitespace=error "$PWD/build/usb-irq-fix/0001-qcomdwc3-throttle-secondary-poll.patch"
+          git -C device/drivers/QcomDwc3 apply --whitespace=error "$PWD/build/usb-irq-fix/0001-qcomdwc3-throttle-secondary-poll.patch"
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Ibuild/usb-irq-fix build/usb-irq-fix/test_xhci_poll.cpp -o /tmp/test_xhci_poll
+          /tmp/test_xhci_poll
+          git -C device/drivers/QcomDwc3 diff --stat QcomDwc3.cpp
+
       - name: Apply boot-arg-gated GPU undervolt patch (guv=0..5)
         if: ${{ inputs.enable_gpu_uv }}
         run: |
@@ -407,6 +421,7 @@ jobs:
               echo "policy_mode=$POLICY_MODE"
               echo "enable_gpu_uv=$ENABLE_GPU_UV"
               echo "enable_o2_hotpath=$ENABLE_O2"
+              echo "enable_usb_irq_fix=${{ inputs.enable_usb_irq_fix }}"
               xcodebuild -version
               xcrun --sdk iphoneos --show-sdk-version
               xcrun clang --version
