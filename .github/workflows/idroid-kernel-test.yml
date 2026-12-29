@@ -73,6 +73,35 @@ jobs:
             fi
             export PATH="/work/tools/python/bin:/work/tools/cmake/CMake.app/Contents/bin:/work/workspace/idroid-tools/bin:$PATH"
 
+            # Match upstream macos.yml "Install host tools": llvm-objcopy for archive builders (keg-only).
+            export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1
+            ensure_homebrew() {
+              if [ -x /opt/homebrew/bin/brew ]; then
+                eval "$(/opt/homebrew/bin/brew shellenv)"
+                return 0
+              fi
+              if [ -x /usr/local/bin/brew ]; then
+                eval "$(/usr/local/bin/brew shellenv)"
+                return 0
+              fi
+              echo "=== Installing Homebrew (NONINTERACTIVE) ==="
+              NONINTERACTIVE=1 CI=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+              if [ -x /opt/homebrew/bin/brew ]; then
+                eval "$(/opt/homebrew/bin/brew shellenv)"
+              elif [ -x /usr/local/bin/brew ]; then
+                eval "$(/usr/local/bin/brew shellenv)"
+              else
+                echo "Homebrew install did not produce brew" >&2
+                return 1
+              fi
+            }
+            if ! command -v llvm-objcopy >/dev/null 2>&1; then
+              ensure_homebrew
+              echo "=== brew install llvm mtools zstd (kernel host tools) ===" | tee /work/workspace/idroid-logs/brew.log
+              brew install llvm mtools zstd 2>&1 | tee -a /work/workspace/idroid-logs/brew.log
+              export PATH="$(brew --prefix llvm)/bin:$PATH"
+            fi
+
             {
               echo "=== HOST/GUEST PROBE ==="
               date -u
@@ -83,20 +112,23 @@ jobs:
               echo "DEVELOPER_DIR=${DEVELOPER_DIR:-<unset>}"
               xcode-select -p || true
               xcodebuild -version || true
-              for t in clang ld mig iig unifdef python3 git curl tar gzip zstd compression_tool lzfse make cmake ninja patch awk sed mtools; do
+              for t in clang ld mig iig unifdef llvm-objcopy llvm-nm python3 git curl tar gzip zstd compression_tool lzfse make cmake ninja patch awk sed mtools mcopy mformat; do
                 printf "%-18s: %s\n" "$t" "$(command -v "$t" || echo MISSING)"
               done
               python3 --version || true
               cmake --version | head -n 1 || true
               ninja --version || true
               git --version || true
+              llvm-objcopy --version 2>&1 | head -n 1 || true
               sysctl -n hw.ncpu hw.memsize || true
               df -h / /work/workspace || true
             } 2>&1 | tee /work/workspace/idroid-logs/probe.log
 
+            command -v llvm-objcopy >/dev/null
+
             cd /work/workspace/UniXNU
             JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
-            echo "=== BUILDING WITH JOBS=$JOBS ===" | tee -a /work/workspace/idroid-logs/build.log
+            echo "=== BUILDING WITH JOBS=$JOBS ===" | tee /work/workspace/idroid-logs/build.log
 
             ./unixnu defconfig sheng_macos_defconfig -D ../UniXNU-sheng --os macos-27 2>&1 | tee -a /work/workspace/idroid-logs/build.log
             ./unixnu fetch --os macos-27 2>&1 | tee -a /work/workspace/idroid-logs/build.log
