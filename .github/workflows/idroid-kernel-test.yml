@@ -84,19 +84,32 @@ jobs:
             fi
             export PATH="/work/tools/python/bin:/work/tools/cmake/CMake.app/Contents/bin:/work/workspace/idroid-tools/bin:$PATH"
 
-            # Upstream macos.yml uses keg-only Homebrew llvm; extract pre-fetched bottles (guest is root, brew refuses).
-            CELLAR=/work/tools/cellar
+            # Upstream macos.yml uses keg-only Homebrew llvm; pour bottles manually (guest is root, brew refuses).
+            BREW_PREFIX=/opt/homebrew
             if ! llvm-objcopy --version >/dev/null 2>&1; then
-              mkdir -p "$CELLAR"
-              for pkg in llvm z3 mtools zstd; do
+              mkdir -p "$BREW_PREFIX/Cellar" "$BREW_PREFIX/opt"
+              for pkg in zstd z3 llvm mtools; do
                 echo "=== extract bottle: $pkg ===" | tee -a /work/workspace/idroid-logs/bottles.log
-                tar -xzf "/work/workspace/idroid-tools/bottles/${pkg}.tar.gz" -C "$CELLAR" 2>&1 | tee -a /work/workspace/idroid-logs/bottles.log
+                tar -xzf "/work/workspace/idroid-tools/bottles/${pkg}.tar.gz" -C "$BREW_PREFIX/Cellar" 2>&1 | tee -a /work/workspace/idroid-logs/bottles.log
+                ver="$(ls -1 "$BREW_PREFIX/Cellar/$pkg" | head -n1)"
+                ln -sfn "$BREW_PREFIX/Cellar/$pkg/$ver" "$BREW_PREFIX/opt/$pkg"
               done
-              LLVM_PREFIX="$(ls -d "$CELLAR"/llvm/* | head -n1)"
-              Z3_PREFIX="$(ls -d "$CELLAR"/z3/* | head -n1)"
-              export DYLD_LIBRARY_PATH="${LLVM_PREFIX}/lib:${Z3_PREFIX}/lib:${DYLD_LIBRARY_PATH:-}"
+              relocate_brew_refs() {
+                local file="$1"
+                file "$file" | grep -q 'Mach-O' || return 0
+                otool -L "$file" 2>/dev/null | awk '/@@HOMEBREW_PREFIX@@/ {print $1}' | while read -r old; do
+                  new="${old//@@HOMEBREW_PREFIX@@/$BREW_PREFIX}"
+                  install_name_tool -change "$old" "$new" "$file" 2>/dev/null || true
+                done
+              }
+              echo "=== relocate bottle install names ===" | tee -a /work/workspace/idroid-logs/bottles.log
+              for _pass in 1 2 3; do
+                for pkg in zstd z3 llvm mtools; do
+                  find "$BREW_PREFIX/Cellar/$pkg" -type f | while read -r f; do relocate_brew_refs "$f"; done
+                done
+              done
               # Keep Apple clang/ld first; append brew llvm only for llvm-objcopy/llvm-nm.
-              export PATH="${PATH}:$(ls -d "$CELLAR"/llvm/*/bin | head -n1):$(ls -d "$CELLAR"/mtools/*/bin | head -n1):$(ls -d "$CELLAR"/zstd/*/bin | head -n1)"
+              export PATH="${PATH}:$BREW_PREFIX/opt/llvm/bin:$BREW_PREFIX/opt/mtools/bin:$BREW_PREFIX/opt/zstd/bin"
             fi
 
             {
