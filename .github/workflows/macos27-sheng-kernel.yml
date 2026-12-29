@@ -22,6 +22,14 @@ on:
         description: "UniXNU/UniXNU-sheng ref to build"
         type: string
         default: 82b9ecf61bb4509fd69581cc8e160cc4a2e81272
+      core_prs:
+        description: "Comma-separated upstream UniXNU/UniXNU PR numbers to apply on top of core_ref"
+        type: string
+        default: ""
+      device_prs:
+        description: "Comma-separated upstream UniXNU/UniXNU-sheng PR numbers to apply on top of device_ref"
+        type: string
+        default: ""
       policy_mode:
         description: "Root policy inputs: owner (inputs/root-policies.bin d2981800) or upstream"
         type: choice
@@ -112,6 +120,67 @@ jobs:
             command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
           done
           [ "$ok" = 1 ]
+
+      - name: Apply requested upstream PRs (optional, pure upstream)
+        if: ${{ inputs.core_prs != '' || inputs.device_prs != '' }}
+        env:
+          CORE_PRS: ${{ inputs.core_prs }}
+          DEVICE_PRS: ${{ inputs.device_prs }}
+        run: |
+          python3 - <<'PYTHON'
+          import os, subprocess, urllib.request
+          from pathlib import Path
+
+          def fetch_diff(repo, pr_num):
+              url = f"https://api.github.com/repos/{repo}/pulls/{pr_num}"
+              req = urllib.request.Request(url, headers={
+                  "Accept": "application/vnd.github.v3.diff",
+                  "User-Agent": "unixnu-ci",
+                  "Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
+              })
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  return r.read()
+
+          def apply_pr_list(repo, target_dir, pr_csv, exclude_files):
+              prs = [p.strip() for p in pr_csv.split(",") if p.strip()]
+              series_add = []
+              for pr in prs:
+                  diff = fetch_diff(repo, pr)
+                  pf = Path(f"/tmp/{repo.replace('/', '_')}_pr{pr}.patch")
+                  pf.write_bytes(diff)
+                  if repo == "UniXNU/UniXNU":
+                      # Collect appended series entries so multiple XNU PRs stack cleanly
+                      lines = diff.decode("utf-8", errors="replace").splitlines()
+                      in_series = False
+                      for ln in lines:
+                          if ln.startswith("diff --git "):
+                              in_series = ln.endswith(" b/profiles/arch/arm64e/patches/xnu/series")
+                          elif in_series and ln.startswith("+") and not ln.startswith("+++"):
+                              entry = ln[1:].strip()
+                              if entry and entry not in series_add:
+                                  series_add.append(entry)
+                  cmd = ["git", "-C", target_dir, "apply", "--whitespace=nowarn"]
+                  for ex in exclude_files:
+                      cmd += [f"--exclude={ex}"]
+                  cmd.append(str(pf))
+                  subprocess.run(cmd, check=True)
+                  print(f"APPLIED {repo} PR #{pr}")
+              if series_add:
+                  sp = Path(target_dir) / "profiles/arch/arm64e/patches/xnu/series"
+                  cur = sp.read_text(encoding="utf-8")
+                  existing = {l.strip() for l in cur.splitlines()}
+                  additions = [e for e in series_add if e not in existing]
+                  if additions:
+                      if not cur.endswith("\n"):
+                          cur += "\n"
+                      cur += "\n".join(additions) + "\n"
+                      sp.write_text(cur, encoding="utf-8")
+                      print(f"SERIES APPENDED: {additions}")
+              subprocess.run(["git", "-C", target_dir, "status", "--short"], check=True)
+
+          apply_pr_list("UniXNU/UniXNU", "UniXNU", os.environ.get("CORE_PRS", ""), ["profiles/arch/arm64e/patches/xnu/series"])
+          apply_pr_list("UniXNU/UniXNU-sheng", "device", os.environ.get("DEVICE_PRS", ""), ["porting.toml"])
+          PYTHON
 
       - name: Apply minimal tablet identity (macos label, Data UUID, policy key)
         env:
@@ -333,6 +402,8 @@ jobs:
               echo "armdtplatform_ref=$(git -C UniXNU/drivers/ArmDTPlatform rev-parse HEAD || true)"
               echo "gopframebuffer_ref=$(git -C UniXNU/drivers/GopFramebuffer rev-parse HEAD || true)"
               echo "xnuprelink_ref=$(git -C UniXNU/kits/XnuPrelink rev-parse HEAD || true)"
+              echo "core_prs=${{ inputs.core_prs }}"
+              echo "device_prs=${{ inputs.device_prs }}"
               echo "policy_mode=$POLICY_MODE"
               echo "enable_gpu_uv=$ENABLE_GPU_UV"
               echo "enable_o2_hotpath=$ENABLE_O2"
