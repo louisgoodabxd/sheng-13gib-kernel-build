@@ -56,6 +56,7 @@ jobs:
           }
           # arm64_tahoe bottles (llvm-objcopy / mtools / zstd; iDroid guest runs as root so brew install is not usable)
           fetch_bottle llvm bdba0ce4eb63401af74e1c6eb57003f2fd5999b9cb9976ec2cb8d7ade49edd62 idroid-tools/bottles/llvm.tar.gz
+          fetch_bottle z3 09411c294eee312bdb0344e2cfce2496f3e7033755811edde68ddd6295672662 idroid-tools/bottles/z3.tar.gz
           fetch_bottle mtools 295c8b94a223fe208e81aaad018938fe0fad842caa7e72a0ed929ad7ecc850b2 idroid-tools/bottles/mtools.tar.gz
           fetch_bottle zstd 406c93bb4ed7d09e857ba4d00e30fb72c2f6e7d610bd5e888a498b9269c957c4 idroid-tools/bottles/zstd.tar.gz
           ls -lh idroid-tools idroid-tools/bin idroid-tools/bottles
@@ -85,13 +86,17 @@ jobs:
 
             # Upstream macos.yml uses keg-only Homebrew llvm; extract pre-fetched bottles (guest is root, brew refuses).
             CELLAR=/work/tools/cellar
-            if ! command -v llvm-objcopy >/dev/null 2>&1; then
+            if ! llvm-objcopy --version >/dev/null 2>&1; then
               mkdir -p "$CELLAR"
-              for pkg in llvm mtools zstd; do
+              for pkg in llvm z3 mtools zstd; do
                 echo "=== extract bottle: $pkg ===" | tee -a /work/workspace/idroid-logs/bottles.log
                 tar -xzf "/work/workspace/idroid-tools/bottles/${pkg}.tar.gz" -C "$CELLAR" 2>&1 | tee -a /work/workspace/idroid-logs/bottles.log
               done
-              export PATH="$(ls -d "$CELLAR"/llvm/*/bin | head -n1):$(ls -d "$CELLAR"/mtools/*/bin | head -n1):$(ls -d "$CELLAR"/zstd/*/bin | head -n1):$PATH"
+              LLVM_PREFIX="$(ls -d "$CELLAR"/llvm/* | head -n1)"
+              Z3_PREFIX="$(ls -d "$CELLAR"/z3/* | head -n1)"
+              export DYLD_LIBRARY_PATH="${LLVM_PREFIX}/lib:${Z3_PREFIX}/lib:${DYLD_LIBRARY_PATH:-}"
+              # Keep Apple clang/ld first; append brew llvm only for llvm-objcopy/llvm-nm.
+              export PATH="${PATH}:$(ls -d "$CELLAR"/llvm/*/bin | head -n1):$(ls -d "$CELLAR"/mtools/*/bin | head -n1):$(ls -d "$CELLAR"/zstd/*/bin | head -n1)"
             fi
 
             {
@@ -116,7 +121,11 @@ jobs:
               df -h / /work/workspace || true
             } 2>&1 | tee /work/workspace/idroid-logs/probe.log
 
-            command -v llvm-objcopy >/dev/null
+            llvm-objcopy --version >/dev/null
+            case "$(command -v clang)" in
+              */Xcode*.app/*) ;;
+              *) echo "clang must come from Xcode, got $(command -v clang)" >&2; exit 1 ;;
+            esac
 
             cd /work/workspace/UniXNU
             JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
