@@ -1,0 +1,104 @@
+--- a/QcomDwc3.cpp
++++ b/QcomDwc3.cpp
+@@ -11,6 +11,7 @@
+ #include "QcomUcsi.h"
+ #include "QcomRpmh.h"
+ #include "AppsSmmuLock.h"
++#include "QcomXhciPoll.h"
+ #include <IOKit/IOLib.h>
+ #include <stdarg.h>
+ #include <kern/thread.h>
+@@ -60,6 +61,11 @@
+     uint32_t v = 0u;
+     PE_parse_boot_argn("usb-max-intrs1", &v, sizeof v);
+     return v != 0u;
++}
++static uint32_t usbSecPollUsArg() {
++    uint32_t v = QCOM_XHCI_SEC_POLL_DEFAULT_US;
++    PE_parse_boot_argn("usb-sec-poll-us", &v, sizeof v);
++    return qcom_xhci_clamp_poll_us(v);
+ }
+ namespace {
+ // The DWC3 global, device and OTG registers in the window Apple's class addresses: base + 0xc000.
+@@ -816,6 +822,10 @@
+     IOFilterInterruptEventSource *secondaryIsoSource = nullptr;
+     uint64_t lastActivityAbs = 0;
+     uint64_t idleWindowAbs = 0;
++    uint64_t lastIsoErdp = 0;
++    uint64_t u3GuardCooldownAbs = 0;
++    uint64_t lastU3GuardAbs = 0;
++    uint32_t fastPollUs = QCOM_XHCI_SEC_POLL_DEFAULT_US;
+ 
+     static bool secondaryIsoFilter(OSObject *owner, IOFilterInterruptEventSource *) {
+         auto *host = static_cast<QcomDwc3Xhci *>(owner);
+@@ -838,13 +848,12 @@
+             const uint64_t now = mach_absolute_time();
+             if (progress) host->lastActivityAbs = now;
+             const uint64_t dbAbs = __atomic_load_n(&gXhciLastDbAbs, __ATOMIC_ACQUIRE);
+-            const uint64_t latest = dbAbs > host->lastActivityAbs ? dbAbs : host->lastActivityAbs;
+-            const bool fast = latest != 0ull && now >= latest && (now - latest) < host->idleWindowAbs;
+-            if (fast) {
++            const uint32_t nextUs = qcom_xhci_next_poll_us(now, host->lastActivityAbs, dbAbs, host->idleWindowAbs, host->fastPollUs);
++            if (nextUs < QCOM_XHCI_SEC_IDLE_POLL_MS * 1000u) {
+                 __atomic_fetch_add(&gXhciDiag.secFastPolls, 1u, __ATOMIC_RELAXED);
+-                timer->setTimeoutUS(100);
++                timer->setTimeoutUS(nextUs);
+             } else {
+-                timer->setTimeoutMS(4);
++                timer->setTimeoutMS(QCOM_XHCI_SEC_IDLE_POLL_MS);
+             }
+         }
+     }
+@@ -915,7 +924,7 @@
+             }
+         }
+         // SM8550 routes a single SPI (kIrq) to Interrupter 0. Service the normal (1) and isochronous (2) rings on the xHCI work loop.
+-        if (isoReady && secondaryIsoSource) {
++        if (secondaryIsoSource && qcom_xhci_should_service_iso(isoReady, gXhciDiag.isoIman, lastIsoErdp, isoBefore)) {
+             secondaryIsoFilter(this, secondaryIsoSource);
+             secondaryIsoAction(this, secondaryIsoSource, 0);
+         }
+@@ -924,13 +933,14 @@
+             for (uint32_t pass = 0; pass < 16u; ++pass) {
+                 AppleUSBXHCI::ioInterrupt(nullptr, 0);
+                 const uint64_t passAfter = readReg64LoHi(normal + 6);
+-                if (!((passBefore ^ passAfter) & ~15ull) && !(normal[0] & 1u)) break;
++                if (!qcom_xhci_erdp_moved(passBefore, passAfter)) break;
+                 __atomic_fetch_add(&gXhciDiag.secDrains, 1u, __ATOMIC_RELAXED);
+                 passBefore = passAfter;
+             }
+         }
+         const uint64_t normalAfter = normalReady ? readReg64LoHi(normal + 6) : 0;
+         const uint64_t isoAfter = isoReady ? readReg64LoHi(iso + 6) : 0;
++        if (isoReady) lastIsoErdp = isoAfter;
+         gXhciDiag.normAfter = normalAfter;
+         gXhciDiag.isoAfter = isoAfter;
+         if (((normalBefore ^ normalAfter) & ~15ull) || ((isoBefore ^ isoAfter) & ~15ull)) {
+@@ -1028,6 +1038,10 @@
+     bool start(IOService *provider) override {
+         if (!AppleUSBXHCI::start(provider)) return false;
+         nanoseconds_to_absolutetime(20000000ULL, &idleWindowAbs);
++        nanoseconds_to_absolutetime(QCOM_XHCI_U3_GUARD_COOLDOWN_NS, &u3GuardCooldownAbs);
++        fastPollUs = usbSecPollUsArg();
++        lastIsoErdp = 0;
++        lastU3GuardAbs = 0;
+         lastActivityAbs = mach_absolute_time();
+         if (gUsbMaxIntrs1) {
+             __atomic_store_n(&gXhciDiag.secAttached, 0u, __ATOMIC_RELEASE);
+@@ -1081,9 +1095,13 @@
+                 if (p1U3 || p2U3) {
+                     __atomic_fetch_add(&gDbU3Saw, 1u, __ATOMIC_RELAXED);
+                     if (gPortU3Guard && p2U3) {
+-                        op[0x410 / 4] = (p2 & 0x0e00c200u) | (1u << 16);
+-                        barrier();
+-                        IODelay(200);
++                        const uint64_t nowAbs = mach_absolute_time();
++                        if (qcom_xhci_should_run_u3_guard(nowAbs, lastU3GuardAbs, u3GuardCooldownAbs)) {
++                            lastU3GuardAbs = nowAbs;
++                            op[0x410 / 4] = (p2 & 0x0e00c200u) | (1u << 16);
++                            barrier();
++                            IODelay(200);
++                        }
+                     }
+                 }
+             }
